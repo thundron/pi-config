@@ -113,26 +113,36 @@ export async function runPortfolioAcceptance(cwd: string, revision: number, chec
 	} finally {
 		const cleanupErrors: unknown[] = [];
 		try {
-			// Attempt removal even after an add error (Git may have registered it before failing).
-			await git(cwd, "worktree", "remove", "--force", "--force", "--", checkout);
+			// This checkout lives in our private temp directory. Remove files with
+			// Node, which unlinks junctions instead of letting Git traverse them.
+			await rm(checkout, { recursive: true, force: true, maxRetries: 3 });
 		} catch (error) {
-			if (added) {
-				cleanupErrors.push(error);
-			} else {
-				// If add never registered this worktree, there is nothing for Git to remove.
-				try {
-					const trees = await git(cwd, "worktree", "list", "--porcelain", "-z");
-					if (trees.split("\0").some((line) => line.startsWith("worktree ")
-						&& relative(checkout, line.slice("worktree ".length)) === "")) cleanupErrors.push(error);
-				} catch (listingError) {
-					cleanupErrors.push(error, listingError);
+			cleanupErrors.push(error);
+		}
+		if (cleanupErrors.length === 0) {
+			try {
+				// Git now only unregisters the absent checkout, including partial adds.
+				await git(cwd, "worktree", "remove", "--force", "--force", "--", checkout);
+			} catch (error) {
+				if (added) {
+					cleanupErrors.push(error);
+				} else {
+					try {
+						const trees = await git(cwd, "worktree", "list", "--porcelain", "-z");
+						if (trees.split("\0").some((line) => line.startsWith("worktree ")
+							&& relative(checkout, line.slice("worktree ".length)) === "")) cleanupErrors.push(error);
+					} catch (listingError) {
+						cleanupErrors.push(error, listingError);
+					}
 				}
 			}
 		}
-		try {
-			await rm(temp, { recursive: true, force: true, maxRetries: 3 });
-		} catch (error) {
-			cleanupErrors.push(error);
+		if (cleanupErrors.length === 0) {
+			try {
+				await rm(temp, { recursive: true, force: true, maxRetries: 3 });
+			} catch (error) {
+				cleanupErrors.push(error);
+			}
 		}
 		if (cleanupErrors.length) {
 			throw new AggregateError(primary ? [primary, ...cleanupErrors] : cleanupErrors, "Portfolio acceptance checkout cleanup failed");

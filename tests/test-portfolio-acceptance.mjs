@@ -47,6 +47,7 @@ try {
 		writeFileSync('scratch.txt', 'check scratch output');
 	`);
 	put("checks/pass.cjs", "require('node:assert/strict').equal(process.argv.length, 2);\n");
+	put("checks/junction.cjs", "require('node:fs').symlinkSync(process.env.TEST_ACCEPTANCE_OUTSIDE, 'output-link', 'junction');\n");
 	put("checks/crlf.mjs", "throw new Error('must not execute the transformed script');\n");
 	put("checks/fail.cjs", "console.error('fixture failure'); process.exitCode = 7;\n");
 	put("checks/noisy.mjs", "process.stderr.write('x'.repeat(256 * 1024));\n");
@@ -78,6 +79,16 @@ try {
 	setEnv("GIT_DIR", join(temp, "not the fixture repo"));
 	for (const check of ["checks/accept space [v1].mjs", "checks/pass.cjs"]) {
 		assert.deepEqual(await runPortfolioAcceptance(checks, 3, check), { revision: 3, commit: baseline, check });
+		cleanUpVerified();
+	}
+	if (process.platform === "win32") {
+		const outside = join(temp, "outside checkout");
+		mkdirSync(outside);
+		const sentinel = join(outside, "sentinel");
+		writeFileSync(sentinel, "keep me");
+		setEnv("TEST_ACCEPTANCE_OUTSIDE", outside);
+		await runPortfolioAcceptance(repo, 3, "checks/junction.cjs");
+		assert.equal(existsSync(sentinel), true, "cleanup must unlink a junction without traversing it");
 		cleanUpVerified();
 	}
 	assert.equal(await portfolioCommit(repo), baseline, "check writes must not affect the source tree");
