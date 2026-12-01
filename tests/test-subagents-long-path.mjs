@@ -65,6 +65,7 @@ try {
 	const ctx = {
 		cwd: repo,
 		model: { provider: "session-provider", id: "session-model" },
+		modelRegistry: { getAvailable: () => [] },
 		hasUI: false,
 		sessionManager: { getSessionId: () => "test-long-path", getSessionName: () => "long-path" },
 	};
