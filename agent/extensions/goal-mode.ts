@@ -948,7 +948,9 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			appendStatus(pi, params.status, { summary: params.summary });
+			const { status, summary } = params;
+			if (status !== "complete" && status !== "blocked") throw new Error("Invalid goal status");
+			appendStatus(pi, status, { summary: typeof summary === "string" ? summary : undefined });
 			refresh(ctx);
 			return {
 				content: [

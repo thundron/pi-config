@@ -1,0 +1,169 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Idempotent native-Windows installer for pi-config.
+.DESCRIPTION
+  Installs tracked files under $HOME\.pi and a PATH-shadowing wrapper under
+  $HOME\.local\bin. It prefers symbolic links and falls back to hard links
+  when Windows Developer Mode/elevation is unavailable. Re-run after git pull:
+  Git may replace a hard-linked repo file while checking out an update.
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = $PSScriptRoot
+$Timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$PiHome = Join-Path $HOME ".pi\agent"
+$BinDir = Join-Path $HOME ".local\bin"
+
+function Test-SameLink([string]$Live, [string]$RepoFile) {
+    if (-not (Test-Path -LiteralPath $Live) -or -not (Test-Path -LiteralPath $RepoFile)) { return $false }
+    $item = Get-Item -LiteralPath $Live -Force
+    $repoPath = (Resolve-Path -LiteralPath $RepoFile).Path.TrimEnd("\")
+    # PowerShell exposes the other names of both symbolic and hard links via
+    # Target. This avoids fsutil's drive-less output ("\Users\...").
+    if ($item.LinkType -in @("SymbolicLink", "HardLink")) {
+        foreach ($target in @($item.Target)) {
+            if ([IO.Path]::GetFullPath($target).TrimEnd("\") -ieq $repoPath) { return $true }
+        }
+    }
+    return $false
+}
+
+function Install-LinkedFile([string]$Live, [string]$RepoRelative) {
+    $repoFile = Join-Path $RepoRoot $RepoRelative
+    if (-not (Test-Path -LiteralPath $repoFile)) {
+        Write-Warning "SKIP: $RepoRelative is missing from the repo"
+        return
+    }
+    if (Test-SameLink $Live $repoFile) {
+        Write-Host "  ok:       $Live"
+        return
+    }
+
+    $parent = Split-Path -Parent $Live
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    if (Test-Path -LiteralPath $Live) {
+        $backup = "$Live.pre-link.$Timestamp"
+        Move-Item -LiteralPath $Live -Destination $backup
+        Write-Host "  backup:   $Live -> $backup"
+    }
+
+    try {
+        New-Item -ItemType SymbolicLink -Path $Live -Target $repoFile -ErrorAction Stop | Out-Null
+        Write-Host "  symlink:  $Live -> $repoFile"
+    } catch {
+        try {
+            New-Item -ItemType HardLink -Path $Live -Target $repoFile -ErrorAction Stop | Out-Null
+            Write-Host "  hardlink: $Live <=> $repoFile"
+        } catch {
+            throw "Could not link '$Live' to '$repoFile'. Hard links require both paths on the same drive. $($_.Exception.Message)"
+        }
+    }
+}
+
+function Normalize-Settings([string]$Path) {
+    $obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if ($obj.PSObject.Properties.Name -contains "lastChangelogVersion") {
+        $obj.PSObject.Properties.Remove("lastChangelogVersion")
+    }
+    return ($obj | ConvertTo-Json -Depth 100 -Compress)
+}
+
+function Install-SettingsCopy([string]$Live, [string]$RepoRelative) {
+    $repoFile = Join-Path $RepoRoot $RepoRelative
+    $parent = Split-Path -Parent $Live
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    if (-not (Test-Path -LiteralPath $Live)) {
+        Copy-Item -LiteralPath $repoFile -Destination $Live
+        Write-Host "  copied:   $Live <- $RepoRelative (initial)"
+        return
+    }
+    if ((Normalize-Settings $Live) -eq (Normalize-Settings $repoFile)) {
+        Write-Host "  ok:       $Live (copy in sync)"
+    } else {
+        Write-Warning "DRIFT: $Live differs from $repoFile; reconcile manually (the installer will not clobber either copy)."
+    }
+}
+
+Write-Host "pi-config install (Windows)"
+Write-Host "repo: $RepoRoot`n"
+
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw "Node.js is required on PATH." }
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "Git for Windows is required on PATH." }
+$bash = @("$env:ProgramFiles\Git\bin\bash.exe", "$env:ProgramFiles\Git\usr\bin\bash.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $bash -and -not (Get-Command bash.exe -ErrorAction SilentlyContinue)) {
+    throw "Pi requires bash on Windows. Install Git for Windows first."
+}
+
+$links = @(
+    @("$BinDir\pi", "bin/pi"),
+    @("$BinDir\pi.cmd", "bin/pi.cmd"),
+    @("$BinDir\pi-wrapper.cjs", "bin/pi-wrapper.cjs"),
+    @("$BinDir\anthropic-prompt.ts", "bin/anthropic-prompt.ts"),
+    @("$PiHome\system-prompt.txt", "agent/system-prompt.txt"),
+    @("$PiHome\extensions\guardian.ts", "agent/extensions/guardian.ts"),
+    @("$PiHome\extensions\fleet-citizen.ts", "agent/extensions/fleet-citizen.ts"),
+    @("$PiHome\extensions\goal-mode.ts", "agent/extensions/goal-mode.ts"),
+    @("$PiHome\extensions\goal-mode.README.md", "agent/extensions/goal-mode.README.md"),
+    @("$PiHome\extensions\subagents.ts", "agent/extensions/subagents.ts"),
+    @("$PiHome\extensions\lib\multi-agent-mode.ts", "agent/extensions/lib/multi-agent-mode.ts"),
+    @("$PiHome\extensions\lib\subagent-safety.ts", "agent/extensions/lib/subagent-safety.ts"),
+    @("$PiHome\extensions\subagents.README.md", "agent/extensions/subagents.README.md"),
+    @("$PiHome\extensions\codex-cli-extras.ts", "agent/extensions/codex-cli-extras.ts"),
+    @("$PiHome\extensions\side-conversation.ts", "agent/extensions/side-conversation.ts"),
+    @("$PiHome\extensions\plan-mode.ts", "agent/extensions/plan-mode.ts"),
+    @("$PiHome\extensions\memories.ts", "agent/extensions/memories.ts"),
+    @("$PiHome\extensions\personality.ts", "agent/extensions/personality.ts"),
+    @("$PiHome\extensions\introspection.ts", "agent/extensions/introspection.ts"),
+    @("$PiHome\extensions\background-procs.ts", "agent/extensions/background-procs.ts"),
+    @("$PiHome\extensions\terminal-title.ts", "agent/extensions/terminal-title.ts"),
+    @("$PiHome\extensions\pets.ts", "agent/extensions/pets.ts"),
+    @("$PiHome\extensions\context-tools.ts", "agent/extensions/context-tools.ts"),
+    @("$PiHome\extensions\current-time.ts", "agent/extensions/current-time.ts"),
+    @("$PiHome\extensions\rollout-budget.ts", "agent/extensions/rollout-budget.ts"),
+    @("$PiHome\extensions\rollout-budget.README.md", "agent/extensions/rollout-budget.README.md"),
+    @("$PiHome\extensions\compaction.ts", "agent/extensions/compaction.ts"),
+    @("$PiHome\extensions\compaction.README.md", "agent/extensions/compaction.README.md"),
+    @("$PiHome\extensions\context-diet.ts", "agent/extensions/context-diet.ts"),
+    @("$PiHome\extensions\context-diet.README.md", "agent/extensions/context-diet.README.md"),
+    @("$PiHome\extensions\tool-pairing-guard.ts", "agent/extensions/tool-pairing-guard.ts"),
+    @("$PiHome\extensions\tool-pairing-guard.README.md", "agent/extensions/tool-pairing-guard.README.md"),
+    @("$PiHome\skills\claude-code\SKILL.md", "agent/skills/claude-code/SKILL.md"),
+    @("$PiHome\skills\subagents\SKILL.md", "agent/skills/subagents/SKILL.md"),
+    @("$PiHome\roles\awaiter.json", "agent/roles/awaiter.json"),
+    @("$PiHome\roles\explorer.json", "agent/roles/explorer.json"),
+    @("$PiHome\roles\worker.json", "agent/roles/worker.json"),
+    @("$PiHome\execpolicy.example.json", "agent/execpolicy.example.json")
+)
+
+Write-Host "[links]"
+# Retired files can be hard links, so the vanished repo target cannot identify
+# them. Preserve them under non-loadable backup names, including broken symlinks.
+foreach ($name in @("compaction-diet.ts", "compaction-diet.README.md", "large-context-autocompact.ts", "large-context-autocompact.README.md")) {
+    $live = Join-Path "$PiHome\extensions" $name
+    $item = Get-Item -LiteralPath $live -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item -or $item.PSIsContainer) { continue }
+    $backup = "$live.pre-compaction.$([Guid]::NewGuid().ToString('N'))"
+    Move-Item -LiteralPath $live -Destination $backup
+    Write-Host "  retired:  $live -> $backup"
+}
+foreach ($pair in $links) { Install-LinkedFile $pair[0] $pair[1] }
+Write-Host "`n[copies - pi rewrites these]"
+Install-SettingsCopy "$PiHome\settings.json" "agent/settings.json"
+
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$pathParts = @($userPath -split ";" | Where-Object { $_ })
+$withoutBin = @($pathParts | Where-Object { $_.TrimEnd("\") -ine $BinDir.TrimEnd("\") })
+if ($pathParts.Count -eq 0 -or $pathParts[0].TrimEnd("\") -ine $BinDir.TrimEnd("\")) {
+    [Environment]::SetEnvironmentVariable("Path", (@($BinDir) + $withoutBin -join ";"), "User")
+    Write-Host "`nPATH: moved $BinDir to the front of your user PATH. Open a new terminal."
+} else {
+    Write-Host "`nPATH: $BinDir is already first in your user PATH."
+}
+
+Write-Host "`ndone. Verify in a new terminal with: where.exe pi"
+Write-Host "The $BinDir entries should precede the npm-global entries."
+Write-Host "In PowerShell, (Get-Command pi).Source should be $BinDir\pi.cmd"
+Write-Host "Note: hard links are the no-admin fallback. Re-run .\install.ps1 after git pull."

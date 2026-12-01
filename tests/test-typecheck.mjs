@@ -20,8 +20,8 @@
 // breaks contributors who just want to run the unit tests.
 
 import { execSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,17 +41,42 @@ function locatePiCodingAgent() {
 	if (process.env.PI_CODING_AGENT_DIR && existsSync(process.env.PI_CODING_AGENT_DIR)) {
 		return process.env.PI_CODING_AGENT_DIR;
 	}
+	const managed = join(homedir(), ".pi", "agent", "install");
+	const currentVersion = join(managed, "current-version");
+	if (existsSync(currentVersion)) {
+		const release = readFileSync(currentVersion, "utf8").trim();
+		const managedPkg = join(managed, "releases", release, "node_modules", "@earendil-works", "pi-coding-agent");
+		if (existsSync(join(managedPkg, "package.json"))) return managedPkg;
+	}
 	const piBin = which("pi");
 	if (piBin) {
 		try {
+			// npm's Windows shim is a real script rather than a symlink. Check the
+			// package beside it before walking upward from a resolved Unix shim.
+			const besideShim = join(dirname(piBin), "node_modules", "@earendil-works", "pi-coding-agent");
+			if (existsSync(join(besideShim, "package.json"))) return besideShim;
+
 			const real = realpathSync(piBin);
-			// real = .../lib/node_modules/@earendil-works/pi-coding-agent/dist/bin/pi.js (or similar)
 			let dir = dirname(real);
-			while (dir && dir !== "/" && !existsSync(join(dir, "package.json"))) dir = dirname(dir);
-			if (dir && existsSync(join(dir, "package.json"))) return dir;
+			while (dir) {
+				const pkg = join(dir, "package.json");
+				if (existsSync(pkg)) {
+					try {
+						if (JSON.parse(readFileSync(pkg, "utf8")).name === "@earendil-works/pi-coding-agent") return dir;
+					} catch { /* keep walking */ }
+				}
+				const parent = dirname(dir);
+				if (parent === dir) break; // Windows drive root or POSIX /
+				dir = parent;
+			}
 		} catch { /* fall through */ }
 	}
-	// Last resort: common Homebrew prefix
+	// npm root -g is reliable for native Windows installs and non-symlink shims.
+	try {
+		const npmRoot = execSync("npm root -g", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		const npmPkg = join(npmRoot, "@earendil-works", "pi-coding-agent");
+		if (existsSync(join(npmPkg, "package.json"))) return npmPkg;
+	} catch { /* fall through */ }
 	const guess = "/home/linuxbrew/.linuxbrew/lib/node_modules/@earendil-works/pi-coding-agent";
 	if (existsSync(guess)) return guess;
 	return null;
@@ -72,14 +97,14 @@ if (!existsSync(piIndex)) {
 // Each sibling workspace package (pi-ai, pi-agent-core, pi-tui) ships its own
 // .d.ts inside pi-coding-agent's nested node_modules. Tell tsc where each is.
 function siblingTypes(name) {
-	const p = join(piPkgDir, "node_modules", "@earendil-works", name, "dist", "index.d.ts");
-	return existsSync(p) ? p : null;
+	return siblingTypesAlt(`@earendil-works/${name}`, ["dist", "index.d.ts"]);
 }
 function siblingTypesAlt(name, ...rel) {
-	// some packages ship index.d.mts or similar — we try a couple of fallbacks
-	for (const r of rel) {
-		const p = join(piPkgDir, "node_modules", name, ...r);
-		if (existsSync(p)) return p;
+	for (const root of [join(piPkgDir, "node_modules"), resolve(piPkgDir, "../..")]) {
+		for (const r of rel) {
+			const p = join(root, name, ...r);
+			if (existsSync(p)) return p;
+		}
 	}
 	return null;
 }
@@ -97,6 +122,11 @@ if (typebox) paths.typebox = [typebox];
 // ─── tsc runner ────────────────────────────────────────────────────────────
 
 function findTsc() {
+	if (process.platform === "win32") {
+		const npxCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npx-cli.js");
+		if (existsSync(npxCli)) return { cmd: process.execPath, args: [npxCli, "-y", "-p", "typescript@5.6.3", "tsc"] };
+		return null;
+	}
 	// Prefer a local tsc if installed; else npx -y -p typescript@5.6.3 tsc.
 	const local = which("tsc");
 	if (local) return { cmd: local, args: [] };
@@ -131,13 +161,14 @@ try {
 			baseUrl: REPO_ROOT,
 			paths,
 		},
-		include: [join(REPO_ROOT, "agent/extensions/*.ts")],
+		include: [`${REPO_ROOT.replaceAll("\\", "/")}/agent/extensions/*.ts`],
 	};
 	const cfgPath = join(work, "tsconfig.json");
 	writeFileSync(cfgPath, JSON.stringify(tsconfig, null, 2));
 
 	log(`test-typecheck: tsc -p ${cfgPath}`);
 	const r = spawnSync(tsc.cmd, [...tsc.args, "-p", cfgPath], { encoding: "utf8" });
+	if (r.error) throw r.error;
 	const out = (r.stdout || "") + (r.stderr || "");
 
 	// Filter to real diagnostics — strip TS2307 ("Cannot find module") for

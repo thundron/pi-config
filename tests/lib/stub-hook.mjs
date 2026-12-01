@@ -37,6 +37,13 @@ function isStubbed(spec) {
 	return false;
 }
 
+function windowsPathToUrl(specifier) {
+	const suffixAt = specifier.search(/[?#]/);
+	const path = suffixAt < 0 ? specifier : specifier.slice(0, suffixAt);
+	const suffix = suffixAt < 0 ? "" : specifier.slice(suffixAt);
+	return pathToFileURL(path).href + suffix;
+}
+
 const STUB_SOURCE = [
 	"const makeStub = () => new Proxy(function(){}, {",
 	"  get(t, k) {",
@@ -77,6 +84,10 @@ export function resolve(specifier, context, next) {
 	if (isStubbed(specifier)) {
 		return { url: `pi-stub:${specifier}`, shortCircuit: true, format: "module" };
 	}
+	// With a custom ESM hook installed, Node 24 passes a Windows entry-point
+	// path through resolve() as a bare `C:\\...` specifier. Normalize it before
+	// the default resolver mistakes the drive letter for a URL scheme.
+	if (/^[A-Za-z]:[\\/]/.test(specifier)) return next(windowsPathToUrl(specifier), context);
 	return next(specifier, context);
 }
 
@@ -92,6 +103,7 @@ export function resolveSync(specifier, context, next) {
 	if (isStubbed(specifier)) {
 		return { url: `pi-stub:${specifier}`, shortCircuit: true, format: "module" };
 	}
+	if (/^[A-Za-z]:[\\/]/.test(specifier)) return next(windowsPathToUrl(specifier), context);
 	return next(specifier, context);
 }
 

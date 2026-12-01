@@ -12,20 +12,43 @@
 // pi's startup and the prompt would land before the agent loop is ready.
 // Usage: node tests/test-context-diet-e2e.mjs
 
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const EXTENSION = join(TEST_DIR, "..", "agent", "extensions", "context-diet.ts");
 const ROOT = mkdtempSync(join(tmpdir(), "ctx-diet-e2e-"));
 mkdirSync(join(ROOT, ".pi"), { recursive: true });
 
 const env = { ...process.env, PI_NO_SPOOF: "1", PI_OFFLINE: "1" };
 delete env.PI_GUARDIAN_LOADED;
 
+function piInvocation() {
+	if (process.platform !== "win32") return { command: "pi", prefix: [] };
+	const wrapper = join(homedir(), ".local", "bin", "pi-wrapper.cjs");
+	if (existsSync(wrapper)) return { command: process.execPath, prefix: [wrapper] };
+	const found = spawnSync("where.exe", ["pi.cmd"], { encoding: "utf8" }).stdout?.trim().split(/\r?\n/) ?? [];
+	for (const shim of found) {
+		const cli = join(dirname(shim), "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
+		if (existsSync(cli)) return { command: process.execPath, prefix: [cli] };
+	}
+	return { command: "pi", prefix: [] };
+}
+const invocation = piInvocation();
 const proc = spawn(
-	"pi",
-	["--mode", "rpc", "--no-context-files", "--no-tools", "--session-dir", join(ROOT, ".pi")],
+	invocation.command,
+	[
+		...invocation.prefix,
+		"--mode", "rpc",
+		"--no-context-files",
+		"--no-tools",
+		"--no-extensions",
+		"--extension", EXTENSION,
+		"--session-dir", join(ROOT, ".pi"),
+	],
 	{ env, cwd: ROOT, stdio: ["pipe", "pipe", "pipe"] },
 );
 

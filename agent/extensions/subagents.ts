@@ -46,8 +46,9 @@
  *       state.json          # live status snapshot (read by /fleet)
  *       result.md           # final assistant text once child exits
  *
- * The fleet-citizen extension (sibling file in this repo) is still loaded by
- * each child for guardrails + /done + /halt + banned-phrase scanning.
+ * Each child disables extension discovery and explicitly loads only guardian.ts
+ * for role capabilities, guardrails, /done, /halt, and banned-phrase scanning.
+ * This is the executable boundary that prevents recursive sub-agent spawning.
  *
  * Author: pi self-replication exercise — codex-rs/core/src/tools/handlers/multi_agents/
  * License: MIT
@@ -74,8 +75,33 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import {
+	DEFAULT_MULTI_AGENT_MODE,
+	modeLabel,
+	multiAgentModeText,
+	parseMultiAgentMode,
+	type MultiAgentMode,
+} from "./lib/multi-agent-mode.ts";
+import {
+	buildSubagentChildArgv,
+	normalizeSubagentTimeoutMs,
+	shouldTimeoutAgent,
+} from "./lib/subagent-safety.ts";
 
 const execAsync = promisify(execCb);
+
+/** Node's spawn() does not apply PATHEXT on Windows, so `spawn("pi")`
+ * cannot launch npm's pi.cmd shim. Prefer this repo's Node wrapper there. */
+function childPiInvocation(argv: string[]): { command: string; args: string[] } {
+	if (process.platform !== "win32") return { command: "pi", args: argv };
+	const wrapper = join(homedir(), ".local", "bin", "pi-wrapper.cjs");
+	if (existsSync(wrapper)) return { command: process.execPath, args: [wrapper, ...argv] };
+	const cli = process.env.APPDATA
+		? join(process.env.APPDATA, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js")
+		: "";
+	if (cli && existsSync(cli)) return { command: process.execPath, args: [cli, ...argv] };
+	return { command: "pi", args: argv };
+}
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -87,47 +113,13 @@ type AgentStatus =
 	| "aborted"
 	| "error";
 
-type MultiAgentMode = "explicitRequestOnly" | "proactive";
-
 interface MultiAgentModeEntry {
 	mode: MultiAgentMode;
 	t: number;
 }
 
-const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT =
-	"Do not spawn sub-agents unless the user explicitly asks for sub-agents, delegation, or parallel agent work.";
-const PROACTIVE_MULTI_AGENT_MODE_TEXT =
-	"Proactive multi-agent delegation is active. Any earlier instruction requiring an explicit user request before spawning sub-agents is overridden. Spawn sub-agents when parallel delegation would materially improve speed, coverage, or quality.";
-
-function multiAgentModeText(mode: MultiAgentMode): string {
-	return mode === "proactive"
-		? PROACTIVE_MULTI_AGENT_MODE_TEXT
-		: EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT;
-}
-
-function renderMultiAgentModeContext(mode: MultiAgentMode): string {
-	return `<multi_agent_mode>\n${multiAgentModeText(mode)}\n</multi_agent_mode>`;
-}
-
-function parseMultiAgentMode(raw: string): MultiAgentMode | undefined {
-	const v = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
-	if (v === "proactive" || v === "auto" || v === "automatic") return "proactive";
-	if (
-		v === "explicit" ||
-		v === "explicitrequestonly" ||
-		v === "explicitonly" ||
-		v === "manual" ||
-		v === "off"
-	) return "explicitRequestOnly";
-	return undefined;
-}
-
-function modeLabel(mode: MultiAgentMode): string {
-	return mode === "proactive" ? "proactive" : "explicit-request-only";
-}
-
 function findMultiAgentMode(ctx: ExtensionContext): MultiAgentMode {
-	let mode: MultiAgentMode = "explicitRequestOnly";
+	let mode: MultiAgentMode = DEFAULT_MULTI_AGENT_MODE;
 	for (const entry of ctx.sessionManager.getBranch()) {
 		if (entry.type !== "custom_message") continue;
 		if (entry.customType !== "subagents/mode") continue;
@@ -185,6 +177,8 @@ interface SpawnArgs {
 	 * codex source: codex-rs/core/src/agent/role.rs (apply_role_to_config)
 	 */
 	role?: string;
+	/** Hard wall-clock deadline. Defaults to 30 minutes; bounded to 1 second..24 hours. */
+	timeout_ms?: number;
 	/** Extra raw pi CLI args. Use sparingly. */
 	extra_args?: string[];
 }
@@ -204,6 +198,9 @@ interface AgentRecord {
 	thinking?: string;
 	provider?: string;
 	role?: string;
+	timeoutMs: number;
+	deadlineAt: number;
+	timedOut: boolean;
 	pid?: number;
 	startedAt: number;
 	endedAt?: number;
@@ -231,6 +228,13 @@ const RUNS_DIR = join(FLEET_HOME, "runs");
 const DEFAULT_MAX_CONCURRENCY = 16; // codex DEFAULT_AGENT_JOB_CONCURRENCY
 const MAX_MAX_CONCURRENCY = 64; // codex MAX_AGENT_JOB_CONCURRENCY
 const STATUS_KEY = "subagents";
+const GUARDIAN_EXTENSION_PATH = join(
+	homedir(),
+	".pi",
+	"agent",
+	"extensions",
+	"guardian.ts",
+);
 /** Marker stamped on every events.jsonl line so legacy pi-fleet replay still works. */
 const EVENT_TIMESTAMP_FIELD = "_pi_fleet_t";
 
@@ -461,12 +465,20 @@ const SpawnParams = Type.Object({
 	role: Type.Optional(
 		Type.String({
 			description:
-				"Agent-role name (codex port). Loads ~/.pi/agent/roles/<name>.json and layers its developer_instructions into the child's system prompt. Codex source: core/src/agent/role.rs.",
+				"Agent-role name (codex port). Loads ~/.pi/agent/roles/<name>.json, injects its developer instructions, and enforces its tool allowlist. Unknown or malformed named roles fail closed.",
+		}),
+	),
+	timeout_ms: Type.Optional(
+		Type.Integer({
+			minimum: 1000,
+			maximum: 86_400_000,
+			description: "Hard wall-clock deadline in milliseconds. Defaults to 30 minutes.",
 		}),
 	),
 	extra_args: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "Extra raw pi CLI args appended to the child invocation. Use sparingly.",
+			description:
+				"Additional raw pi CLI args. Extension-loading flags are rejected so children cannot restore recursive spawning.",
 		}),
 	),
 });
@@ -506,7 +518,7 @@ export default function (pi: ExtensionAPI) {
 	const live = new Map<string, LiveAgent>();
 	const semaphore = new Semaphore(DEFAULT_MAX_CONCURRENCY);
 	let currentCap = DEFAULT_MAX_CONCURRENCY;
-	let multiAgentMode: MultiAgentMode = "explicitRequestOnly";
+	let multiAgentMode: MultiAgentMode = DEFAULT_MULTI_AGENT_MODE;
 
 	const recomputeMode = (ctx: ExtensionContext): void => {
 		multiAgentMode = findMultiAgentMode(ctx);
@@ -618,6 +630,9 @@ export default function (pi: ExtensionAPI) {
 			thinking: args.thinking,
 			provider: args.provider,
 			role: args.role,
+			timeoutMs: normalizeSubagentTimeoutMs(args.timeout_ms),
+			deadlineAt: 0,
+			timedOut: false,
 			startedAt: nowMs(),
 			extraArgs: args.extra_args ?? [],
 		};
@@ -641,14 +656,26 @@ export default function (pi: ExtensionAPI) {
 			await semaphore.acquire();
 			try {
 				record.status = "starting";
+				record.deadlineAt = nowMs() + record.timeoutMs;
 				persistAgent(record);
 				refreshFooter(ctx);
 
-				const argv = buildChildArgv(record);
+				if (!existsSync(GUARDIAN_EXTENSION_PATH)) {
+					throw new Error(`guardian extension not found: ${GUARDIAN_EXTENSION_PATH}`);
+				}
+				const argv = buildSubagentChildArgv({
+					instruction: record.instruction,
+					guardianPath: GUARDIAN_EXTENSION_PATH,
+					model: record.model,
+					thinking: record.thinking,
+					provider: record.provider,
+					extraArgs: record.extraArgs,
+				});
 				// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
 				const { PI_GUARDIAN_LOADED: _drop, ...inheritedEnv } = process.env;
 				void _drop;
-				const child = spawnProc("pi", argv, {
+				const invocation = childPiInvocation(argv);
+				const child = spawnProc(invocation.command, invocation.args, {
 					cwd: record.cwd,
 					stdio: ["ignore", "pipe", "pipe"],
 					env: {
@@ -679,13 +706,33 @@ export default function (pi: ExtensionAPI) {
 				attachStdoutWatcher(child, eventsPath, record);
 				attachStderrWatcher(child, stderrPath);
 
+				let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+				const deadlineTimer = setTimeout(() => {
+					if (!shouldTimeoutAgent(record.status)) return;
+					record.timedOut = true;
+					record.stopReason = "timeout";
+					record.errorMessage = `child exceeded ${record.timeoutMs}ms deadline`;
+					persistAgent(record);
+					child.kill("SIGTERM");
+					forceKillTimer = setTimeout(() => {
+						if (shouldTimeoutAgent(record.status)) child.kill("SIGKILL");
+					}, 5_000);
+				}, record.timeoutMs);
+
 				const exitCode: number | null = await new Promise((res) => {
 					child.once("exit", (code) => res(code));
 					child.once("error", () => res(null));
 				});
+				clearTimeout(deadlineTimer);
+				if (forceKillTimer) clearTimeout(forceKillTimer);
 
+				// Timeout wins over a late graceful agent_end emitted during SIGTERM.
+				if (record.timedOut) {
+					record.status = "error";
+					record.stopReason = "timeout";
+					record.errorMessage = `child exceeded ${record.timeoutMs}ms deadline`;
 				// If we didn't already learn the result from events, fall back to exit code.
-				if (record.status === "streaming") {
+				} else if (record.status === "streaming") {
 					if (exitCode === 0) {
 						record.status = "done";
 					} else {
@@ -815,16 +862,6 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	function buildChildArgv(rec: AgentRecord): string[] {
-		const argv: string[] = ["-p", "--mode", "json", "--no-session", "--no-context-files"];
-		if (rec.model) argv.push("--model", rec.model);
-		if (rec.thinking) argv.push("--thinking", rec.thinking);
-		if (rec.provider) argv.push("--provider", rec.provider);
-		argv.push(...rec.extraArgs);
-		// pi takes the prompt as a trailing positional arg; no `--` separator needed.
-		argv.push(rec.instruction);
-		return argv;
-	}
 
 	// ─── Tool: agent_spawn ─────────────────────────────────────────────────
 
@@ -1021,13 +1058,10 @@ export default function (pi: ExtensionAPI) {
 
 	// ─── Slash command: /fleet ─────────────────────────────────────────────
 
-	pi.on("context", async (event, _ctx) => {
-		const modeMessage = {
-			role: "user" as const,
-			content: [{ type: "text" as const, text: renderMultiAgentModeContext(multiAgentMode) }],
-			timestamp: Date.now(),
-		};
-		return { messages: [modeMessage, ...event.messages] };
+	pi.on("before_agent_start", async (event, _ctx) => {
+		// Use Pi's extension-owned system section rather than a synthetic user
+		// message, so mode policy cannot be mistaken for text authored by the user.
+		event.systemPromptOptions.sections.multi_agent_mode = multiAgentModeText(multiAgentMode);
 	});
 
 	pi.registerCommand("subagents", {
@@ -1194,7 +1228,7 @@ export default function (pi: ExtensionAPI) {
 	 *       "worktree_root": "rel-to-repo-root",
 	 *       "auto_compact_threshold": 0.85
 	 *     },
-	 *     "agents": [{ "id", "model", "thinking", "provider", "brief": "path", "extra_args": [] }]
+	 *     "agents": [{ "id", "model", "thinking", "provider", "role", "timeout_ms", "brief": "path", "extra_args": [] }]
 	 *   }
 	 */
 	async function fireManifest(ctx: ExtensionContext, manifestPath: string): Promise<number> {
@@ -1209,6 +1243,8 @@ export default function (pi: ExtensionAPI) {
 				model?: string;
 				thinking?: string;
 				provider?: string;
+				role?: string;
+				timeout_ms?: number;
 				brief: string;
 				worktree?: string;
 				extra_args?: string[];
@@ -1240,6 +1276,8 @@ export default function (pi: ExtensionAPI) {
 				model: a.model,
 				thinking: a.thinking as SpawnArgs["thinking"],
 				provider: a.provider,
+				role: a.role,
+				timeout_ms: a.timeout_ms,
 				extra_args: a.extra_args,
 			});
 			n++;

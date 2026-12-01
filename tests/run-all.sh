@@ -21,6 +21,17 @@ else
   exit 127
 fi
 
+# Native Windows often has a broken Microsoft Store `python3.exe` alias while
+# the real interpreter is available as `python.exe`.
+if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+  PYTHON_RUNTIME="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+  PYTHON_RUNTIME="python"
+else
+  echo "tests/run-all.sh: need Python 3 on PATH" >&2
+  exit 127
+fi
+
 failed_steps=()
 
 run_step() {
@@ -41,10 +52,12 @@ case "$mode" in
   --quick)
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
+    run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs
     run_step "autocomplete contract"  $JS_RUNTIME tests/test-autocomplete.mjs
     run_step "execpolicy drift"       $JS_RUNTIME tests/test-execpolicy-drift.mjs
     run_step "execpolicy unit"        $JS_RUNTIME tests/test-execpolicy.mjs
     run_step "guardian tool_call"     $JS_RUNTIME tests/test-guardian-toolcall.mjs
+    run_step "guardian role tools"    $JS_RUNTIME tests/test-guardian-role-tools.mjs
     run_step "goal runtime race"      $JS_RUNTIME tests/test-goal-mode-runtime-race.mjs
     run_step "goal-mode tools"        $JS_RUNTIME tests/test-goal-mode-tools.mjs
     run_step "goal compaction race"   $JS_RUNTIME tests/test-goal-mode-compaction-race.mjs
@@ -57,26 +70,30 @@ case "$mode" in
     run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
     run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
     run_step "subagents mode"         $JS_RUNTIME tests/test-subagents-mode.mjs
+    run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
+    run_step "subagent safety MC/DC"  $JS_RUNTIME tests/test-mcdc-subagent-safety.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
     run_step "memories tools"         $JS_RUNTIME tests/test-memories-tools.mjs
     run_step "context-diet unit"      $JS_RUNTIME tests/test-context-diet.mjs
     run_step "compaction unit"        $JS_RUNTIME tests/test-compaction.mjs
     run_step "installer migration"    $JS_RUNTIME tests/test-install-migration.mjs
-    run_step "harness safety"         python3 tests/test-harness-safety.py
+    run_step "harness safety"         "$PYTHON_RUNTIME" tests/test-harness-safety.py
     run_step "context-diet e2e"       $JS_RUNTIME tests/test-context-diet-e2e.mjs
     run_step "tool-pairing-guard"     $JS_RUNTIME tests/test-tool-pairing-guard.mjs
     ;;
   harness)
     shift || true
-    run_step "harness ($*)"           python3 tests/harness.py "$@"
+    run_step "harness ($*)"           $PYTHON_RUNTIME tests/harness.py "$@"
     ;;
   all|"")
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
+    run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs
     run_step "autocomplete contract"  $JS_RUNTIME tests/test-autocomplete.mjs
     run_step "execpolicy drift"       $JS_RUNTIME tests/test-execpolicy-drift.mjs
     run_step "execpolicy unit"        $JS_RUNTIME tests/test-execpolicy.mjs
     run_step "guardian tool_call"     $JS_RUNTIME tests/test-guardian-toolcall.mjs
+    run_step "guardian role tools"    $JS_RUNTIME tests/test-guardian-role-tools.mjs
     run_step "goal runtime race"      $JS_RUNTIME tests/test-goal-mode-runtime-race.mjs
     run_step "goal-mode tools"        $JS_RUNTIME tests/test-goal-mode-tools.mjs
     run_step "goal compaction race"   $JS_RUNTIME tests/test-goal-mode-compaction-race.mjs
@@ -89,15 +106,17 @@ case "$mode" in
     run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
     run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
     run_step "subagents mode"         $JS_RUNTIME tests/test-subagents-mode.mjs
+    run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
+    run_step "subagent safety MC/DC"  $JS_RUNTIME tests/test-mcdc-subagent-safety.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
     run_step "memories tools"         $JS_RUNTIME tests/test-memories-tools.mjs
     run_step "context-diet unit"      $JS_RUNTIME tests/test-context-diet.mjs
     run_step "compaction unit"        $JS_RUNTIME tests/test-compaction.mjs
     run_step "installer migration"    $JS_RUNTIME tests/test-install-migration.mjs
-    run_step "harness safety"         python3 tests/test-harness-safety.py
+    run_step "harness safety"         "$PYTHON_RUNTIME" tests/test-harness-safety.py
     run_step "context-diet e2e"       $JS_RUNTIME tests/test-context-diet-e2e.mjs
     run_step "tool-pairing-guard"     $JS_RUNTIME tests/test-tool-pairing-guard.mjs
-    run_step "harness (all)"          python3 tests/harness.py
+    run_step "harness (all)"          $PYTHON_RUNTIME tests/harness.py
     ;;
   *)
     echo "unknown mode: $mode (try --help)" >&2

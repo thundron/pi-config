@@ -20,16 +20,19 @@ try {
     assert.equal(result?.systemPrompt, provider === 'anthropic' ? 'custom preamble\nproject instructions' : undefined);
     assert.equal(options.customPrompt, 'default preamble');
   }
-  const wrapper = fileURLToPath(new URL('../bin/pi', import.meta.url));
-  const extension = fileURLToPath(new URL('../bin/anthropic-prompt.ts', import.meta.url));
-  const fake = join(tmp, 'pi-real');
-  writeFileSync(fake, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
-  const argv = (args, env = {}) => execFileSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, PI_REAL: fake, PI_NO_SPOOF: '0', ...env } }).trimEnd().split('\n');
-  assert.deepEqual(argv(['hello world']), ['-e', extension, 'hello world']);
-  for (const args of [['--system-prompt', 'mine'], ['--system-prompt-file', file], ['--version']]) assert.deepEqual(argv(args), args);
-  assert.deepEqual(argv(['hello'], { PI_NO_SPOOF: '1' }), ['hello']);
-  assert.deepEqual(argv(['hello'], { PI_PROMPT_FILE: join(tmp, 'missing') }), ['hello']);
-  console.log('Provider prompt and wrapper checks passed.');
+  // Native Windows exercises its own launcher in test-pi-wrapper.mjs.
+  if (process.platform !== 'win32') {
+    const wrapper = fileURLToPath(new URL('../bin/pi', import.meta.url));
+    const extension = fileURLToPath(new URL('../bin/anthropic-prompt.ts', import.meta.url));
+    const fake = join(tmp, 'pi-real');
+    writeFileSync(fake, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+    const argv = (args, env = {}) => execFileSync(wrapper, args, { encoding: 'utf8', env: { ...process.env, PI_REAL: fake, PI_NO_SPOOF: '0', ...env } }).trimEnd().split('\n');
+    assert.deepEqual(argv(['hello world']), ['-e', extension, 'hello world']);
+    for (const args of [['--system-prompt', 'mine'], ['--system-prompt-file', file], ['--version']]) assert.deepEqual(argv(args), args);
+    assert.deepEqual(argv(['hello'], { PI_NO_SPOOF: '1' }), ['hello']);
+    assert.deepEqual(argv(['hello'], { PI_PROMPT_FILE: join(tmp, 'missing') }), ['hello']);
+  }
+  console.log('Provider prompt checks passed.');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

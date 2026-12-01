@@ -20,6 +20,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 
+# Native Windows may expose a legacy cp1252 console even inside Git Bash.
+# The harness uses Unicode pass/fail markers, so make its output deterministic.
+if os.name == "nt":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+
+
 # ─── Tunables ──────────────────────────────────────────────────────────────
 
 WARMUP_BEFORE_FIRST_PROMPT_SEC = 1.5  # let extension session_start finish
@@ -129,11 +136,13 @@ def s_codex_cli_extras() -> ExtensionTest:
         name="codex-cli-extras",
         scenarios=[
             Scenario("diff non-repo", "/diff", expect_notify_contains="not inside a git repository", expect_notify_type="warning"),
-            Scenario("review uncommitted", "/review", expect_notify_contains="current changes"),
+            Scenario("review custom text", "/review look at perf hotspots", expect_notify_contains="perf hotspots"),
+            # The successful review above submits an offline user turn. Exercise
+            # the default target too, but don't race its ctx.isIdle() outcome.
+            Scenario("review uncommitted", "/review", streaming="steer"),
             Scenario("review missing branch", "/review base", streaming="steer", expect_notify_contains="Usage"),
             Scenario("review base alias", "/review branch", streaming="steer", expect_notify_contains="Usage"),
             Scenario("review missing commit", "/review commit", streaming="steer", expect_notify_contains="Usage"),
-            Scenario("review custom text", "/review look at perf hotspots", streaming="steer", expect_notify_contains="perf hotspots"),
             Scenario("feedback", "/feedback", streaming="steer", expect_notify_contains="feedback"),
             Scenario("rollout no session", "/rollout", expect_notify_contains="Rollout"),
             # AGENTS.md pre-created in setup → hits the "already exists" guard.
@@ -301,6 +310,7 @@ def s_pets() -> ExtensionTest:
 def s_context_diet() -> ExtensionTest:
     return ExtensionTest(
         name="context-diet",
+        extra_flags=["--no-extensions", "--extension", str(Path(__file__).resolve().parents[1] / "agent/extensions/context-diet.ts")],
         scenarios=[
             Scenario("show default", "/context-diet", expect_notify_contains="enabled:           true"),
             Scenario("status alias", "/context-diet status", expect_notify_contains="calls processed"),
@@ -399,6 +409,25 @@ ALL: dict[str, ExtensionTest] = {
 # ─── Runner ──────────────────────────────────────────────────────────────
 
 
+def pi_command() -> List[str]:
+    """Return an argv prefix that can launch pi without shell=True."""
+    if os.name != "nt":
+        return ["pi"]
+    # CreateProcess cannot execute npm's .cmd shim directly. Launch the real
+    # JS CLI with Node; extension loading still comes from ~/.pi/agent.
+    node = shutil.which("node")
+    if node:
+        launcher = Path.home() / ".pi" / "agent" / "bin" / "pi-launcher.js"
+        if launcher.is_file():
+            return [node, str(launcher)]
+    appdata = os.environ.get("APPDATA")
+    if node and appdata:
+        cli = Path(appdata) / "npm" / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "cli.js"
+        if cli.exists():
+            return [node, str(cli)]
+    return ["pi"]
+
+
 def run_extension_test(test: ExtensionTest) -> tuple[bool, List[str], int]:
     """Run one extension's scenarios in a pi --mode rpc subprocess; return (ok, reasons, notify_count)."""
 
@@ -411,7 +440,7 @@ def run_extension_test(test: ExtensionTest) -> tuple[bool, List[str], int]:
             test.setup(cwd)
 
         rpc_args = [
-            "pi",
+            *pi_command(),
             "--mode",
             "rpc",
             "--no-context-files",
@@ -432,7 +461,7 @@ def run_extension_test(test: ExtensionTest) -> tuple[bool, List[str], int]:
             "PI_OFFLINE": "1",
             # Memory scenarios include clear/wipe/rm; never touch the user's
             # persistent registry, even when PI_MEMORIES_DIR is already set.
-            "PI_MEMORIES_DIR": f"{cwd}/memories",
+            "PI_MEMORIES_DIR": os.path.join(cwd, "memories"),
         }
 
         proc = subprocess.Popen(

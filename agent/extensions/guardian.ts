@@ -59,6 +59,7 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { resolveRoleTools } from "./lib/subagent-safety.ts";
 
 const execAsync = promisify(exec);
 
@@ -110,6 +111,8 @@ const BANNED_PHRASES: string[] = (() => {
  */
 interface AgentRoleSpec {
 	developer_instructions?: string;
+	/** Exact tool names the role may use. Missing/malformed lists fail closed. */
+	tools?: unknown;
 	/** Free-form; kept for forward-compat with codex's richer schema. */
 	[k: string]: unknown;
 }
@@ -569,6 +572,7 @@ export default function guardian(pi: ExtensionAPI): void {
 	delete process.env.PI_GUARDIAN_LOADED; // scrub any pre-fix leak
 
 	const role = loadRole(ROLE_NAME);
+	const roleTools = resolveRoleTools(IN_SUBAGENT, ROLE_NAME, role);
 	const execpolicy = loadExecPolicy();
 	logGuardian(
 		`guardian loaded  in_subagent=${IN_SUBAGENT}  role=${ROLE_NAME || "(none)"}  ` +
@@ -585,6 +589,11 @@ export default function guardian(pi: ExtensionAPI): void {
 	// ─── 1 + 2: identity + agent-role context injection ───────────────────
 
 	pi.on("session_start", async (_event, ctx) => {
+		if (roleTools) {
+			// Executable capability policy: prompt instructions alone are not a
+			// permission boundary. Empty means an invalid named role failed closed.
+			pi.setActiveTools(roleTools);
+		}
 		if (IN_SUBAGENT && ctx.hasUI) {
 			ctx.ui.setStatus("guardian", footerTag());
 			try {

@@ -1,29 +1,28 @@
 #!/usr/bin/env node
-// Unit tests for subagents MultiAgentV2 mode controls/context injection.
+// Unit tests for subagents mode controls and extension-owned prompt guidance.
 // Usage: node tests/test-subagents-mode.mjs
 
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 if (!process.env.PI_SUBAGENTS_MODE_TEST_BOOTSTRAPPED) {
-	{
-		const hook = resolve(__dirname, "lib", "stub-hook-register.mjs");
-		const r = spawnSync(
-			process.execPath,
-			[
-				"--experimental-strip-types",
-				"--no-warnings=DeprecationWarning",
-				"--import",
-				hook,
-				fileURLToPath(import.meta.url),
-			],
-			{ stdio: "inherit", env: { ...process.env, PI_SUBAGENTS_MODE_TEST_BOOTSTRAPPED: "1" } },
-		);
-		process.exit(r.status ?? 1);
-	}
+	const hook = resolve(__dirname, "lib", "stub-hook-register.mjs");
+	const r = spawnSync(
+		process.execPath,
+		[
+			"--experimental-strip-types",
+			"--no-warnings=DeprecationWarning",
+			"--import",
+			pathToFileURL(hook).href,
+			"--eval",
+			`import(${JSON.stringify(import.meta.url)})`,
+		],
+		{ stdio: "inherit", env: { ...process.env, PI_SUBAGENTS_MODE_TEST_BOOTSTRAPPED: "1" } },
+	);
+	process.exit(r.status ?? 1);
 }
 
 const EXT_PATH = resolve(__dirname, "..", "agent", "extensions", "subagents.ts");
@@ -72,49 +71,76 @@ function ctxFor(branch = []) {
 }
 
 async function emit(event, payload, ctx) {
-	for (const h of handlers.get(event) ?? []) await h(payload, ctx);
+	const results = [];
+	for (const h of handlers.get(event) ?? []) results.push(await h(payload, ctx));
+	return results;
 }
 
-async function contextText(ctx, messagesIn = []) {
-	let messagesOut = messagesIn;
-	for (const h of handlers.get("context") ?? []) {
-		const result = await h({ messages: messagesOut }, ctx);
-		if (result?.messages) messagesOut = result.messages;
-	}
-	return messagesOut[0]?.content?.[0]?.text ?? "";
+async function modeSection(ctx, prompt = "real user instruction") {
+	const event = {
+		messageType: "user",
+		prompt,
+		images: [],
+		systemPrompt: "base system prompt",
+		systemPromptOptions: { sections: { existing_section: "keep me" } },
+	};
+	const results = await emit("before_agent_start", event, ctx);
+	return { event, results };
 }
 
 console.log("=== registration ===");
 ok("registers /subagents", commands.has("subagents"));
-ok("registers context hook", (handlers.get("context") ?? []).length > 0);
+ok("registers before_agent_start hook", (handlers.get("before_agent_start") ?? []).length > 0);
+ok("does not inject synthetic context messages", (handlers.get("context") ?? []).length === 0);
 ok("registers subagent_spawn", tools.some((t) => t.name === "subagent_spawn"));
 
-console.log("\n=== default explicit mode ===");
+console.log("\n=== default proactive mode and attribution ===");
 {
 	const ctx = ctxFor([]);
 	await emit("session_start", {}, ctx);
-	const text = await contextText(ctx);
-	ok("injects multi_agent_mode marker", text.startsWith("<multi_agent_mode>"));
-	ok("default tells model not to spawn unless explicit", text.includes("Do not spawn sub-agents unless the user explicitly asks"));
+	const { event, results } = await modeSection(ctx);
+	const text = event.systemPromptOptions.sections.multi_agent_mode;
+	ok("default enables proactive delegation", text.includes("Proactive delegation is enabled"), text);
+	ok("guidance identifies extension authorship", text.includes("Extension-generated") && text.includes("not authored by the user"), text);
+	ok("default does not claim a user request", text.includes("does not mean the user requested delegation"), text);
+	ok("default preserves real user preferences", text.includes("must not override the user's actual instructions or stated preferences"), text);
+	ok("existing system sections remain intact", event.systemPromptOptions.sections.existing_section === "keep me");
+	ok("hook adds no synthetic message", results.every((result) => result === undefined), JSON.stringify(results));
+	ok("real user prompt remains unchanged", event.prompt === "real user instruction", event.prompt);
 }
 
-console.log("\n=== /subagents mode proactive ===");
+console.log("\n=== deliberate explicit mode changes current session ===");
 {
 	const ctx = ctxFor([]);
-	await commands.get("subagents").handler("mode proactive", ctx);
-	ok("persists proactive mode entry", messages.some((m) => m.customType === "subagents/mode" && m.details?.mode === "proactive"), JSON.stringify(messages));
-	const text = await contextText(ctx);
-	ok("injects proactive guidance", text.includes("Proactive multi-agent delegation is active"));
-	ok("notifies user", ctx.notifications.some((n) => n.message.includes("proactive") && n.type === "info"), JSON.stringify(ctx.notifications));
+	await commands.get("subagents").handler("mode manual", ctx);
+	ok("manual alias persists explicit mode entry", messages.some((m) => m.customType === "subagents/mode" && m.details?.mode === "explicitRequestOnly"), JSON.stringify(messages));
+	const { event } = await modeSection(ctx);
+	const text = event.systemPromptOptions.sections.multi_agent_mode;
+	ok("explicit choice applies on next run", text.includes("Explicit-request-only delegation is enabled"), text);
+	ok("explicit choice still requires a user request", text.includes("Do not spawn sub-agents unless the user explicitly asks"), text);
+	ok("notifies user", ctx.notifications.some((n) => n.message.includes("explicit-request-only") && n.type === "info"), JSON.stringify(ctx.notifications));
 }
 
-console.log("\n=== persisted mode reconstructed on session_start ===");
+console.log("\n=== branch restore preserves latest deliberate choice ===");
 {
-	const branch = [{ type: "custom_message", customType: "subagents/mode", details: { mode: "proactive", t: 1 } }];
+	const branch = [
+		{ type: "custom_message", customType: "subagents/mode", details: { mode: "explicitRequestOnly", t: 1 } },
+		{ type: "custom_message", customType: "unrelated", details: { mode: "proactive", t: 2 } },
+		{ type: "custom_message", customType: "subagents/mode", details: { mode: "proactive", t: 3 } },
+	];
+	const ctx = ctxFor(branch);
+	await emit("session_tree", {}, ctx);
+	const { event } = await modeSection(ctx);
+	ok("session_tree restores latest mode entry", event.systemPromptOptions.sections.multi_agent_mode.includes("Proactive delegation is enabled"));
+}
+
+console.log("\n=== persisted explicit mode reconstructed on session_start ===");
+{
+	const branch = [{ type: "custom_message", customType: "subagents/mode", details: { mode: "explicitRequestOnly", t: 1 } }];
 	const ctx = ctxFor(branch);
 	await emit("session_start", {}, ctx);
-	const text = await contextText(ctx);
-	ok("session_start restores proactive mode", text.includes("Proactive multi-agent delegation is active"));
+	const { event } = await modeSection(ctx);
+	ok("session_start restores explicit mode", event.systemPromptOptions.sections.multi_agent_mode.includes("Explicit-request-only delegation is enabled"));
 }
 
 console.log("\n=== invalid mode help ===");
