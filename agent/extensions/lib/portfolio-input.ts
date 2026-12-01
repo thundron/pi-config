@@ -36,15 +36,16 @@ function strings(value: unknown, at: string): string[] {
 	return array(value, at).map((entry, i) => string(entry, `${at}[${i}]`));
 }
 
-function parsePortfolioDesign(text: string): PortfolioDesign {
+export function parsePortfolioDesign(text: string): PortfolioDesign {
 	let value: unknown;
 	try {
 		value = JSON.parse(text);
 	} catch {
 		throw new Error("Portfolio design is not valid JSON");
 	}
-	const design = object(value, "design", ["revision", "capacity", "components", "items"]);
+	const design = object(value, "design", ["revision", "capacity", "components", "items"], ["acceptance"]);
 	return {
+		...(Object.hasOwn(design, "acceptance") ? { acceptance: string(design.acceptance, "design.acceptance") } : {}),
 		revision: number(design.revision, "design.revision"),
 		capacity: number(design.capacity, "design.capacity"),
 		components: array(design.components, "design.components").map((entry, i) => {

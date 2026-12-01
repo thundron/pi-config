@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { assertClosable, createPortfolio, dispatch, recordMilestone } from "../agent/extensions/lib/portfolio.ts";
+import { assertClosable, createPortfolio, dispatch, recordMilestone, retryBlocked } from "../agent/extensions/lib/portfolio.ts";
 
 const input = {
 	revision: 1,
@@ -23,6 +23,10 @@ assert.throws(() => dispatchOne(blocked, "seam"), /Unverified prerequisite: stor
 assert.equal(dispatchOne(blocked, "view").milestones.get("view").state, "active");
 assert.throws(() => assertClosable(blocked, 1), /Unverified item/);
 assert.equal(base.milestones.size, 0);
+assert.throws(() => retryBlocked(working, 1, "store"), /not blocked/);
+assert.throws(() => retryBlocked(base, 1, "store"), /not blocked/);
+assert.throws(() => retryBlocked(blocked, 0, "store"), /Stale/);
+assert.equal(dispatchOne(retryBlocked(blocked, 1, "store"), "store").milestones.get("store").state, "active");
 assert.throws(() => dispatchOne(base, "seam"), /Unverified prerequisite: store/);
 assert.throws(() => mark(base, "store", "collected"), /Invalid milestone/);
 assert.throws(() => assertClosable(base, 1), /Unverified item/);

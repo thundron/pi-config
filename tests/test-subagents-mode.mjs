@@ -269,7 +269,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 			registerTool: (tool) => deadlineTools.set(tool.name, tool),
 			getActiveTools: () => activeTools,
 			setActiveTools: (tools) => { activeTools = tools; },
-			appendEntry: (type, details) => portfolioEntries.push({ type, details }),
+			appendEntry: (customType, data) => portfolioEntries.push({ type: "custom", customType, data }),
 		};
 		deadlineModule.default(mockApi);
 		let stale = false;
@@ -362,7 +362,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 
 		console.log("\n=== opt-in portfolio launches and reconciles work ===");
 		const portfolioCommand = (input) => localCommands.get("portfolio").handler(input, ctx);
-		const plan = { revision: 1, capacity: 1, components: [{ id: "product" }], items: [
+		const plan = { revision: 1, capacity: 1, acceptance: "accept.mjs", components: [{ id: "product" }], items: [
 			{ id: "source", component: "product", writes: ["source.txt"], needs: [] },
 			{ id: "integrate", component: "product", writes: [], needs: ["source"] },
 		] };
@@ -387,7 +387,11 @@ console.log("\n=== child runtime limits are opt-in ===");
 			assert.equal(result.status, 0, result.stderr);
 		};
 		git("init", "-q");
-		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture", "--allow-empty");
+		writeFileSync(join(home, ".gitignore"), "/fleet/\n/.pi/\n");
+		writeFileSync(join(home, "accept.mjs"), "console.log('fixture passes');\n");
+		git("add", ".gitignore", "accept.mjs", "my design.json");
+		const commit = (name) => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", name, "--allow-empty");
+		commit("fixture");
 		await portfolioCommand("start my design.json");
 		for (const item of ["source", "integrate"]) {
 			const result = await wave(item);
@@ -399,6 +403,21 @@ console.log("\n=== child runtime limits are opt-in ===");
 			await portfolioCommand(`verify ${item} local fixture passed`);
 			assert.match(ctx.notifications.at(-1).message, new RegExp(`${item} \\(product\\): verified`));
 		}
+		await portfolioCommand("close");
+		assert.match(ctx.notifications.at(-1).message, /Run \/portfolio accept/);
+		await portfolioCommand("accept");
+		assert.match(ctx.notifications.at(-1).message, /Acceptance passed/);
+		await lifecycle.get("session_shutdown")({ reason: "reload" }, ctx);
+		deadlineModule.default(mockApi);
+		const reloadContext = { ...ctx, sessionManager: { ...ctx.sessionManager, getBranch: () => portfolioEntries } };
+		await lifecycle.get("session_start")({ reason: "reload" }, reloadContext);
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /Acceptance recorded at/);
+		commit("different snapshot");
+		await portfolioCommand("close");
+		assert.match(ctx.notifications.at(-1).message, /Acceptance is stale/);
+		await portfolioCommand("accept");
+		assert.match(ctx.notifications.at(-1).message, /Acceptance passed/);
 		await portfolioCommand("close");
 		assert.match(ctx.notifications.at(-1).message, /verified and closed/);
 		assert.ok(!activeTools.includes("portfolio_dispatch"));
@@ -448,10 +467,25 @@ console.log("\n=== child runtime limits are opt-in ===");
 		assert.deepEqual(reportingChild.signals, ["SIGTERM"], "agent_end is not process exit");
 		assert.equal((await pendingWait).details.agents[0].status, "aborted");
 		assert.ok(!activeTools.includes("portfolio_dispatch"));
-		assert.deepEqual(portfolioEntries.at(-1), {
-			type: "portfolio/interrupted", details: { revision: 1, reason: "reload", unverified: ["source", "integrate"] },
-		});
-		ok("reload deactivates portfolio dispatch and records interrupted work", true);
+		assert.equal(portfolioEntries.at(-1).customType, "portfolio/interrupted");
+		assert.deepEqual(portfolioEntries.at(-1).data.unverified, ["source", "integrate"]);
+		assert.deepEqual(portfolioEntries.at(-1).data.agents, [[reported, "source"]]);
+		stale = false;
+		deadlineModule.default(mockApi);
+		const countBeforeRestore = children.length;
+		await lifecycle.get("session_start")({ reason: "reload" }, { ...ctx, sessionManager: { ...ctx.sessionManager, getBranch: () => portfolioEntries } });
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
+		assert.equal(children.length, countBeforeRestore, "reload must not launch workers");
+		assert.ok(activeTools.includes("portfolio_dispatch"));
+		await portfolioCommand("retry source reconciled");
+		assert.match(ctx.notifications.at(-1).message, /source \(product\): ready/);
+		const resumed = (await wave("source")).details.results[0].agent;
+		assert.ok(resumed);
+		assert.notEqual(resumed, reported);
+		await finish(resumed);
+		await portfolioCommand("abandon");
+		ok("reload restores the graph without old processes, and explicit retry uses a new lease", true);
 	} finally {
 		mock.timers.reset();
 		childProcess.spawn = originalSpawn;

@@ -401,9 +401,9 @@ git diff agent/settings.json
 ## Portfolio orchestration
 
 For independently owned project lanes, `/portfolio start <design.json>` opts
-into graph-based dispatch and operator-confirmed closure. See
-[the design and usage](ORCHESTRATION-DESIGN.md). The mode is session-scoped;
-normal subagent use is unchanged unless you open a portfolio.
+into graph-based dispatch, snapshot-bound acceptance, and checkpoint recovery.
+See [the design and usage](ORCHESTRATION-DESIGN.md). Normal subagent use is
+unchanged unless you open a portfolio.
 
 ## Engineering and tests
 

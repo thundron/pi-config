@@ -64,6 +64,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -89,8 +90,10 @@ import {
 	shouldTimeoutAgent,
 } from "./lib/subagent-safety.ts";
 
-import { assertClosable, createPortfolio, dispatch, recordMilestone, type Portfolio } from "./lib/portfolio.ts";
+import { assertClosable, createPortfolio, dispatch, recordMilestone, retryBlocked, type Portfolio } from "./lib/portfolio.ts";
 import { loadPortfolioDesign } from "./lib/portfolio-input.ts";
+import { portfolioCommit, runPortfolioAcceptance, type AcceptanceEvidence } from "./lib/portfolio-acceptance.ts";
+import { checkpointPortfolio, restorePortfolioCheckpoint } from "./lib/portfolio-recovery.ts";
 
 const execAsync = promisify(execCb);
 // git with its arguments as an array: no shell, so paths need no quoting
@@ -534,8 +537,13 @@ export default function (pi: ExtensionAPI) {
 	let nextAutoId = 1;
 
 	const live = new Map<string, LiveAgent>();
-	let portfolio: { state: Portfolio; agents: Map<string, string>; cwd: string } | undefined;
+	type OpenPortfolio = { state: Portfolio; agents: Map<string, string>; cwd: string; evidence?: AcceptanceEvidence };
+	let portfolio: OpenPortfolio | undefined;
+	const savePortfolio = (current: OpenPortfolio) => {
+		pi.appendEntry("portfolio/checkpoint", checkpointPortfolio(current.state, current.cwd, current.evidence));
+	};
 	let portfolioSequence = 0;
+	const portfolioGeneration = randomUUID().slice(0, 12);
 	let startingUnmanaged = 0;
 	const portfolioTool = "portfolio_dispatch";
 	const portfolioStatusKey = "portfolio";
@@ -1005,6 +1013,7 @@ export default function (pi: ExtensionAPI) {
 			const current = portfolio;
 			if (current && !sessionShuttingDown) {
 				const revision = current.state.design.revision;
+				const before = current.state;
 				for (const target of targets) {
 					if (!target.settled) continue;
 					const { record } = target;
@@ -1016,6 +1025,7 @@ export default function (pi: ExtensionAPI) {
 						evidence: `subagent ${record.id}: ${failure ?? `${record.status} (exit code ${target.exitCode ?? "unknown"})`}`,
 					});
 				}
+				if (before !== current.state) savePortfolio(current);
 			}
 			const records = targets.map((a) => a.record);
 			const lines = [
@@ -1136,6 +1146,7 @@ export default function (pi: ExtensionAPI) {
 		const { design, milestones } = portfolio.state;
 		const agentsByItem = new Map([...portfolio.agents].map(([agent, item]) => [item, agent]));
 		return [`Portfolio revision ${design.revision} open (capacity ${design.capacity})`,
+			portfolio.evidence ? `Acceptance recorded at ${portfolio.evidence.commit}; close checks for staleness.` : "Acceptance not recorded.",
 			...design.items.map(({ id, component, needs }) => {
 				const milestone = milestones.get(id);
 				const pending = needs.filter((need) => milestones.get(need)?.state !== "verified");
@@ -1166,7 +1177,10 @@ export default function (pi: ExtensionAPI) {
 			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
 			const { revision, assignments } = args as { revision: number; assignments: { id: string; instruction: string }[] };
 			const sequence = ++portfolioSequence;
-			current.state = dispatch(current.state, revision, assignments.map(({ id }) => id));
+			const admitted = dispatch(current.state, revision, assignments.map(({ id }) => id));
+			savePortfolio({ ...current, state: admitted, evidence: undefined });
+			current.state = admitted;
+			current.evidence = undefined;
 			let parentRef: string | undefined;
 			let preflightError: string | undefined;
 			try {
@@ -1183,7 +1197,7 @@ export default function (pi: ExtensionAPI) {
 					if (preflightError) throw new Error(preflightError);
 					if (sessionShuttingDown || signal?.aborted) throw new Error("Dispatch cancelled before launch");
 					const item = current.state.design.items.find((candidate) => candidate.id === id)!;
-					const agentId = `portfolio-${sequence}-${id}`;
+					const agentId = `portfolio-${portfolioGeneration}-${sequence}-${id}`;
 					const record = await spawnAgent(ctx, {
 						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
 						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
@@ -1197,12 +1211,13 @@ export default function (pi: ExtensionAPI) {
 					results.push({ item: id, error: message });
 				}
 			}
+			if (!sessionShuttingDown) savePortfolio(current);
 			return { content: [{ type: "text", text: JSON.stringify(results) }], details: { results } };
 		},
 	});
 
 	pi.registerCommand("portfolio", {
-		description: "Opt-in orchestration: start <design.json>, status, verify <item> <evidence>, close, abandon",
+		description: "Opt-in orchestration: start <design.json>, status, verify <item> <evidence>, retry <item> reconciled, accept, close, abandon",
 		async handler(raw, ctx) {
 			const [action, ...args] = raw.trim().split(/\s+/);
 			try {
@@ -1227,37 +1242,82 @@ export default function (pi: ExtensionAPI) {
 					if (!pi.getActiveTools().includes(portfolioTool)) {
 						throw new Error("Portfolio dispatch is excluded by this session's tool configuration");
 					}
-					portfolio = { state, agents: new Map(), cwd: ctx.cwd };
+					const opened = { state, agents: new Map<string, string>(), cwd: ctx.cwd };
+					try { savePortfolio(opened); } catch (error) {
+						pi.setActiveTools(activeTools);
+						throw error;
+					}
+					portfolio = opened;
 					if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${state.design.revision} open`);
 					ctx.ui.notify(portfolioStatus(), "info");
 					return;
 				}
 				if (!portfolio) throw new Error("No portfolio open");
-				const { state } = portfolio;
+				const current = portfolio;
+				const { state } = current;
 				const revision = state.design.revision;
 				switch (action) {
-					case "verify":
-						portfolio.state = recordMilestone(state, revision, args[0], { state: "verified", evidence: args.slice(1).join(" ") });
+					case "verify": {
+						const verified = recordMilestone(state, revision, args[0], { state: "verified", evidence: args.slice(1).join(" ") });
+						savePortfolio({ ...current, state: verified, evidence: undefined });
+						current.state = verified;
+						current.evidence = undefined;
 						ctx.ui.notify(portfolioStatus(), "info");
 						return;
-					case "close":
+					}
+					case "retry": {
+						if (args.length !== 2 || args[1] !== "reconciled") {
+							throw new Error("Inspect the old worker, branch, and worktree before /portfolio retry <item> reconciled");
+						}
+						const stateAfterRetry = retryBlocked(state, revision, args[0]);
+						savePortfolio({ ...current, state: stateAfterRetry, evidence: undefined });
+						current.state = stateAfterRetry;
+						current.evidence = undefined;
+						for (const [agent, item] of current.agents) if (item === args[0]) current.agents.delete(agent);
+						ctx.ui.notify(portfolioStatus(), "info");
+						return;
+					}
+					case "accept": {
 						assertClosable(state, revision);
+						const check = state.design.acceptance;
+						if (!check) throw new Error("This design must declare an acceptance script");
+						if (current.evidence) {
+							savePortfolio({ ...current, evidence: undefined });
+							current.evidence = undefined;
+						}
+						const evidence = await runPortfolioAcceptance(current.cwd, revision, check);
+						if (sessionShuttingDown || portfolio !== current || current.state !== state) return;
+						savePortfolio({ ...current, evidence });
+						current.evidence = evidence;
+						ctx.ui.notify(`Acceptance passed: ${evidence.check} at ${evidence.commit}`, "info");
+						return;
+					}
+					case "close": {
+						assertClosable(state, revision);
+						const evidence = current.evidence;
+						if (!evidence || evidence.revision !== revision || evidence.check !== state.design.acceptance) {
+							throw new Error("Run /portfolio accept before closing");
+						}
+						const commit = await portfolioCommit(current.cwd);
+						if (sessionShuttingDown || portfolio !== current || current.state !== state || current.evidence !== evidence) return;
+						if (commit !== evidence.commit) throw new Error("Acceptance is stale; run /portfolio accept again");
 						break;
+					}
 					case "abandon":
 						if ([...state.milestones.values()].some((item) => item.state === "active")) {
 							throw new Error("Cancel or collect active work before abandoning");
 						}
 						break;
 					default:
-						throw new Error("Usage: /portfolio start|status|verify|close|abandon");
+						throw new Error("Usage: /portfolio start|status|verify|retry|accept|close|abandon");
 				}
-				pi.appendEntry("portfolio/outcome", { revision, outcome: action, milestones: [...state.milestones] });
+				pi.appendEntry("portfolio/outcome", { revision, outcome: action, milestones: [...state.milestones], evidence: current.evidence });
 				pi.setActiveTools(pi.getActiveTools().filter((name) => name !== portfolioTool));
 				portfolio = undefined;
 				if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, undefined);
 				ctx.ui.notify(`Portfolio revision ${revision} ${action === "close" ? "verified and closed" : "abandoned without verification"}.`, "info");
 			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+				if (!sessionShuttingDown) ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 			}
 		},
 	});
@@ -1508,11 +1568,32 @@ export default function (pi: ExtensionAPI) {
 	// ─── Lifecycle ─────────────────────────────────────────────────────────
 
 	pi.on("session_start", async (_event, ctx) => {
-		// Don't auto-resume children from previous sessions — their parent died,
-		// and re-attaching to orphaned pi processes is fragile. We DO still see
-		// their on-disk state via the legacy `pi-fleet status` CLI.
+		// Resume the plan, never the processes. A restored active item is
+		// interrupted, not a lease on a possibly reused OS process ID.
 		recomputeMode(ctx);
 		refreshFooter(ctx);
+		const entry = [...ctx.sessionManager.getBranch()].reverse().find((candidate) =>
+			candidate.type === "custom" && (candidate.customType === "portfolio/checkpoint" || candidate.customType === "portfolio/outcome"),
+		);
+		if (entry?.type !== "custom" || entry.customType !== "portfolio/checkpoint") return;
+		try {
+			const restored = restorePortfolioCheckpoint(entry.data);
+			if (resolve(restored.cwd) !== resolve(ctx.cwd)) throw new Error("Checkpoint belongs to another checkout");
+			if (restored.state.design.capacity > currentCap) throw new Error("Checkpoint exceeds the session capacity");
+			const activeTools = pi.getActiveTools();
+			if (!activeTools.includes("subagent_spawn") || !activeTools.includes("subagent_wait")) {
+				throw new Error("Enable subagent_spawn and subagent_wait to restore this portfolio");
+			}
+			pi.setActiveTools([...new Set([...activeTools, portfolioTool])]);
+			if (!pi.getActiveTools().includes(portfolioTool)) throw new Error("Portfolio dispatch is excluded by this session's tool configuration");
+			portfolio = { ...restored, agents: new Map() };
+			if (ctx.hasUI) {
+				ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${restored.state.design.revision} restored`);
+				ctx.ui.notify("Portfolio restored. Interrupted workers are blocked; no worker process was resumed.", "info");
+			}
+		} catch (error) {
+			if (ctx.hasUI) ctx.ui.notify(`Portfolio not restored: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
@@ -1532,6 +1613,7 @@ export default function (pi: ExtensionAPI) {
 			pi.appendEntry("portfolio/interrupted", {
 				revision: design.revision,
 				reason: event.reason,
+				agents: [...portfolio.agents],
 				unverified: design.items.filter(({ id }) => milestones.get(id)?.state !== "verified").map(({ id }) => id),
 			});
 			portfolio = undefined;

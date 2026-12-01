@@ -1,6 +1,7 @@
 {
   "revision": 1,
   "capacity": 2,
+  "acceptance": "tests/catalog-seam.mjs",
   "components": [
     { "id": "shop" },
     { "id": "catalog", "parent": "shop" },

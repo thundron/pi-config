@@ -39,6 +39,9 @@ try {
 	git("config", "commit.gpgsign", "false");
 	git("commit", "--allow-empty", "-qm", "fixture baseline");
 	copyFileSync(new URL("./design.json", import.meta.url), join(repo, "design.json"));
+	writeFileSync(join(repo, ".gitignore"), "/fleet-state/\n");
+	git("add", "design.json", ".gitignore");
+	git("commit", "-qm", "pin acceptance contract");
 	const { default: activate } = await import("../../agent/extensions/subagents.ts");
 	activate({ on() {}, registerTool: (tool) => tools.set(tool.name, tool),
 		registerCommand: (name, value) => commands.set(name, value),
@@ -80,7 +83,9 @@ try {
 	await finish(seamIds);
 	execFileSync(process.execPath, ["tests/catalog-seam.mjs"], { cwd: repo, timeout: 10_000 });
 	execFileSync(process.execPath, ["proof.mjs"], { cwd: repo, timeout: 10_000 });
+	rmSync(join(repo, "proof.mjs"));
 	await command("verify catalog-seam independent-check-and-integration-test-passed");
+	await command("accept");
 	await command("close");
 	assert.equal(entries.at(-1)?.details.outcome, "close");
 	assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm)?.length, 1);
