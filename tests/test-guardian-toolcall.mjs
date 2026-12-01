@@ -91,6 +91,23 @@ if (typeof mod.default !== "function") {
 }
 mod.default(mockPi);
 
+async function checkFeedbackHook(hook, expectChildPrompt) {
+	const sections = { existing: "keep me" };
+	const event = {
+		systemPromptOptions: { sections },
+		get systemPrompt() { return Object.values(sections).join("\n"); },
+	};
+	const result = await hook(event, {});
+	if (!sections.pi_config_feedback?.includes("visible final response") || sections.existing !== "keep me") {
+		throw new Error("guardian must add visible feedback guidance without replacing existing sections");
+	}
+	if (expectChildPrompt && !result?.systemPrompt.includes(sections.pi_config_feedback)) {
+		throw new Error("guardian must retain feedback guidance in the child prompt");
+	}
+	if (!expectChildPrompt && result !== undefined) throw new Error("ordinary prompt must not be replaced");
+}
+await checkFeedbackHook(handlers.before_agent_start, false);
+
 if (!handlers.tool_call) {
 	console.error("guardian.ts did not register a tool_call handler");
 	process.exit(1);
@@ -188,6 +205,7 @@ const mockPi2 = {
 };
 const modIn = await import(`${GUARDIAN_PATH}?subagent=1`);
 modIn.default(mockPi2);
+await checkFeedbackHook(handlers2.before_agent_start, true);
 
 async function tryCmdIn(label, command, expectBlocked) {
 	const event = {

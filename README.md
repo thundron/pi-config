@@ -403,8 +403,11 @@ git diff agent/settings.json
 Repository changes follow the adapted TigerStyle and strict MC/DC policy in
 [`ENGINEERING.md`](./ENGINEERING.md). For staged refactors or dependent work
 across interfaces, use the [shape-contracts skill](./agent/skills/shape-contracts/SKILL.md)
-with or without delegation (`/skill:shape-contracts`). The optional
-[shape-contract convergence pilot](./benchmarks/shape-contracts/README.md)
+with or without delegation (`/skill:shape-contracts`). The bundled read-only
+reviewer is suggested for relevant handoffs, not run automatically. Guardian
+asks ordinary sessions and subagents to report actionable pi-config feedback
+in visible output; it doesn't send telemetry or file issues.
+The optional [shape-contract convergence pilot](./benchmarks/shape-contracts/README.md)
 compares planning guidance and an assumption review tool against real integration tests.
 
 ```bash

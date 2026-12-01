@@ -204,6 +204,7 @@ link "$HOME/.pi/agent/extensions/tool-pairing-guard.README.md" "agent/extensions
 link "$HOME/.pi/agent/skills/claude-code/SKILL.md"        "agent/skills/claude-code/SKILL.md"
 link "$HOME/.pi/agent/skills/subagents/SKILL.md"         "agent/skills/subagents/SKILL.md"
 link "$HOME/.pi/agent/skills/shape-contracts/SKILL.md"   "agent/skills/shape-contracts/SKILL.md"
+link "$HOME/.pi/agent/skills/shape-contracts/review.py"   "benchmarks/shape-contracts/review.py"
 link "$HOME/.pi/agent/roles/awaiter.json"                 "agent/roles/awaiter.json"
 link "$HOME/.pi/agent/roles/explorer.json"                "agent/roles/explorer.json"
 link "$HOME/.pi/agent/roles/worker.json"                  "agent/roles/worker.json"
