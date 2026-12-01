@@ -240,8 +240,9 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const extensions = join(home, ".pi", "agent", "extensions");
 		mkdirSync(extensions, { recursive: true });
 		writeFileSync(join(extensions, "guardian.ts"), "");
-		childProcess.spawn = (_command, argv) => {
+		childProcess.spawn = (_command, argv, options) => {
 			const child = new EventEmitter();
+			child.id = options.env.PI_GUARDIAN_AGENT_ID;
 			child.argv = argv;
 			child.signals = [];
 			child.kill = (signal) => {
@@ -257,9 +258,10 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const deadlineModule = await import(`${pathToFileURL(EXT_PATH).href}?deadline=1`);
 		const deadlineTools = new Map();
 		const lifecycle = new Map();
+		let subagentsCommand;
 		deadlineModule.default({
 			on: (event, handler) => lifecycle.set(event, handler),
-			registerCommand: () => {},
+			registerCommand: (name, command) => { if (name === "subagents") subagentsCommand = command; },
 			registerTool: (tool) => deadlineTools.set(tool.name, tool),
 		});
 		let stale = false;
@@ -268,9 +270,13 @@ console.log("\n=== child runtime limits are opt-in ===");
 			return true;
 		} };
 		const execute = (name, args) => deadlineTools.get(name).execute(name, args, undefined, undefined, ctx);
-		const start = async (id, opts = {}) => {
+		const submit = async (id, opts = {}) => {
 			const result = await execute("subagent_spawn", { id, instruction: "Test only", ...opts });
 			assert.ok(!result.isError, result.content[0].text);
+			return result;
+		};
+		const start = async (id, opts) => {
+			await submit(id, opts);
 			return children.at(-1);
 		};
 
@@ -300,6 +306,44 @@ console.log("\n=== child runtime limits are opt-in ===");
 		assert.equal(expired.details.agents[0].stopReason, "timeout");
 		ok("no implicit deadline; explicit deadline terminates the child", true);
 
+		console.log("\n=== resizing child capacity ===");
+		const setCap = (cap) => subagentsCommand.handler(`cap ${cap}`, ctx);
+		const offset = children.length;
+		const launched = () => children.slice(offset).map((child) => child.id);
+		const finish = async (id) => {
+			children.find((child) => child.id === id).emit("exit", 0);
+			const wait = await execute("subagent_wait", { agent_ids: [id] });
+			assert.equal(wait.details.agents[0].status, "done");
+			await new Promise(setImmediate); // Let admitted children reach the spawn mock.
+		};
+
+		await setCap(2);
+		for (const id of ["cap-a", "cap-b", "cap-c", "cap-d", "cap-e"]) await submit(id);
+		assert.deepEqual(launched(), ["cap-a", "cap-b"], "idle shrink must replace the default cap");
+		ok("idle shrink limits new admissions", true);
+
+		const growth = setCap(4);
+		const newcomer = await submit("cap-f"); // Arrives before the woken children can resume.
+		await growth;
+		assert.equal(newcomer.details.status, "queued", "leases for woken children are already reserved");
+		assert.deepEqual(launched(), ["cap-a", "cap-b", "cap-c", "cap-d"], "grow admits only the oldest waiters without any release");
+		ok("grow immediately admits queued children in FIFO order", true);
+
+		await setCap(1);
+		for (const child of children.slice(offset)) assert.deepEqual(child.signals, [], "shrink never interrupts active leases");
+		for (const id of ["cap-a", "cap-b", "cap-c"]) {
+			await finish(id);
+			assert.deepEqual(launched(), ["cap-a", "cap-b", "cap-c", "cap-d"], "must not admit children while at or above the reduced cap");
+		}
+		await finish("cap-d");
+		assert.deepEqual(launched(), ["cap-a", "cap-b", "cap-c", "cap-d", "cap-e"]);
+		await finish("cap-e");
+		assert.deepEqual(launched(), ["cap-a", "cap-b", "cap-c", "cap-d", "cap-e", "cap-f"]);
+		await finish("cap-f");
+		ok("busy shrink preserves leases and resumes FIFO below the new cap", true);
+
+		console.log("\n=== reload with running and queued children ===");
+		await setCap(16);
 		const running = Array.from({ length: 16 }, (_, i) => `reloading-${i}`);
 		for (const id of running) await start(id);
 		const childCount = children.length;

@@ -398,24 +398,33 @@ async function cleanupEphemeralWorktree(rec: AgentRecord): Promise<void> {
 /** Simple promise-based semaphore. Codex uses futures::FuturesUnordered with a Semaphore. */
 class Semaphore {
 	private waiters: Array<() => void> = [];
-	private available: number;
+	private active = 0;
+	private max: number;
 	constructor(initial: number) {
-		this.available = initial;
+		this.max = initial;
 	}
-	async acquire(): Promise<void> {
-		if (this.available > 0) {
-			this.available -= 1;
-			return;
-		}
-		await new Promise<void>((resolve) => this.waiters.push(resolve));
+	acquire(): Promise<void> {
+		return new Promise<void>((resolve) => {
+			this.waiters.push(resolve);
+			this.drain();
+		});
 	}
 	release(): void {
-		const next = this.waiters.shift();
-		if (next) next();
-		else this.available += 1;
+		this.active -= 1;
+		this.drain();
 	}
 	resize(newMax: number): void {
-		this.available = Math.max(0, newMax - (this.waiters.length === 0 ? newMax - this.available : 0));
+		this.max = newMax;
+		this.drain();
+	}
+	private drain(): void {
+		while (this.active < this.max) {
+			const next = this.waiters.shift();
+			if (!next) return;
+			// Reserve the lease before the waiting caller resumes.
+			this.active += 1;
+			next();
+		}
 	}
 }
 
