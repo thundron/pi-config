@@ -116,4 +116,6 @@ const leased = dispatch(createPortfolio(input), 2, ["view"]);
 assert.throws(() => revisePortfolio(leased, nextDesign(), ["storage"]), /active lease: view/);
 assert.equal(leased.milestones.get("view").state, "active");
 assert.deepEqual(previous, snapshot);
+const empty = createPortfolio({ revision: 1, capacity: 1, components: [], items: [] });
+assert.equal(revisePortfolio(empty, { ...empty.design, revision: 2 }, []).milestones.size, 0);
 console.log("✓ portfolio revisions preserve independent evidence and invalidate changed work transitively");

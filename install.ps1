@@ -114,6 +114,8 @@ $links = @(
     @("$PiHome\extensions\lib\portfolio-input.ts", "agent/extensions/lib/portfolio-input.ts"),
     @("$PiHome\extensions\lib\portfolio-acceptance.ts", "agent/extensions/lib/portfolio-acceptance.ts"),
     @("$PiHome\extensions\lib\portfolio-recovery.ts", "agent/extensions/lib/portfolio-recovery.ts"),
+    @("$PiHome\extensions\lib\portfolio-continuation.ts", "agent/extensions/lib/portfolio-continuation.ts"),
+    @("$PiHome\extensions\lib\portfolio-revision.ts", "agent/extensions/lib/portfolio-revision.ts"),
     @("$PiHome\extensions\subagents.README.md", "agent/extensions/subagents.README.md"),
     @("$PiHome\extensions\codex-cli-extras.ts", "agent/extensions/codex-cli-extras.ts"),
     @("$PiHome\extensions\side-conversation.ts", "agent/extensions/side-conversation.ts"),

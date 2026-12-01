@@ -263,6 +263,9 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const localCommands = new Map();
 		let activeTools = ["subagent_spawn", "subagent_wait"];
 		const portfolioEntries = [];
+		const wakeMessages = [];
+		let idle = true;
+		let pendingMessages = false;
 		const mockApi = {
 			on: (event, handler) => lifecycle.set(event, handler),
 			registerCommand: (name, command) => localCommands.set(name, command),
@@ -270,10 +273,11 @@ console.log("\n=== child runtime limits are opt-in ===");
 			getActiveTools: () => activeTools,
 			setActiveTools: (tools) => { activeTools = tools; },
 			appendEntry: (customType, data) => portfolioEntries.push({ type: "custom", customType, data }),
+			sendMessage: (message, options) => wakeMessages.push({ message, options }),
 		};
 		deadlineModule.default(mockApi);
 		let stale = false;
-		const ctx = { ...ctxFor(), cwd: home, get hasUI() {
+		const ctx = { ...ctxFor(), cwd: home, isIdle: () => idle, hasPendingMessages: () => pendingMessages, get hasUI() {
 			assert.ok(!stale, "old context accessed after reload");
 			return true;
 		} };
@@ -393,6 +397,16 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const commit = (name) => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", name, "--allow-empty");
 		commit("fixture");
 		await portfolioCommand("start my design.json");
+		pendingMessages = true;
+		await portfolioCommand("advance 2");
+		assert.equal(wakeMessages.length, 0, "pending user input takes precedence");
+		pendingMessages = false;
+		await lifecycle.get("agent_settled")({ aborted: false }, ctx);
+		assert.equal(wakeMessages.length, 1);
+		assert.equal(wakeMessages[0].message.customType, "portfolio/continue");
+		assert.deepEqual(wakeMessages[0].options, { triggerTurn: true, deliverAs: "followUp" });
+		await lifecycle.get("agent_settled")({ aborted: false }, ctx);
+		assert.equal(wakeMessages.length, 1, "unchanged frontier must not loop");
 		for (const item of ["source", "integrate"]) {
 			const result = await wave(item);
 			const agent = result.details.results[0].agent;
@@ -400,9 +414,19 @@ console.log("\n=== child runtime limits are opt-in ===");
 			await portfolioCommand(`verify ${item} premature`);
 			assert.match(ctx.notifications.at(-1).message, /Invalid milestone/);
 			await finish(agent);
+			if (item === "source") {
+				assert.equal(wakeMessages.length, 2, "late worker settlement must wake an idle parent");
+				assert.ok(wakeMessages[1].message.content.includes(agent));
+			}
 			await portfolioCommand(`verify ${item} local fixture passed`);
 			assert.match(ctx.notifications.at(-1).message, new RegExp(`${item} \\(product\\): verified`));
 		}
+		assert.equal(wakeMessages.length, 2, "new progress cannot exceed the armed budget");
+		await portfolioCommand("advance 2");
+		assert.equal(wakeMessages.length, 2, "no new work means no wake");
+		await lifecycle.get("agent_settled")({ aborted: true }, ctx);
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /Continuation: off/);
 		await portfolioCommand("close");
 		assert.match(ctx.notifications.at(-1).message, /Run \/portfolio accept/);
 		await portfolioCommand("accept");
@@ -422,6 +446,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		assert.match(ctx.notifications.at(-1).message, /verified and closed/);
 		assert.ok(!activeTools.includes("portfolio_dispatch"));
 		ok("launch failure blocks only its lease; actual worktrees collect and require explicit verification", true);
+		ok("bounded continuation yields to input, wakes for real progress, and honors interruption", true);
 
 		await portfolioCommand("start my design.json");
 		const cancellable = (await wave("source")).details.results[0].agent;
@@ -431,8 +456,14 @@ console.log("\n=== child runtime limits are opt-in ===");
 		assert.equal(cancelled.details.agents[0].status, "aborted");
 		await portfolioCommand("status");
 		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
+		const revision2 = { ...plan, revision: 2 };
+		writeFileSync(join(home, "revision two.json"), JSON.stringify(revision2));
+		await portfolioCommand("revise revision two.json --changed source");
+		assert.match(ctx.notifications.at(-1).message, /revision 2 open/);
+		assert.match(ctx.notifications.at(-1).message, /source \(product\): ready/);
+		await assert.rejects(wave("source"), /Stale design revision/);
 		await portfolioCommand("abandon");
-		ok("a cancelled portfolio worker cannot be verified or silently re-launched", true);
+		ok("cancelled workers stay blocked until an explicit retry or revised design", true);
 
 		console.log("\n=== reload with running and queued children ===");
 		await setCap(16);
