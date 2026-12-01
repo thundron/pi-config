@@ -50,6 +50,7 @@ case "$mode" in
     exit 0
     ;;
   --quick)
+    run_step "subagent long paths"     "$JS_RUNTIME" tests/test-subagents-long-path.mjs
     run_step "portfolio continuation" "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-continuation.mjs
     run_step "portfolio revision"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-revision.mjs
     run_step "portfolio planning"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio.mjs
@@ -92,6 +93,7 @@ case "$mode" in
     run_step "harness ($*)"           $PYTHON_RUNTIME tests/harness.py "$@"
     ;;
   all|"")
+    run_step "subagent long paths"     "$JS_RUNTIME" tests/test-subagents-long-path.mjs
     run_step "portfolio continuation" "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-continuation.mjs
     run_step "portfolio revision"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-revision.mjs
     run_step "portfolio planning"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio.mjs
