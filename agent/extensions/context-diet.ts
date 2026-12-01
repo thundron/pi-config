@@ -21,7 +21,7 @@ interface DietConfig {
 	mode: "compress" | "tear-out";
 	/** Last N turns are preserved verbatim (a turn ≈ everything since the previous user message). */
 	keepRecentTurns: number;
-	/** Any tool result larger than this gets compressed even if it's in a "recent" turn. */
+	/** Only older tool results larger than this are eligible for trimming. */
 	maxResultBytes: number;
 	/** Bytes from the start of the original content to keep in compress mode. */
 	headBytes: number;
@@ -167,23 +167,22 @@ function recentMessageCutoff(msgs: AgentMessage[], keepRecentTurns: number): num
 
 /**
  * Tool-specific, actionable recovery guidance embedded in a trim marker so the
- * model knows exactly how to get the missing bytes back — scoped, not by
- * blindly re-fetching the whole thing (which just gets re-trimmed). Kept terse
+ * model can recover missing details without blindly repeating work. Kept terse
  * on purpose: this rides inside every hinted stub, so verbosity here erodes the
  * very savings the extension exists to produce.
  */
 function recoveryHint(toolName: string): string {
 	switch (toolName.toLowerCase()) {
 		case "read":
-			return "grep the file for what you need to find its line, then Read only that range with offset/limit — don't re-read the whole file";
+			return "use read with offset/limit for the exact lines; grep first if you don't know the line numbers";
 		case "bash":
-			return "re-run it piped through grep/head/tail/sed -n 'A,Bp' to return only the lines you need";
+			return "inspect the saved log or resulting state; only rerun a read-only command, and filter its output";
 		case "grep":
 		case "glob":
 		case "find":
 			return "tighten the pattern/path (or add -m/head) so fewer matches come back";
 		default:
-			return "re-issue the request scoped to just the portion you need";
+			return "use a narrower read-only lookup rather than repeating the original action";
 	}
 }
 
@@ -195,12 +194,10 @@ function makeStub(
 	cfg: DietConfig,
 	hint = "",
 ): string {
-	// Recovery clause: only present when the caller judged this result worth
-	// re-fetching (size-triggered trims). "re-fetch is re-trimmed" is the key
-	// nudge that breaks the read-whole-file → trimmed → retry loop.
-	const recover = hint ? ` To see more: ${hint}. A full re-fetch is re-trimmed.` : "";
+	// Encourage narrow recovery instead of re-running work for output the model already has.
+	const recover = hint ? ` If you need missing details: ${hint}.` : "";
 	if (mode === "tear-out") {
-		return `[context-diet tore out ${toolName} result — ${origBytes}B reclaimed; original retained in session history (restored verbatim on /resume).${recover}]`;
+		return `[context-diet tore out ${toolName} result — ${origBytes}B reclaimed; original retained in session history.${recover}]`;
 	}
 	// compress
 	if (origBytes <= cfg.headBytes + cfg.tailBytes + 80) {
@@ -220,7 +217,6 @@ function makeStub(
 function rewriteToolResult(
 	msg: AgentMessage,
 	cfg: DietConfig,
-	force: boolean,
 ): { msg: AgentMessage; trimmed: boolean; bytesSaved: number } {
 	if (msg.role !== "toolResult") return { msg, trimmed: false, bytesSaved: 0 };
 	// `msg` is now narrowed to ToolResultMessage. Don't re-cast to a wider
@@ -230,22 +226,14 @@ function rewriteToolResult(
 	if (cfg.preserveErrors && tr.isError) return { msg, trimmed: false, bytesSaved: 0 };
 	const origText = textOf(tr.content);
 	const origBytes = byteLen(origText);
-	const eligibleBySize = origBytes > cfg.maxResultBytes;
-	if (!force && !eligibleBySize) return { msg, trimmed: false, bytesSaved: 0 };
-	if (origBytes < 256 && cfg.mode === "compress") return { msg, trimmed: false, bytesSaved: 0 };
-
-	// Attach recovery guidance only to size-triggered trims: those represent
-	// content the model actively fetched and may still need to expand. Purely
-	// age-based (force) trims are results the model has already moved past, so
-	// we omit the hint there to avoid paying for boilerplate it won't act on.
-	const withHint = eligibleBySize;
+	if (origBytes <= cfg.maxResultBytes) return { msg, trimmed: false, bytesSaved: 0 };
 	const stub = makeStub(
 		tr.toolName,
 		origBytes,
 		cfg.mode,
 		origText,
 		cfg,
-		withHint ? recoveryHint(tr.toolName) : "",
+		recoveryHint(tr.toolName),
 	);
 	const newBytes = byteLen(stub);
 	if (newBytes >= origBytes) return { msg, trimmed: false, bytesSaved: 0 };
@@ -259,9 +247,8 @@ function rewriteToolResult(
 }
 
 /**
- * Walk the message list and rewrite tool results that:
- *   - sit before the recent cutoff (force-rewrite), OR
- *   - are larger than `maxResultBytes` regardless of position.
+ * Only rewrite oversized results before the recent cutoff. Keeping the current
+ * turn intact lets the model use a result without having to fetch it again.
  * Returns the rewritten array + how many were trimmed and bytes saved.
  */
 function rewriteContext(
@@ -274,8 +261,11 @@ function rewriteContext(
 	let bytesSaved = 0;
 	for (let i = 0; i < msgs.length; i++) {
 		const m = msgs[i];
-		const force = i < cutoff;
-		const rewritten = rewriteToolResult(m, cfg, force);
+		if (i >= cutoff) {
+			out[i] = m;
+			continue;
+		}
+		const rewritten = rewriteToolResult(m, cfg);
 		out[i] = rewritten.msg;
 		if (rewritten.trimmed) {
 			trimmed += 1;
@@ -505,7 +495,7 @@ export default function (pi: ExtensionAPI) {
 				{ value: "off", description: "disable" },
 				{ value: "mode", description: "compress | tear-out" },
 				{ value: "keep", description: "keep last N turns verbatim" },
-				{ value: "max", description: "max bytes per result before trim" },
+				{ value: "max", description: "trim older results above this size" },
 				{ value: "head", description: "bytes from start to keep" },
 				{ value: "tail", description: "bytes from end to keep" },
 				{ value: "errors", description: "preserve | trim" },

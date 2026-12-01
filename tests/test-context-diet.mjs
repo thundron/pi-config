@@ -127,12 +127,12 @@ ok("tear-out names byte savings", torn.includes("B reclaimed"));
 
 // recovery guidance: present only when a hint is supplied, and tool-specific
 const noHint = makeStub("read", byteLen(big), "compress", big, cfg);
-ok("no recovery clause without a hint", !noHint.includes("To see more"));
+ok("no recovery clause without a hint", !noHint.includes("If you need missing details"));
 const readHint = makeStub("read", byteLen(big), "compress", big, cfg, "grep the file for what you need to find its line, then Read only that range with offset/limit — don't re-read the whole file");
-ok("read stub carries an actionable recovery clause", readHint.includes("To see more") && readHint.includes("offset/limit") && readHint.includes("grep"));
-ok("read stub warns re-fetch is re-trimmed", readHint.includes("re-fetch is re-trimmed"));
+ok("read stub carries an actionable recovery clause", readHint.includes("If you need missing details") && readHint.includes("offset/limit") && readHint.includes("grep"));
+
 const bashHint = makeStub("bash", byteLen(big), "tear-out", big, cfg, "re-run it piped through grep/head/tail/sed -n 'A,Bp' to return only the lines you need");
-ok("tear-out stub can carry a recovery clause too", bashHint.includes("To see more") && bashHint.includes("grep"));
+ok("tear-out stub can carry a recovery clause too", bashHint.includes("If you need missing details") && bashHint.includes("grep"));
 
 const tiny = "small output";
 const noop = makeStub("bash", byteLen(tiny), "compress", tiny, cfg);
@@ -141,13 +141,12 @@ ok("compress passthrough when smaller than head+tail+overhead", noop === tiny);
 // ─── rewriteContext: old tool results compressed, recent ones kept ─────────
 
 console.log("\n=== rewriteContext (recent-turn cutoff) ===");
-// Build a branch with SMALL tool results in the recent window and LARGE ones
-// earlier so the cutoff and size-threshold rules can be exercised separately.
+// Exercise all four age/size combinations. Only old + oversized trims.
 const mixedBranch = [
 	userMsg("u1"), asstMsg("a1"), toolMsg("bash", "x".repeat(20000)),
 	userMsg("u2"), asstMsg("a2"), toolMsg("read", "y".repeat(20000)),
 	userMsg("u3"), asstMsg("a3"), toolMsg("find", "ok\n"),                    // recent + small
-	userMsg("u4"), asstMsg("a4"), toolMsg("grep", "5 matches\n"),               // recent + small
+	userMsg("u4"), asstMsg("a4"), toolMsg("grep", "z".repeat(20000)),       // recent + large
 ];
 cfg.keepRecentTurns = 2;
 cfg.maxResultBytes = 8192;
@@ -155,10 +154,15 @@ cfg.mode = "compress";
 const { trimmed, bytesSaved } = rewriteContext(mixedBranch, cfg);
 ok("old large results trimmed, recent small results preserved", trimmed === 2, `got trimmed=${trimmed}`);
 ok("bytes saved > 30 KB",                                       bytesSaved > 30000, `saved=${bytesSaved}`);
-// keepRecentTurns=99 → cutoff at index 0 → no cutoff trimming; large ones still trim by size.
+const rewritten = rewriteContext(mixedBranch, cfg).msgs;
+ok("old read directs the model to exact lines", rewritten[5].content[0].text.includes("offset/limit for the exact lines"));
+ok("old bash warns against rerunning commands with side effects", rewritten[2].content[0].text.includes("only rerun a read-only command"));
+ok("recent oversized result is unchanged", rewritten[11] === mixedBranch[11]);
+ok("recent small result is unchanged", rewritten[8] === mixedBranch[8]);
+cfg.keepRecentTurns = 1;
+ok("old small result is unchanged", rewriteContext(mixedBranch, cfg).msgs[8] === mixedBranch[8]);
 cfg.keepRecentTurns = 99;
-const r2 = rewriteContext(mixedBranch, cfg);
-ok("size threshold still trims oversized results when nothing is past the cutoff", r2.trimmed === 2, `got trimmed=${r2.trimmed}`);
+ok("no trim when all results are recent", rewriteContext(mixedBranch, cfg).trimmed === 0);
 
 // ─── rewriteContext: preserve errors ───────────────────────────────────────
 
