@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { TextDecoder } from "node:util";
-import type { PortfolioDesign } from "./portfolio.ts";
+import type { PortfolioAssignment, PortfolioDesign } from "./portfolio.ts";
 
 const MAX_BYTES = 64 * 1024;
 
@@ -36,6 +36,16 @@ function strings(value: unknown, at: string): string[] {
 	return array(value, at).map((entry, i) => string(entry, `${at}[${i}]`));
 }
 
+function parseAssignment(value: unknown, at: string): PortfolioAssignment {
+	const assignment = object(value, at, ["deliverable", "fixed", "provisional", "acceptance"]);
+	return {
+		deliverable: string(assignment.deliverable, `${at}.deliverable`),
+		fixed: strings(assignment.fixed, `${at}.fixed`),
+		provisional: strings(assignment.provisional, `${at}.provisional`),
+		acceptance: strings(assignment.acceptance, `${at}.acceptance`),
+	};
+}
+
 export function parsePortfolioDesign(text: string): PortfolioDesign {
 	let value: unknown;
 	try {
@@ -56,12 +66,13 @@ export function parsePortfolioDesign(text: string): PortfolioDesign {
 		}),
 		items: array(design.items, "design.items").map((entry, i) => {
 			const at = `design.items[${i}]`;
-			const item = object(entry, at, ["id", "component", "writes", "needs"]);
+			const item = object(entry, at, ["id", "component", "writes", "needs"], ["assignment"]);
 			return {
 				id: string(item.id, `${at}.id`),
 				component: string(item.component, `${at}.component`),
 				writes: strings(item.writes, `${at}.writes`),
 				needs: strings(item.needs, `${at}.needs`),
+				...(Object.hasOwn(item, "assignment") ? { assignment: parseAssignment(item.assignment, `${at}.assignment`) } : {}),
 			};
 		}),
 	};
