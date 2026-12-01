@@ -1,0 +1,61 @@
+# Portfolio orchestration
+
+Status: planning/admission prototype and subagent cap repair implemented. The prototype is exercised by tests only; no opt-in Pi mode or live enforcement is wired yet.
+
+## Intent
+
+For a substantial project, the parent acts as the orchestrator and integration owner. It maintains the project design, assigns expert workers actual areas of responsibility, keeps independent lanes moving, and makes decisions at shared boundaries. A blocked worker blocks its dependents, not unrelated work. Shape contracts describe how two lanes meet; the portfolio describes who owns each lane and how the work advances.
+
+A small task can stay in a normal session. An empty repo starts with a product outcome and one real vertical slice, not a speculative org chart. Decompose further when a component has a distinct responsibility or can be developed safely in parallel.
+
+## 1. Start with a design the scheduler can read
+
+Use one pinned design revision. Markdown explains intent, non-goals, constraints, architecture, integration strategy and acceptance. A structured companion in the same revision defines the fields the runtime enforces; do not repeat prose in it. The parent owns both. Pin the source revision and pass each worker the relevant brief plus the exact design revision. Allocation is by component responsibility, not by whatever file happens to be next.
+
+| Record | Required fields |
+| --- | --- |
+| Component | Stable ID, optional parent component, responsibility, ownership boundary, expertise expected |
+| Work item | Component, deliverable, write claims, hard prerequisites with required evidence, acceptance check |
+| Shared seam | Integration owner, participating components, fixed behavior, provisional details, earliest joint check |
+| Rolling forecast | Ordered next decisions and dependencies, risky assumptions, and an early result that would change course |
+
+Keep the component hierarchy separate from the prerequisite graph: a child component does not have to wait for its parent component to finish. A hard prerequisite blocks only work that actually needs it. A consumer that can use a stand-in may start early; its real integration item still depends on both sides. Reject dependency cycles, missing references, unfenced shared ownership, and multiple active writers to a declared boundary. For hierarchical scope, owning an area is not permission to write a descendant's independently claimed paths.
+
+The forecast should reach roughly ten decisions when the horizon supports it, including intermediate steps. Update it when evidence changes a decision, not to manufacture ten new assignments every turn. Software can require a valid plan and evidence on important transitions; it cannot verify that a model thought ten steps ahead or that its forecast was insightful.
+
+## 2. Run bounded dispatch waves
+
+Use the existing Codex-shaped subagent tools and isolated worktrees, with an explicit orchestration mode rather than changing defaults. The parent picks a ready batch; one scheduler operation validates and admits it against the current design, claims, prerequisites, and free capacity before any launch. No nested swarms. Bound active and queued work under one owner and a user-visible cap; never invent work to fill slots. Reserve capacity for integration or a probe when that is the bottleneck.
+
+A **wave** is a scheduling checkpoint, not a fixed-time sprint and not a barrier. On a completion, new evidence, or explicit progress checkpoint, re-evaluate just the affected items. A blocked lane records the blocker, evidence, and condition for unblocking. Keep unrelated ready lanes moving instead of waiting for all workers. Do not equate elapsed time or quiet output with a hang. Use explicit cancellation when appropriate, and preserve the existing opt-in worker deadline policy.
+
+Workers receive a specialty-specific brief, a bounded milestone, and a handoff format: observed progress, evidence, assumptions changed, blockers, and next useful step. Start with milestone handoffs collected by the parent plus observed process/tool status. Do not present activity as verified progress. The current child process is a one-shot, not a persistent team member with a mailbox; interactive progress messages are a separate feature, justified only if milestone handoffs are insufficient.
+
+## 3. Enforce lifecycle transitions, not prose
+
+| Transition | Runtime check |
+| --- | --- |
+| Start orchestration | Valid design revision, work graph, ownership, and capacity. No change to ordinary sessions. |
+| Dispatch | Item ready, revision current, claims free, cap available, and no active lease for the same item. |
+| Worker exits | Collect the result and revision; record local evidence, failure or blocker. A successful process exit does not mark a component integrated. |
+| Integrate | Integrator owns the seam; verify the real parts together on the candidate revision. Recheck affected items when an invariant or shared revision changes. |
+| Close portfolio | No required active or uncollected work and all required acceptance results present, or record an explicit pause/cancel and what remains. |
+
+Make a successful close a structured tool operation with a recorded outcome. An unclosed portfolio must remain visibly open even if the model prints “done.” Pi's `agent_before_settle` hook can append a status or request a continuation; do not use it to start an unbounded loop, override an interrupt, or claim to prevent arbitrary assistant text. In the first release, use visible open/paused status and explicit continuation. Consider one bounded continuation later, only with prior user authorization, fresh actionable state, and a stop path.
+
+Write claims initially govern **scheduler admission**, not filesystem permissions. Worktrees prevent most concurrent edits to the same checkout; they do not sandbox a worker with Bash. If strict write confinement is required, use an OS boundary or restrict the available tools and enforce writes at their actual execution boundary. Review incoming diffs against declared scope before integration. No automatic merges or pushes.
+
+## 4. Implementation order and proof
+
+1. **Planning and reducer.** Define the versioned schema and pure state transitions. Dry-run an empty-project example with two independent lanes and one shared seam. Prove a blocked prerequisite delays only its dependents, conflicting claims are rejected, and an older brief cannot close a newer item.
+2. **Dispatch and collection.** Wire the mode to real subagent lifecycle events, and verify cap accounting, queue cancellation, shutdown/reload, and durable result collection. Address a known prerequisite here: `Semaphore.resize()` currently derives capacity from available permits and waiters, not active leases; with an idle cap of 16, resizing to 1 can leave 16 available. Prove shrink/grow behavior before scaling. Exercise cross-platform worktree paths and late child completions on Windows.
+3. **Convergence.** Add structured closure and an independently defined success/failure check across the real seam. Verify that two locally green workers cannot close an incompatible integration. Use TigerStyle for boundedness and lifecycle invariants; apply strict MC/DC and reachable short-circuit vectors to consequential admission, cancellation, and closure decisions. Test event-order races separately.
+4. **Real pilot.** Use two or three lanes, deliberately block one, and verify that an unrelated lane keeps moving. Record time to first integrated slice, days or turns lost to blocked work, rework outside seams, and false-ready or premature-completion incidents. Scale only after the control loop is trustworthy; worker count is not a success metric.
+
+### First slice and next risk
+
+`agent/extensions/lib/portfolio.ts` models one pinned, typed design revision and immutable-by-convention state transitions. `tests/test-portfolio.mjs` dry-runs a producer, UI, and their shared integration item. Admission, blockers, collection, verification and the closure check are exercised without starting a worker. Verification currently accepts an evidence reference from the caller; it does not run or authenticate evidence. Blocked items have no retry or revision migration yet. The document loader, seam record, forecast, and revision evolution are not yet part of the executable schema.
+
+The next implementation decision is the admission-to-launch boundary: can a successful admission be paired with a real worker lease, and can a failed launch, queue cancellation, or reload reconcile that lease without pretending work completed? Prove that with a failing launch and a late child result before exposing an orchestration command. Keep unrelated ordinary subagent use unchanged.
+
+A future change to the design must record what evidence invalidated it and which active items must be realigned.
