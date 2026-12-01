@@ -23,19 +23,15 @@ Tool outputs (bash, read, find, grep) are the single largest source of token
 bloat in a long agentic session. A `read` of a 200 KB file or a `find /` that
 prints 4 MB of paths will sit in every subsequent LLM request — every turn,
 every continuation — until the next `/compact`. context-diet replaces that
-with a short stub the moment the next user message arrives, so the LLM keeps
-seeing the *recent* tool-result wave at full fidelity but doesn't pay for
-ancient ones.
+with a shorter version once the result ages out of the recent-turn window.
+This keeps fresh tool results available while the model is working with them.
 
 ## How it decides what to trim
 
-A `ToolResultMessage` is rewritten when **either**:
-
-1. It sits before the **recent-turn cutoff** (default: keep the last 3
-   user-message-bounded turns verbatim), OR
-2. Its content exceeds **`maxResultBytes`** (default: 8 KB) regardless of
-   position — so a single giant tool output gets compressed even in the
-   most recent turn.
+A `ToolResultMessage` is eligible only when it is **both** older than the
+recent-turn window (default: 3 user-message-bounded turns) and larger than
+`maxResultBytes` (default: 8 KB). Recent outputs and small older outputs are
+preserved. This threshold is not a hard cap on recent output.
 
 Errors (`isError: true`) are preserved verbatim by default — they're small,
 load-bearing, and the model often needs them to course-correct.
@@ -47,34 +43,18 @@ load-bearing, and the model often needs them to course-correct.
   trimmed NB (XB → YB); original retained in session history. ...]` marker in
   between. The model still sees enough teaser to know what the tool did.
 - `tear-out`: replace the entire content with `[context-diet tore out <name>
-  result — NB reclaimed; original retained in session history (restored
-  verbatim on /resume)]`. Maximum savings; the model only sees that
+  result — NB reclaimed; original retained in session history]`. Maximum
+  savings; the model only sees that
   *something happened*.
 
 ## Actionable recovery guidance
 
-A trim marker is a dead-end if it only says "content removed" — the model
-tends to blindly re-fetch the whole thing, which just gets re-trimmed, and it
-retries repeatedly. So **size-triggered** trims (a single result over
-`maxResultBytes` — i.e. content the model actively fetched and may still need)
-embed a short, tool-specific recovery clause:
-
-- `read`  → *grep the file for what you need to find its line, then Read only
-  that range with offset/limit — don't re-read the whole file*
-- `bash`  → *re-run it piped through grep/head/tail/sed -n 'A,Bp' to return
-  only the lines you need*
-- `grep`/`glob`/`find` → *tighten the pattern/path (or add -m/head) so fewer
-  matches come back*
-- anything else → *re-issue the request scoped to just the portion you need*
-
-Every hinted marker also states **"a full re-fetch is re-trimmed"** — the
-nudge that breaks the read-whole-file → trimmed → retry loop.
-
-Purely **age-based** trims (results pushed past the recent-turn cutoff that
-the model has already moved past) omit the clause: the guidance would be
-boilerplate the model won't act on, and it exists to *save* tokens. Keeping
-the hint terse is deliberate for the same reason — it rides inside every
-hinted stub.
+If missing details matter, trim markers suggest a targeted lookup rather
+than an automatic retry. For `read`, use `offset`/`limit` for the precise
+lines; search first if the line numbers are unknown. For searches, narrow
+the pattern or path. For shell output, inspect a saved log or resulting
+state rather than repeating an operation with side effects. Other tools
+get a generic narrow, read-only lookup suggestion.
 
 ## Slash command
 
@@ -83,7 +63,7 @@ hinted stub.
 /context-diet on  | off                enable / disable for this session
 /context-diet mode compress | tear-out
 /context-diet keep <N>                 keep last N turns verbatim
-/context-diet max <bytes>              compress any single result > N bytes
+/context-diet max <bytes>              trim only older results > N bytes
 /context-diet head <bytes>             bytes from start kept in compress mode
 /context-diet tail <bytes>             bytes from end kept in compress mode
 /context-diet errors preserve | trim   preserve isError=true results verbatim
@@ -101,7 +81,7 @@ All defaults are env-overridable at process start (handy for sub-agents):
 | `PI_CONTEXT_DIET_DISABLE` | `0` | `1` to fully disable |
 | `PI_CONTEXT_DIET_MODE` | `compress` | `compress` or `tear-out` |
 | `PI_CONTEXT_DIET_KEEP_TURNS` | `3` | Verbatim recent-turn window |
-| `PI_CONTEXT_DIET_MAX_BYTES` | `8192` | Always-trim threshold |
+| `PI_CONTEXT_DIET_MAX_BYTES` | `8192` | Eligibility threshold for older results |
 | `PI_CONTEXT_DIET_HEAD_BYTES` | `512` | Head retained in compress mode |
 | `PI_CONTEXT_DIET_TAIL_BYTES` | `256` | Tail retained in compress mode |
 | `PI_CONTEXT_DIET_KEEP_ERRORS` | `1` | `0` to also compress errors |
