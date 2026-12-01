@@ -49,6 +49,11 @@ trigger's instructions → the diet consumes them and produces a bounded summary
 /compaction thinking <off|minimal|low|medium|high|xhigh>
 ```
 
+To keep bounded summaries but skip early compaction, use `/compaction trigger off`
+and `/compaction diet on` with the master switch on. The three toggles persist
+on the active session branch across resumes. Saved legacy toggle entries are
+recognized; Pi's own automatic trigger is unaffected.
+
 Footer states: `📦 compaction @50%` (armed), `📦 @50% <model> Nch (in→out)`
 (after a diet run), `⊘ compaction off` (master disabled).
 

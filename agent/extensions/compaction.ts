@@ -484,7 +484,32 @@ async function resolveModel(ctx: ExtensionContext): Promise<ResolvedModel | null
 // ─── extension entrypoint ──────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	pi.on("session_start", async (_event, ctx) => refreshFooter(ctx));
+	const defaults = buildConfig();
+	function restoreToggles(ctx: ExtensionContext): void {
+		cfg.enabled = defaults.enabled;
+		cfg.triggerEnabled = defaults.triggerEnabled;
+		cfg.dietEnabled = defaults.dietEnabled;
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type !== "custom") continue;
+			switch (entry.customType) {
+				case "compaction/on": cfg.enabled = true; break;
+				case "compaction/off": cfg.enabled = false; break;
+				case "large-context-autocompact/on":
+				case "compaction/trigger/on": cfg.triggerEnabled = true; break;
+				case "large-context-autocompact/off":
+				case "compaction/trigger/off": cfg.triggerEnabled = false; break;
+				case "compaction-diet/on":
+				case "compaction/diet/on": cfg.dietEnabled = true; break;
+				case "compaction-diet/off":
+				case "compaction/diet/off": cfg.dietEnabled = false; break;
+			}
+		}
+		clearPostTurnTimer();
+		refreshFooter(ctx);
+	}
+
+	pi.on("session_start", async (_event, ctx) => restoreToggles(ctx));
+	pi.on("session_tree", async (_event, ctx) => restoreToggles(ctx));
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearPostTurnTimer();
@@ -642,6 +667,7 @@ export default function (pi: ExtensionAPI) {
 			const sub = head.toLowerCase();
 
 			if (sub === "off" || sub === "disable") {
+				pi.appendEntry("compaction/off");
 				cfg.enabled = false;
 				clearPostTurnTimer();
 				postTurnGeneration += 1;
@@ -650,6 +676,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (sub === "on" || sub === "enable") {
+				pi.appendEntry("compaction/on");
 				cfg.enabled = true;
 				refreshFooter(ctx);
 				ctx.ui.notify(
@@ -664,6 +691,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("Usage: /compaction trigger on|off", "warning");
 					return;
 				}
+				pi.appendEntry(`compaction/trigger/${v}`);
 				cfg.triggerEnabled = v === "on";
 				if (!cfg.triggerEnabled) {
 					clearPostTurnTimer();
@@ -679,6 +707,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify("Usage: /compaction diet on|off", "warning");
 					return;
 				}
+				pi.appendEntry(`compaction/diet/${v}`);
 				cfg.dietEnabled = v === "on";
 				refreshFooter(ctx);
 				ctx.ui.notify(`diet = ${cfg.dietEnabled ? "on" : "off"}`, "info");

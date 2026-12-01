@@ -6,7 +6,7 @@
 // __compactionInternals back-door the extension installs on the pi mock.
 // Usage: node tests/test-compaction.mjs
 
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -18,13 +18,13 @@ if (!process.env.PI_COMPACTION_TEST_BOOTSTRAPPED) {
 	const hook = resolve(__dirname, "lib", "stub-hook-register.mjs");
 	const r = spawnSync(
 		process.execPath,
-		["--experimental-strip-types", "--no-warnings=DeprecationWarning", "--import", hook, fileURLToPath(import.meta.url)],
+		["--experimental-strip-types", "--no-warnings=DeprecationWarning", "--import", pathToFileURL(hook).href, fileURLToPath(import.meta.url)],
 		{ stdio: "inherit", env: { ...process.env, PI_COMPACTION_TEST_BOOTSTRAPPED: "1" } },
 	);
 	process.exit(r.status ?? 1);
 }
 
-const EXT_PATH = resolve(__dirname, "..", "agent", "extensions", "compaction.ts");
+const EXT_PATH = pathToFileURL(resolve(__dirname, "..", "agent", "extensions", "compaction.ts")).href;
 
 let pass = 0, fail = 0;
 function ok(label, cond, hint = "") {
@@ -152,7 +152,7 @@ ok("tokensOf grows with content", tokensOf([userMsg("a".repeat(8000))]) > tokens
 // TRIGGER behavior — fresh import per case so module state is isolated.
 // ════════════════════════════════════════════════════════════════════════════
 
-async function loadTrigger() {
+async function loadTrigger(branch = []) {
 	for (const k of Object.keys(process.env)) {
 		if (k.startsWith("PI_COMPACTION_") && k !== "PI_COMPACTION_TEST_BOOTSTRAPPED") delete process.env[k];
 	}
@@ -169,6 +169,7 @@ async function loadTrigger() {
 			handlers.get(event).push(handler);
 		},
 		registerCommand: (name, command) => commands.set(name, command),
+		appendEntry: (customType) => branch.push({ type: "custom", customType }),
 		registerTool: () => {},
 		sendUserMessage: (message) => sent.push(message),
 		sendMessage: () => {},
@@ -177,11 +178,12 @@ async function loadTrigger() {
 	return { handlers, sent, commands, internals: mockPi.__compactionInternals };
 }
 
-function makeCtx({ tokens = 600, pending = false, idle = true } = {}) {
+function makeCtx({ tokens = 600, pending = false, idle = true, branch = [] } = {}) {
 	const notifications = [];
 	let compactCalls = 0;
 	return {
 		hasUI: true,
+		sessionManager: { getBranch: () => branch },
 		ui: { setStatus: () => {}, notify: (message, type) => notifications.push({ message, type }) },
 		isIdle: () => idle,
 		hasPendingMessages: () => pending,
@@ -276,6 +278,28 @@ console.log("\n=== compaction intent lifecycle ===");
 	let thrown;
 	try { startCompaction(ctx, "pre-input"); } catch (err) { thrown = err; }
 	ok("synchronous throw releases intent and resets in-flight state", thrown === error && compactionIntentRegistry().count === 0 && shouldCompact(ctx).compact);
+}
+
+console.log("\n=== independent toggles survive resume and migrate ===");
+{
+	const branch = [
+		{ type: "custom", customType: "large-context-autocompact/off" },
+		{ type: "custom", customType: "compaction-diet/on" },
+		{ type: "message" },
+	];
+	const ctx = makeCtx({ branch });
+	const first = await loadTrigger(branch);
+	await emit(first.handlers, "session_start", {}, ctx);
+	ok("legacy trigger off migrates independently of diet on", !first.internals.shouldCompact(ctx).compact && first.internals.cfg.dietEnabled);
+	const command = first.commands.get("compaction");
+	await command.handler("trigger on", ctx);
+	await command.handler("diet off", ctx);
+	const resumed = await loadTrigger(branch);
+	await emit(resumed.handlers, "session_start", {}, ctx);
+	ok("latest trigger on and diet off survive resume", resumed.internals.shouldCompact(ctx).compact && !resumed.internals.cfg.dietEnabled);
+	branch.splice(3);
+	await emit(resumed.handlers, "session_tree", {}, ctx);
+	ok("tree navigation restores the earlier independent settings", !resumed.internals.shouldCompact(ctx).compact && resumed.internals.cfg.dietEnabled);
 }
 
 console.log("\n=== unified command and pending trigger cancellation ===");
