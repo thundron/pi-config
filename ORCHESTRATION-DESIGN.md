@@ -1,6 +1,6 @@
 # Portfolio orchestration
 
-Status: planning/admission prototype and subagent cap repair implemented. The prototype is exercised by tests only; no opt-in Pi mode or live enforcement is wired yet.
+Status: an opt-in, session-scoped mode is wired to the subagent runtime. The first release enforces admission, collection and operator-confirmed closure. It does not persist portfolio state across reload, run acceptance checks automatically, or confine filesystem writes.
 
 ## Intent
 
@@ -52,10 +52,19 @@ Write claims initially govern **scheduler admission**, not filesystem permission
 3. **Convergence.** Add structured closure and an independently defined success/failure check across the real seam. Verify that two locally green workers cannot close an incompatible integration. Use TigerStyle for boundedness and lifecycle invariants; apply strict MC/DC and reachable short-circuit vectors to consequential admission, cancellation, and closure decisions. Test event-order races separately.
 4. **Real pilot.** Use two or three lanes, deliberately block one, and verify that an unrelated lane keeps moving. Record time to first integrated slice, days or turns lost to blocked work, rework outside seams, and false-ready or premature-completion incidents. Scale only after the control loop is trustworthy; worker count is not a success metric.
 
+### Using the first release
+
+See the [toy storefront walkthrough](examples/portfolio/README.md) for a two-lane design with a real integration item.
+
+1. Save a design JSON with `revision`, `capacity`, `components` (`id`, optional `parent`), and `items` (`id`, `component`, `writes`, `needs`). Claims are slash-separated repo-relative paths. `needs` names other work items, not components. Keep the behavioral brief, seam definitions, and forecast alongside it in Markdown.
+2. In the project Git checkout, run `/portfolio start path/to/design.json`. The normal spawn and legacy manifest paths cannot bypass admission while this mode is open. Dispatch available items with `portfolio_dispatch`, providing the pinned revision and `{id, instruction}` assignments. Put the specific expertise, brief, and acceptance case in the instruction. A wave admits atomically but each launch can fail independently. Each worker starts from the same Git commit for that wave, not dirty local changes.
+3. Collect workers with `subagent_wait`; for rolling scheduling use `wait_for: "any"` and only uncollected IDs. `/portfolio status` displays blockers and readiness. Integrate and verify the actual work, commit prerequisites to the project baseline, then record evidence with `/portfolio verify <item> <evidence>`. Use `/portfolio close` only after all items are verified, or `/portfolio abandon` after settling active work. A worker exit or a string of evidence is not an independently run check.
+4. Capture needed evidence before `/reload` or leaving the session. Shutdown requests cancellation, prevents queued launches, and records the interrupted revision and unverified items. A new runtime starts with no portfolio open and does not restore leases. There is no blocked-item retry or revision migration in this release.
+
 ### First slice and next risk
 
 `agent/extensions/lib/portfolio.ts` models one pinned, typed design revision and immutable-by-convention state transitions. `tests/test-portfolio.mjs` dry-runs a producer, UI, and their shared integration item. Admission, blockers, collection, verification and the closure check are exercised without starting a worker. Verification currently accepts an evidence reference from the caller; it does not run or authenticate evidence. Blocked items have no retry or revision migration yet. The document loader, seam record, forecast, and revision evolution are not yet part of the executable schema.
 
-The next implementation decision is the admission-to-launch boundary: can a successful admission be paired with a real worker lease, and can a failed launch, queue cancellation, or reload reconcile that lease without pretending work completed? Prove that with a failing launch and a late child result before exposing an orchestration command. Keep unrelated ordinary subagent use unchanged.
+The lifecycle tests drive the real extension through worktree creation, a failed launch, cancellation, collection, and manual closure using controlled child processes. A live pilot with real model workers, acceptance bound to a specific integrated commit, and restart/revision recovery are the next risks. Until then, structured verification records an operator's assertion; it does not authenticate evidence.
 
 A future change to the design must record what evidence invalidated it and which active items must be realigned.

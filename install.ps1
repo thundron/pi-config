@@ -110,6 +110,8 @@ $links = @(
     @("$PiHome\extensions\subagents.ts", "agent/extensions/subagents.ts"),
     @("$PiHome\extensions\lib\multi-agent-mode.ts", "agent/extensions/lib/multi-agent-mode.ts"),
     @("$PiHome\extensions\lib\subagent-safety.ts", "agent/extensions/lib/subagent-safety.ts"),
+    @("$PiHome\extensions\lib\portfolio.ts", "agent/extensions/lib/portfolio.ts"),
+    @("$PiHome\extensions\lib\portfolio-input.ts", "agent/extensions/lib/portfolio-input.ts"),
     @("$PiHome\extensions\subagents.README.md", "agent/extensions/subagents.README.md"),
     @("$PiHome\extensions\codex-cli-extras.ts", "agent/extensions/codex-cli-extras.ts"),
     @("$PiHome\extensions\side-conversation.ts", "agent/extensions/side-conversation.ts"),

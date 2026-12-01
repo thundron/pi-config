@@ -244,6 +244,8 @@ console.log("\n=== child runtime limits are opt-in ===");
 			const child = new EventEmitter();
 			child.id = options.env.PI_GUARDIAN_AGENT_ID;
 			child.argv = argv;
+			child.stdout = new EventEmitter();
+			child.stdout.setEncoding = () => {};
 			child.signals = [];
 			child.kill = (signal) => {
 				child.signals.push(signal);
@@ -258,12 +260,18 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const deadlineModule = await import(`${pathToFileURL(EXT_PATH).href}?deadline=1`);
 		const deadlineTools = new Map();
 		const lifecycle = new Map();
-		let subagentsCommand;
-		deadlineModule.default({
+		const localCommands = new Map();
+		let activeTools = ["subagent_spawn", "subagent_wait"];
+		const portfolioEntries = [];
+		const mockApi = {
 			on: (event, handler) => lifecycle.set(event, handler),
-			registerCommand: (name, command) => { if (name === "subagents") subagentsCommand = command; },
+			registerCommand: (name, command) => localCommands.set(name, command),
 			registerTool: (tool) => deadlineTools.set(tool.name, tool),
-		});
+			getActiveTools: () => activeTools,
+			setActiveTools: (tools) => { activeTools = tools; },
+			appendEntry: (type, details) => portfolioEntries.push({ type, details }),
+		};
+		deadlineModule.default(mockApi);
 		let stale = false;
 		const ctx = { ...ctxFor(), cwd: home, get hasUI() {
 			assert.ok(!stale, "old context accessed after reload");
@@ -307,7 +315,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		ok("no implicit deadline; explicit deadline terminates the child", true);
 
 		console.log("\n=== resizing child capacity ===");
-		const setCap = (cap) => subagentsCommand.handler(`cap ${cap}`, ctx);
+		const setCap = (cap) => localCommands.get("subagents").handler(`cap ${cap}`, ctx);
 		const offset = children.length;
 		const launched = () => children.slice(offset).map((child) => child.id);
 		const finish = async (id) => {
@@ -342,6 +350,71 @@ console.log("\n=== child runtime limits are opt-in ===");
 		await finish("cap-f");
 		ok("busy shrink preserves leases and resumes FIFO below the new cap", true);
 
+		await setCap(2);
+		const first = await start("rolling-first");
+		const second = await start("rolling-second");
+		const next = execute("subagent_wait", { agent_ids: [first.id, second.id], wait_for: "any" });
+		second.emit("exit", 0);
+		assert.deepEqual((await next).details.agents.map((agent) => agent.status), ["streaming", "done"]);
+		await finish(first.id);
+		await setCap(1);
+		ok("rolling wait returns on the first settled worker, not a wave barrier", true);
+
+		console.log("\n=== opt-in portfolio launches and reconciles work ===");
+		const portfolioCommand = (input) => localCommands.get("portfolio").handler(input, ctx);
+		const plan = { revision: 1, capacity: 1, components: [{ id: "product" }], items: [
+			{ id: "source", component: "product", writes: ["source.txt"], needs: [] },
+			{ id: "integrate", component: "product", writes: [], needs: ["source"] },
+		] };
+		writeFileSync(join(home, "my design.json"), JSON.stringify(plan));
+		const wave = (id) => execute("portfolio_dispatch", { revision: 1, assignments: [{ id, instruction: "Test only" }] });
+		assert.equal(deadlineTools.get("portfolio_dispatch").defaultActive, false);
+		await portfolioCommand("start my design.json");
+		assert.ok(activeTools.includes("portfolio_dispatch"));
+		await assert.rejects(wave("integrate"), /Unverified prerequisite: source/);
+		assert.ok((await execute("subagent_spawn", { id: "bypass", instruction: "Test only" })).isError);
+		await portfolioCommand("close");
+		assert.match(ctx.notifications.at(-1).message, /Unverified item/);
+		const failed = await wave("source");
+		assert.match(failed.details.results[0].error, /git rev-parse/);
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
+		await portfolioCommand("abandon");
+		assert.ok(!activeTools.includes("portfolio_dispatch"));
+
+		const git = (...args) => {
+			const result = spawnSync("git", args, { cwd: home, encoding: "utf8", timeout: 10_000 });
+			assert.equal(result.status, 0, result.stderr);
+		};
+		git("init", "-q");
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture", "--allow-empty");
+		await portfolioCommand("start my design.json");
+		for (const item of ["source", "integrate"]) {
+			const result = await wave(item);
+			const agent = result.details.results[0].agent;
+			assert.ok(agent, JSON.stringify(result.details));
+			await portfolioCommand(`verify ${item} premature`);
+			assert.match(ctx.notifications.at(-1).message, /Invalid milestone/);
+			await finish(agent);
+			await portfolioCommand(`verify ${item} local fixture passed`);
+			assert.match(ctx.notifications.at(-1).message, new RegExp(`${item} \\(product\\): verified`));
+		}
+		await portfolioCommand("close");
+		assert.match(ctx.notifications.at(-1).message, /verified and closed/);
+		assert.ok(!activeTools.includes("portfolio_dispatch"));
+		ok("launch failure blocks only its lease; actual worktrees collect and require explicit verification", true);
+
+		await portfolioCommand("start my design.json");
+		const cancellable = (await wave("source")).details.results[0].agent;
+		assert.ok(cancellable);
+		await execute("subagent_close", { agent_ids: [cancellable] });
+		const cancelled = await execute("subagent_wait", { agent_ids: [cancellable] });
+		assert.equal(cancelled.details.agents[0].status, "aborted");
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
+		await portfolioCommand("abandon");
+		ok("a cancelled portfolio worker cannot be verified or silently re-launched", true);
+
 		console.log("\n=== reload with running and queued children ===");
 		await setCap(16);
 		const running = Array.from({ length: 16 }, (_, i) => `reloading-${i}`);
@@ -358,6 +431,27 @@ console.log("\n=== child runtime limits are opt-in ===");
 		assert.deepEqual(stopped.details.agents.map((agent) => agent.status), Array(running.length + 1).fill("aborted"));
 		assert.equal(children.length, childCount, "queued child must not start after shutdown");
 		ok("running child can exit after reload and queued child never launches", true);
+
+		stale = false;
+		deadlineModule.default(mockApi);
+		await portfolioCommand("start my design.json");
+		const reported = (await wave("source")).details.results[0].agent;
+		assert.ok(reported);
+		const reportingChild = children.findLast((child) => child.id === reported);
+		reportingChild.stdout.emit("data", JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: [] }] }) + "\n");
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /active.*done/);
+		const pendingWait = execute("subagent_wait", { agent_ids: [reported] });
+		const interrupted = lifecycle.get("session_shutdown")({ reason: "reload" }, ctx);
+		stale = true;
+		await interrupted;
+		assert.deepEqual(reportingChild.signals, ["SIGTERM"], "agent_end is not process exit");
+		assert.equal((await pendingWait).details.agents[0].status, "aborted");
+		assert.ok(!activeTools.includes("portfolio_dispatch"));
+		assert.deepEqual(portfolioEntries.at(-1), {
+			type: "portfolio/interrupted", details: { revision: 1, reason: "reload", unverified: ["source", "integrate"] },
+		});
+		ok("reload deactivates portfolio dispatch and records interrupted work", true);
 	} finally {
 		mock.timers.reset();
 		childProcess.spawn = originalSpawn;
