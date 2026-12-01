@@ -1,4 +1,4 @@
-import { createPortfolio, type Milestone, type Portfolio, type PortfolioDesign } from "./portfolio.ts";
+import { createPortfolio, type Milestone, type Portfolio, type PortfolioAssignment, type PortfolioDesign } from "./portfolio.ts";
 
 function byId<T extends { id: string }>(entries: readonly T[]): ReadonlyMap<string, T> {
 	return new Map(entries.map((entry) => [entry.id, entry]));
@@ -9,6 +9,20 @@ function sameMembers(left: readonly string[], right: readonly string[]): boolean
 	const members = new Set(left);
 	const other = new Set(right);
 	return members.size === other.size && [...other].every((id) => members.has(id));
+}
+
+// Assignment lists are part of the ordered worker brief, not sets.
+function sameLines(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((line, index) => line === right[index]);
+}
+
+function sameAssignment(left: PortfolioAssignment | undefined, right: PortfolioAssignment | undefined): boolean {
+	if (left === undefined) return right === undefined;
+	if (right === undefined) return false;
+	return left.deliverable === right.deliverable
+		&& sameLines(left.fixed, right.fixed)
+		&& sameLines(left.provisional, right.provisional)
+		&& sameLines(left.acceptance, right.acceptance);
 }
 
 function propagate<T extends { id: string }>(
@@ -58,7 +72,7 @@ export function revisePortfolio(previous: Portfolio, next: PortfolioDesign, chan
 	for (const [id, old] of oldItems) {
 		const current = newItems.get(id);
 		if (!current || old.component !== current.component || !sameMembers(old.writes, current.writes)
-			|| !sameMembers(old.needs, current.needs)) invalidItems.add(id);
+			|| !sameMembers(old.needs, current.needs) || !sameAssignment(old.assignment, current.assignment)) invalidItems.add(id);
 	}
 	for (const id of newItems.keys()) {
 		if (!oldItems.has(id)) invalidItems.add(id);

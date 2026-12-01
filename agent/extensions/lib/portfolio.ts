@@ -1,4 +1,11 @@
 // Pure planning/admission core: no Pi hooks, processes, worktrees, or persistence.
+export interface PortfolioAssignment {
+	deliverable: string;
+	fixed: string[];
+	provisional: string[];
+	acceptance: string[];
+}
+
 export interface PortfolioDesign {
 	revision: number;
 	capacity: number;
@@ -9,6 +16,8 @@ export interface PortfolioDesign {
 		component: string;
 		writes: string[];
 		needs: string[];
+		// Optional for older designs and checkpoints; required by the runtime to launch work.
+		assignment?: PortfolioAssignment;
 	}[];
 }
 
@@ -63,10 +72,37 @@ function overlaps(left: string, right: string): boolean {
 	return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
 
+const MAX_ASSIGNMENT_TEXT_LENGTH = 2_048;
+const MAX_ASSIGNMENT_LIST_ENTRIES = 16;
+
+function validateAssignmentText(text: string, at: string): void {
+	if (typeof text !== "string") throw new Error(`${at} must be a string`);
+	if (text.length > MAX_ASSIGNMENT_TEXT_LENGTH) {
+		throw new Error(`${at} exceeds ${MAX_ASSIGNMENT_TEXT_LENGTH} characters`);
+	}
+	if (!text.trim()) throw new Error(`${at} must not be blank`);
+}
+
+function validateAssignment(assignment: PortfolioAssignment, id: string): void {
+	const at = `Item ${id} assignment`;
+	validateAssignmentText(assignment.deliverable, `${at}.deliverable`);
+	for (const field of ["fixed", "provisional", "acceptance"] as const) {
+		const entries = assignment[field];
+		if (entries.length > MAX_ASSIGNMENT_LIST_ENTRIES) {
+			throw new Error(`${at}.${field} exceeds ${MAX_ASSIGNMENT_LIST_ENTRIES} entries`);
+		}
+		for (const [index, entry] of entries.entries()) validateAssignmentText(entry, `${at}.${field}[${index}]`);
+	}
+}
+
 export function createPortfolio(input: PortfolioDesign): Portfolio {
 	if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw new Error("Invalid revision");
 	if (!Number.isInteger(input.capacity) || input.capacity < 1 || input.capacity > 64) throw new Error("Invalid capacity");
 	if (input.components.length > 128 || input.items.length > 128) throw new Error("Portfolio exceeds 128 components or items");
+	// Check size bounds before cloning the assignment payloads.
+	for (const item of input.items) {
+		if (item.assignment !== undefined) validateAssignment(item.assignment, item.id);
+	}
 	const design = structuredClone(input);
 	const components = index(design.components);
 	const items = index(design.items);
