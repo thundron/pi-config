@@ -85,6 +85,7 @@ import {
 import {
 	buildSubagentChildArgv,
 	normalizeSubagentTimeoutMs,
+	resolveChildModel,
 	shouldTimeoutAgent,
 } from "./lib/subagent-safety.ts";
 
@@ -454,13 +455,13 @@ const SpawnParams = Type.Object({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
 		}),
 	),
-	model: Type.Optional(Type.String({ description: "Override parent's model." })),
+	model: Type.Optional(Type.String({ description: "Default: active session model. A bare model ID uses the session provider; use provider/id or provider to switch explicitly." })),
 	thinking: Type.Optional(
 		StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
 			description: "Override parent's thinking level.",
 		}),
 	),
-	provider: Type.Optional(Type.String({ description: "Override parent's provider." })),
+	provider: Type.Optional(Type.String({ description: "Override the active session provider. Omit to prefer that provider." })),
 	role: Type.Optional(
 		Type.String({
 			description:
@@ -597,6 +598,7 @@ export default function (pi: ExtensionAPI) {
 	): Promise<AgentRecord> => {
 		// Validate before creating run state or a worktree.
 		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
+		const { model, provider } = resolveChildModel(args, ctx.model, ctx.modelRegistry);
 		const rid = ensureRun(ctx);
 		const id = args.id?.trim() || `agent-${nextAutoId++}`;
 		if (live.has(id)) {
@@ -630,9 +632,9 @@ export default function (pi: ExtensionAPI) {
 			cwd,
 			worktree,
 			retainWorktree: args.retain_worktree ?? false,
-			model: args.model,
+			model,
 			thinking: args.thinking,
-			provider: args.provider,
+			provider,
 			role: args.role,
 			timeoutMs,
 			timedOut: false,
@@ -1076,7 +1078,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = multiAgentModeText(multiAgentMode);
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nPrefer the active session's provider when choosing a sub-agent model. Switch providers only when explicitly requested.`;
 	});
 
 	pi.registerCommand("subagents", {

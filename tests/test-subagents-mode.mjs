@@ -66,6 +66,7 @@ function ctxFor(branch = []) {
 	return {
 		hasUI: true,
 		cwd: process.cwd(),
+		model: { provider: "session-provider", id: "session-model" },
 		sessionManager: {
 			getBranch: () => branch,
 			getSessionName: () => "test-session",
@@ -239,8 +240,9 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const extensions = join(home, ".pi", "agent", "extensions");
 		mkdirSync(extensions, { recursive: true });
 		writeFileSync(join(extensions, "guardian.ts"), "");
-		childProcess.spawn = () => {
+		childProcess.spawn = (_command, argv) => {
 			const child = new EventEmitter();
+			child.argv = argv;
 			child.signals = [];
 			child.kill = (signal) => {
 				child.signals.push(signal);
@@ -274,6 +276,8 @@ console.log("\n=== child runtime limits are opt-in ===");
 
 		const unlimited = await start("unlimited");
 		assert.ok(unlimited, "child launched");
+		assert.equal(unlimited.argv[unlimited.argv.indexOf("--provider") + 1], "session-provider");
+		assert.equal(unlimited.argv[unlimited.argv.indexOf("--model") + 1], "session-model");
 		mock.timers.tick(30 * 60 * 1000);
 		assert.deepEqual(unlimited.signals, [], "no kill at the former default deadline");
 		const shortWait = execute("subagent_wait", { agent_ids: [], timeout_ms: 10 });
@@ -284,7 +288,9 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const completed = await execute("subagent_wait", { agent_ids: ["unlimited"] });
 		assert.equal(completed.details.agents[0].status, "done");
 
-		const limited = await start("limited", { timeout_ms: 1000 });
+		const limited = await start("limited", { timeout_ms: 1000, provider: "different-provider", model: "different-model" });
+		assert.equal(limited.argv[limited.argv.indexOf("--provider") + 1], "different-provider");
+		assert.equal(limited.argv[limited.argv.indexOf("--model") + 1], "different-model");
 		mock.timers.tick(999);
 		assert.deepEqual(limited.signals, []);
 		mock.timers.tick(1);
