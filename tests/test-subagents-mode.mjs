@@ -3,8 +3,11 @@
 // Usage: node tests/test-subagents-mode.mjs
 
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -165,6 +168,59 @@ console.log("\n=== spawn alias normalization ===");
 	ok("agent_type maps to role", normalized.role === "explorer", JSON.stringify(normalized));
 	ok("reasoning_effort maps to thinking", normalized.thinking === "high", JSON.stringify(normalized));
 	ok("aliases removed before validation", !("message" in normalized) && !("task_name" in normalized) && !("agent_type" in normalized) && !("reasoning_effort" in normalized), JSON.stringify(normalized));
+}
+
+console.log("\n=== real worktree path with spaces and an apostrophe ===");
+{
+	const repo = mkdtempSync(join(tmpdir(), "pi worktree test-"));
+	const envKeys = ["HOME", "USERPROFILE", "PI_FLEET_HOME"];
+	const previousEnv = envKeys.map((key) => process.env[key]);
+	function git(...args) {
+		const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", timeout: 10_000 });
+		assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+		return result.stdout;
+	}
+	try {
+		git("init", "-q");
+		git("-c", "user.name=Worktree Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture", "--allow-empty");
+		// An isolated home with no guardian makes the child fail before launch;
+		// this exercises real Git creation and cleanup without starting a model.
+		process.env.HOME = process.env.USERPROFILE = join(repo, "isolated home");
+		process.env.PI_FLEET_HOME = join(repo, "fleet state");
+		const worktreeModule = await import(`${pathToFileURL(EXT_PATH).href}?worktree=1`);
+		const worktreeTools = new Map();
+		worktreeModule.default({
+			on: () => {},
+			registerCommand: () => {},
+			registerTool: (tool) => worktreeTools.set(tool.name, tool),
+		});
+		const ctx = { ...ctxFor(), cwd: repo };
+		const worktreeRoot = join(repo, "agent's worktrees");
+		const result = await worktreeTools.get("subagent_spawn").execute("spawn", {
+			instruction: "This child must not start",
+			id: "quoted-path",
+			worktree_root: worktreeRoot,
+		}, undefined, undefined, ctx);
+		assert.ok(!result.isError, result.content[0].text);
+		assert.equal(result.details.worktree, join(worktreeRoot, `${result.details.run_id}-quoted-path`));
+		const wait = await worktreeTools.get("subagent_wait").execute("wait", {
+			agent_ids: ["quoted-path"],
+		}, AbortSignal.timeout(10_000), undefined, ctx);
+		assert.equal(wait.details.reason, "done", wait.content[0].text);
+		const [agent] = wait.details.agents;
+		assert.match(agent.errorMessage, /guardian extension not found/);
+		assert.equal(agent.worktreeCleanupError, undefined);
+		assert.ok(agent.worktreeCleanedAt, "cleanup recorded only after Git removes the worktree");
+		assert.equal(existsSync(result.details.worktree), false);
+		assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm)?.length, 1);
+		ok("creates and cleans a real worktree without shell quoting", true);
+	} finally {
+		for (const [i, key] of envKeys.entries()) {
+			if (previousEnv[i] === undefined) delete process.env[key];
+			else process.env[key] = previousEnv[i];
+		}
+		rmSync(repo, { recursive: true, force: true });
+	}
 }
 
 console.log(`\n=== summary: ${pass} passed, ${fail} failed ===`);
