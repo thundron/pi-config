@@ -51,6 +51,7 @@ case "$mode" in
     ;;
   --quick)
     run_step "portfolio planning"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio.mjs
+    run_step "portfolio input"        "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-input.mjs
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
     run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs
@@ -88,6 +89,7 @@ case "$mode" in
     ;;
   all|"")
     run_step "portfolio planning"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio.mjs
+    run_step "portfolio input"        "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-input.mjs
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
     run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs

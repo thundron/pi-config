@@ -53,7 +53,8 @@ consequential decisions. This is guidance, not a required artifact or runtime ga
 
 For larger projects with multiple owned areas, see the proposed
 [portfolio orchestration design](ORCHESTRATION-DESIGN.md). The design builds on
-shape contracts; a planning prototype exists, but live enforcement is not wired.
+shape contracts; opt-in admission and operator-confirmed closure are wired.
+See the design for session and evidence limits.
 
 ## Strict MC/DC standard
 

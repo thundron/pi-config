@@ -398,6 +398,13 @@ jq 'del(.lastChangelogVersion)' ~/dev/pi-config/agent/settings.json \
 git diff agent/settings.json
 ```
 
+## Portfolio orchestration
+
+For independently owned project lanes, `/portfolio start <design.json>` opts
+into graph-based dispatch and operator-confirmed closure. See
+[the design and usage](ORCHESTRATION-DESIGN.md). The mode is session-scoped;
+normal subagent use is unchanged unless you open a portfolio.
+
 ## Engineering and tests
 
 Repository changes follow the adapted TigerStyle and strict MC/DC policy in

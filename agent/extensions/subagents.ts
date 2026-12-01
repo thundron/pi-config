@@ -64,7 +64,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { exec as execCb, execFile as execFileCb } from "node:child_process";
@@ -88,6 +88,9 @@ import {
 	resolveChildModel,
 	shouldTimeoutAgent,
 } from "./lib/subagent-safety.ts";
+
+import { assertClosable, createPortfolio, dispatch, recordMilestone, type Portfolio } from "./lib/portfolio.ts";
+import { loadPortfolioDesign } from "./lib/portfolio-input.ts";
 
 const execAsync = promisify(execCb);
 // git with its arguments as an array: no shell, so paths need no quoting
@@ -225,6 +228,9 @@ interface LiveAgent {
 	completion: Promise<AgentRecord>;
 	/** Set by the completion-watcher when it resolves. */
 	complete: (rec: AgentRecord) => void;
+	settled?: boolean;
+	processExited?: boolean;
+	exitCode?: number | null;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -493,6 +499,9 @@ const SpawnParams = Type.Object({
 });
 
 const WaitParams = Type.Object({
+	wait_for: Type.Optional(StringEnum(["all", "any"] as const, {
+		description: "Wait for all named agents (default), or return when any named agent settles. For rolling scheduling pass only uncollected IDs.",
+	})),
 	agent_ids: Type.Array(Type.String(), {
 		description: "Agent ids to wait for. Pass an empty array or omit to wait for all live agents.",
 	}),
@@ -525,6 +534,11 @@ export default function (pi: ExtensionAPI) {
 	let nextAutoId = 1;
 
 	const live = new Map<string, LiveAgent>();
+	let portfolio: { state: Portfolio; agents: Map<string, string>; cwd: string } | undefined;
+	let portfolioSequence = 0;
+	let startingUnmanaged = 0;
+	const portfolioTool = "portfolio_dispatch";
+	const portfolioStatusKey = "portfolio";
 	const semaphore = new Semaphore(DEFAULT_MAX_CONCURRENCY);
 	let currentCap = DEFAULT_MAX_CONCURRENCY;
 	let sessionShuttingDown = false;
@@ -604,6 +618,7 @@ export default function (pi: ExtensionAPI) {
 	const spawnAgent = async (
 		ctx: ExtensionContext,
 		args: SpawnArgs,
+		launch?: { cwd: string; signal?: AbortSignal },
 	): Promise<AgentRecord> => {
 		// Validate before creating run state or a worktree.
 		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
@@ -615,7 +630,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		// Resolve cwd / worktree.
-		const sessionCwd = ctx.cwd;
+		const sessionCwd = launch?.cwd ?? ctx.cwd;
 		let cwd = args.cwd ?? sessionCwd;
 		let worktree: string | undefined;
 		if (args.worktree_root) {
@@ -669,7 +684,7 @@ export default function (pi: ExtensionAPI) {
 		(async () => {
 			await semaphore.acquire();
 			try {
-				if (sessionShuttingDown) {
+				if (sessionShuttingDown || record.status === "aborted" || launch?.signal?.aborted) {
 					record.status = "aborted";
 					record.endedAt = nowMs();
 					persistAgent(record);
@@ -746,8 +761,13 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				const exitCode: number | null = await new Promise((res) => {
-					child.once("exit", (code) => res(code));
-					child.once("error", () => res(null));
+					const finish = (code: number | null) => {
+						liveAgent.processExited = true;
+						liveAgent.exitCode = code;
+						res(code);
+					};
+					child.once("exit", finish);
+					child.once("error", () => finish(null));
 				});
 				clearTimeout(deadlineTimer);
 				if (forceKillTimer) clearTimeout(forceKillTimer);
@@ -782,6 +802,7 @@ export default function (pi: ExtensionAPI) {
 				refreshFooter(ctx);
 			} finally {
 				semaphore.release();
+				liveAgent.settled = true;
 				completeFn(record);
 			}
 		})();
@@ -861,6 +882,7 @@ export default function (pi: ExtensionAPI) {
 	 * which carries the full message list — last assistant message is the result.
 	 */
 	function handleChildEvent(ev: { type?: string; messages?: unknown[] }, rec: AgentRecord): void {
+		if (rec.status === "aborted") return;
 		if (ev.type !== "agent_end" || !Array.isArray(ev.messages)) return;
 		const messages = ev.messages as Array<{
 			role?: string;
@@ -900,7 +922,14 @@ export default function (pi: ExtensionAPI) {
 		prepareArguments: (args: unknown) => normalizeSpawnArgs(args) as never,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			try {
-				const rec = await spawnAgent(ctx, params as SpawnArgs);
+				if (portfolio) throw new Error("Use portfolio_dispatch while orchestration is open");
+				startingUnmanaged += 1;
+				let rec: AgentRecord;
+				try {
+					rec = await spawnAgent(ctx, params as SpawnArgs);
+				} finally {
+					startingUnmanaged -= 1;
+				}
 				return {
 					content: [
 						{
@@ -941,7 +970,7 @@ export default function (pi: ExtensionAPI) {
 			"Block until the named sub-agents reach a terminal status (done/aborted/error). Pass an empty array or omit agent_ids to wait for all live sub-agents. Returns a summary of each: status, stop reason, and result text.",
 		parameters: WaitParams,
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
-			const args = params as { agent_ids?: string[]; timeout_ms?: number };
+			const args = params as { agent_ids?: string[]; timeout_ms?: number; wait_for?: "all" | "any" };
 			const targets = (args.agent_ids && args.agent_ids.length > 0
 				? args.agent_ids
 				: Array.from(live.keys())
@@ -965,13 +994,29 @@ export default function (pi: ExtensionAPI) {
 				? new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), args.timeout_ms))
 				: new Promise<never>(() => {});
 
-			const completions = Promise.all(targets.map((a) => a.completion));
+			const pending = targets.map((a) => a.completion);
+			const completions = args.wait_for === "any" ? Promise.race(pending) : Promise.all(pending);
 			const winner = await Promise.race([
 				completions.then(() => "done" as const),
 				abortPromise,
 				timeoutPromise,
 			]);
 
+			const current = portfolio;
+			if (current && !sessionShuttingDown) {
+				const revision = current.state.design.revision;
+				for (const target of targets) {
+					if (!target.settled) continue;
+					const { record } = target;
+					const item = current.agents.get(record.id);
+					if (!item || current.state.milestones.get(item)?.state !== "active") continue;
+					const failure = record.worktreeCleanupError ?? record.errorMessage;
+					current.state = recordMilestone(current.state, revision, item, {
+						state: record.status === "done" && target.exitCode === 0 && !failure ? "collected" : "blocked",
+						evidence: `subagent ${record.id}: ${failure ?? `${record.status} (exit code ${target.exitCode ?? "unknown"})`}`,
+					});
+				}
+			}
 			const records = targets.map((a) => a.record);
 			const lines = [
 				`subagent_wait → ${winner}`,
@@ -1037,6 +1082,15 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	function cancelAgent(agent: LiveAgent): boolean {
+		if (agent.settled || agent.processExited) return false;
+		if (agent.record.status === "aborted") return false;
+		if (agent.child && !agent.child.kill("SIGTERM")) return false;
+		agent.record.status = "aborted";
+		persistAgent(agent.record);
+		return true;
+	}
+
 	// ─── Tool: agent_close ─────────────────────────────────────────────────
 
 	pi.registerTool({
@@ -1058,16 +1112,9 @@ export default function (pi: ExtensionAPI) {
 					results.push({ id, status: "error", signalled: false });
 					continue;
 				}
-				if (la.child && la.record.status !== "done" && la.record.status !== "error") {
-					try {
-						la.child.kill("SIGTERM");
-						la.record.status = "aborted";
-					} catch {
-						/* ignore */
-					}
-				}
-				persistAgent(la.record);
-				results.push({ id, status: la.record.status, signalled: true });
+				let signalled = false;
+				try { signalled = cancelAgent(la); } catch { /* report failure in result */ }
+				results.push({ id, status: la.record.status, signalled });
 			}
 			refreshFooter(ctx);
 			return {
@@ -1082,12 +1129,148 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// ─── Opt-in portfolio orchestration ──────────────────────────────────────
+
+	const portfolioStatus = () => {
+		if (!portfolio) return "No portfolio open.";
+		const { design, milestones } = portfolio.state;
+		const agentsByItem = new Map([...portfolio.agents].map(([agent, item]) => [item, agent]));
+		return [`Portfolio revision ${design.revision} open (capacity ${design.capacity})`,
+			...design.items.map(({ id, component, needs }) => {
+				const milestone = milestones.get(id);
+				const pending = needs.filter((need) => milestones.get(need)?.state !== "verified");
+				const agent = agentsByItem.get(id);
+				const record = agent ? live.get(agent) : undefined;
+				const worker = record ? ` [${agent}: ${record.record.status}${record.settled ? ", settled" : ""}]` : "";
+				return `${id} (${component}): ${milestone?.state ?? (pending.length ? `waiting for ${pending.join(", ")}` : "ready")}${worker}`;
+			}),
+		].join("\n");
+	};
+
+	pi.registerTool({
+		name: portfolioTool,
+		label: "dispatch portfolio work",
+		description: "Atomically admit a wave against the current design; launch each admitted item in a separate worktree. Collect with subagent_wait. Only available in an open portfolio.",
+		defaultActive: false,
+		parameters: Type.Object({
+			revision: Type.Integer({ minimum: 1 }),
+			assignments: Type.Array(Type.Object({
+				id: Type.String({ maxLength: 64 }),
+				instruction: Type.String({ minLength: 1, maxLength: 24_000 }),
+			}), { minItems: 1, maxItems: 64 }),
+		}),
+		async execute(_id, args, signal, _update, ctx) {
+			const current = portfolio;
+			if (!current || sessionShuttingDown) throw new Error("No active portfolio");
+			if (!pi.getActiveTools().includes("subagent_spawn")) throw new Error("Dispatch requires subagent_spawn to be enabled");
+			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
+			const { revision, assignments } = args as { revision: number; assignments: { id: string; instruction: string }[] };
+			const sequence = ++portfolioSequence;
+			current.state = dispatch(current.state, revision, assignments.map(({ id }) => id));
+			let parentRef: string | undefined;
+			let preflightError: string | undefined;
+			try {
+				// This wave shares one committed baseline. Verify and commit prerequisite
+				// work before admitting dependent items in the next wave.
+				parentRef = (await git(["rev-parse", "--verify", "HEAD"], current.cwd)).stdout.trim();
+			} catch (error) {
+				preflightError = error instanceof Error ? error.message : String(error);
+			}
+			const results: { item: string; agent?: string; error?: string }[] = [];
+			for (const assignment of assignments) {
+				const id = assignment.id;
+				try {
+					if (preflightError) throw new Error(preflightError);
+					if (sessionShuttingDown || signal?.aborted) throw new Error("Dispatch cancelled before launch");
+					const item = current.state.design.items.find((candidate) => candidate.id === id)!;
+					const agentId = `portfolio-${sequence}-${id}`;
+					const record = await spawnAgent(ctx, {
+						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
+						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
+						instruction: `Portfolio revision ${revision}; item ${id}; component ${item.component}. Write scope: ${item.writes.join(", ") || "none (read-only brief)"}. Report progress, evidence, and blockers.\n\n${assignment.instruction}`,
+					}, { cwd: current.cwd, signal });
+					current.agents.set(record.id, id);
+					results.push({ item: id, agent: record.id });
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					current.state = recordMilestone(current.state, revision, id, { state: "blocked", evidence: message || "Launch failed" });
+					results.push({ item: id, error: message });
+				}
+			}
+			return { content: [{ type: "text", text: JSON.stringify(results) }], details: { results } };
+		},
+	});
+
+	pi.registerCommand("portfolio", {
+		description: "Opt-in orchestration: start <design.json>, status, verify <item> <evidence>, close, abandon",
+		async handler(raw, ctx) {
+			const [action, ...args] = raw.trim().split(/\s+/);
+			try {
+				if (!action || action === "status") {
+					ctx.ui.notify(portfolioStatus(), "info");
+					return;
+				}
+				if (action === "start") {
+					if (portfolio || startingUnmanaged || [...live.values()].some((agent) => !agent.settled)) {
+						throw new Error("Close the existing portfolio and settle ordinary subagents before starting");
+					}
+					const path = raw.trim().slice(action.length).trim();
+					if (!path) throw new Error("Usage: /portfolio start <design.json>");
+					const state = createPortfolio(loadPortfolioDesign(resolve(ctx.cwd, path)));
+					if (!state.design.items.length) throw new Error("Portfolio must contain work items");
+					if (state.design.capacity > currentCap) throw new Error(`Portfolio capacity exceeds the session cap (${currentCap})`);
+					const activeTools = pi.getActiveTools();
+					if (!activeTools.includes("subagent_spawn") || !activeTools.includes("subagent_wait")) {
+						throw new Error("Enable subagent_spawn and subagent_wait before opening a portfolio");
+					}
+					pi.setActiveTools([...new Set([...activeTools, portfolioTool])]);
+					if (!pi.getActiveTools().includes(portfolioTool)) {
+						throw new Error("Portfolio dispatch is excluded by this session's tool configuration");
+					}
+					portfolio = { state, agents: new Map(), cwd: ctx.cwd };
+					if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${state.design.revision} open`);
+					ctx.ui.notify(portfolioStatus(), "info");
+					return;
+				}
+				if (!portfolio) throw new Error("No portfolio open");
+				const { state } = portfolio;
+				const revision = state.design.revision;
+				switch (action) {
+					case "verify":
+						portfolio.state = recordMilestone(state, revision, args[0], { state: "verified", evidence: args.slice(1).join(" ") });
+						ctx.ui.notify(portfolioStatus(), "info");
+						return;
+					case "close":
+						assertClosable(state, revision);
+						break;
+					case "abandon":
+						if ([...state.milestones.values()].some((item) => item.state === "active")) {
+							throw new Error("Cancel or collect active work before abandoning");
+						}
+						break;
+					default:
+						throw new Error("Usage: /portfolio start|status|verify|close|abandon");
+				}
+				pi.appendEntry("portfolio/outcome", { revision, outcome: action, milestones: [...state.milestones] });
+				pi.setActiveTools(pi.getActiveTools().filter((name) => name !== portfolioTool));
+				portfolio = undefined;
+				if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, undefined);
+				ctx.ui.notify(`Portfolio revision ${revision} ${action === "close" ? "verified and closed" : "abandoned without verification"}.`, "info");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+			}
+		},
+	});
+
 	// ─── Slash command: /fleet ─────────────────────────────────────────────
 
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
 		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nPrefer the active session's provider when choosing a sub-agent model. Switch providers only when explicitly requested.`;
+		if (portfolio) {
+			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
+		}
 	});
 
 	pi.registerCommand("subagents", {
@@ -1170,12 +1353,9 @@ export default function (pi: ExtensionAPI) {
 				let closed = 0;
 				for (const id of ids) {
 					const la = live.get(id);
-					if (!la?.child) continue;
+					if (!la) continue;
 					try {
-						la.child.kill("SIGTERM");
-						la.record.status = "aborted";
-						persistAgent(la.record);
-						closed++;
+						if (cancelAgent(la)) closed++;
 					} catch {
 						/* ignore */
 					}
@@ -1192,10 +1372,16 @@ export default function (pi: ExtensionAPI) {
 				}
 				const manifestPath = isAbsolute(tail) ? tail : resolve(ctx.cwd, tail);
 				try {
-					const n = await fireManifest(ctx, manifestPath);
-					ctx.ui.notify(`Fired ${n} sub-agent(s) from ${manifestPath}`, "info");
+					if (portfolio) throw new Error("Use portfolio_dispatch while orchestration is open");
+					startingUnmanaged += 1;
+					try {
+						const n = await fireManifest(ctx, manifestPath);
+						if (!sessionShuttingDown) ctx.ui.notify(`Fired ${n} sub-agent(s) from ${manifestPath}`, "info");
+					} finally {
+						startingUnmanaged -= 1;
+					}
 				} catch (err) {
-					ctx.ui.notify(
+					if (!sessionShuttingDown) ctx.ui.notify(
 						`Manifest fire failed: ${err instanceof Error ? err.message : err}`,
 						"error",
 					);
@@ -1210,6 +1396,10 @@ export default function (pi: ExtensionAPI) {
 						`Invalid concurrency cap. Use an integer in [1, ${MAX_MAX_CONCURRENCY}].`,
 						"warning",
 					);
+					return;
+				}
+				if (portfolio && n < portfolio.state.design.capacity) {
+					ctx.ui.notify("Cap cannot go below the open portfolio's capacity", "warning");
 					return;
 				}
 				currentCap = n;
@@ -1330,20 +1520,22 @@ export default function (pi: ExtensionAPI) {
 		refreshFooter(ctx);
 	});
 
-	pi.on("session_shutdown", async (_event, ctx) => {
+	pi.on("session_shutdown", async (event, ctx) => {
 		sessionShuttingDown = true;
-		// Best-effort: SIGTERM any still-streaming children so we don't leak them.
-		for (const a of live.values()) {
-			if (a.child && (a.record.status === "starting" || a.record.status === "streaming")) {
-				try {
-					a.child.kill("SIGTERM");
-					a.record.status = "aborted";
-					a.record.endedAt = nowMs();
-					persistAgent(a.record);
-				} catch {
-					/* ignore */
-				}
-			}
+		// The worker message and the OS process need not finish at the same time.
+		for (const agent of live.values()) {
+			try { cancelAgent(agent); } catch { /* shutdown cancellation is best effort */ }
+		}
+		if (portfolio) {
+			const { design, milestones } = portfolio.state;
+			pi.setActiveTools(pi.getActiveTools().filter((name) => name !== portfolioTool));
+			pi.appendEntry("portfolio/interrupted", {
+				revision: design.revision,
+				reason: event.reason,
+				unverified: design.items.filter(({ id }) => milestones.get(id)?.state !== "verified").map(({ id }) => id),
+			});
+			portfolio = undefined;
+			if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, undefined);
 		}
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 	});

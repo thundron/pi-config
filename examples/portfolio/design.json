@@ -1,0 +1,14 @@
+{
+  "revision": 1,
+  "capacity": 2,
+  "components": [
+    { "id": "shop" },
+    { "id": "catalog", "parent": "shop" },
+    { "id": "storefront", "parent": "shop" }
+  ],
+  "items": [
+    { "id": "catalog", "component": "catalog", "writes": ["src/catalog"], "needs": [] },
+    { "id": "storefront", "component": "storefront", "writes": ["src/storefront"], "needs": [] },
+    { "id": "catalog-seam", "component": "shop", "writes": ["tests/catalog-seam.mjs"], "needs": ["catalog", "storefront"] }
+  ]
+}
