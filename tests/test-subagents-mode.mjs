@@ -67,6 +67,7 @@ function ctxFor(branch = []) {
 		hasUI: true,
 		cwd: process.cwd(),
 		model: { provider: "session-provider", id: "session-model" },
+		modelRegistry: { getAvailable: () => [{ provider: "session-provider", id: "worker-model" }] },
 		sessionManager: {
 			getBranch: () => branch,
 			getSessionName: () => "test-session",
@@ -297,7 +298,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const unlimited = await start("unlimited");
 		assert.ok(unlimited, "child launched");
 		assert.equal(unlimited.argv[unlimited.argv.indexOf("--provider") + 1], "session-provider");
-		assert.equal(unlimited.argv[unlimited.argv.indexOf("--model") + 1], "session-model");
+		assert.equal(unlimited.argv[unlimited.argv.indexOf("--model") + 1], "worker-model");
 		mock.timers.tick(30 * 60 * 1000);
 		assert.deepEqual(unlimited.signals, [], "no kill at the former default deadline");
 		const shortWait = execute("subagent_wait", { agent_ids: [], timeout_ms: 10 });

@@ -513,7 +513,7 @@ const SpawnParams = Type.Object({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
 		}),
 	),
-	model: Type.Optional(Type.String({ description: "Default: active session model. A bare model ID uses the session provider; use provider/id or provider to switch explicitly." })),
+	model: Type.Optional(Type.String({ description: "Default: first available alternate model on the session provider, or the session model if none. A bare model ID uses the session provider; use provider/id or provider to switch explicitly." })),
 	thinking: Type.Optional(
 		StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
 			description: "Override parent's thinking level.",
@@ -1467,7 +1467,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nPrefer the active session's provider when choosing a sub-agent model. Switch providers only when explicitly requested.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nOmit the model to prefer a different available model on the active session's provider. Switch providers only when explicitly requested.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}

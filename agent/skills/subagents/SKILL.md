@@ -52,9 +52,9 @@ Optional:
   Defaults to `false`. Use only when the user explicitly needs a long-lived
   worktree, and remove it as soon as that need ends.
 - `parent_ref` — git ref the worktree branches from. Defaults to `HEAD`.
-- `model` / `thinking` / `provider` — the child's model and provider default
-  to the active session's selection. Prefer that provider when choosing a
-  different model. Use a bare model ID for the same provider; switch providers
+- `model` / `thinking` / `provider` — omitting `model` prefers a different
+  available model on the active provider; if none exists, use the session
+  model. Use a bare model ID to choose explicitly on that provider; switch providers
   only when explicitly requested, using `provider` (and preferably `model`) or
   a `provider/model` reference. Set `thinking` independently when needed.
 - `extra_args` — raw pi CLI flags. E.g. `["--no-tools"]` for a
