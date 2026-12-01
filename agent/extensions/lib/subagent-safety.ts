@@ -92,7 +92,7 @@ export function resolveChildModel(
 ): { provider?: string; model?: string } {
 	if (requested.provider) {
 		if (requested.model) return { provider: requested.provider, model: requested.model };
-		if (parent?.provider === requested.provider) return preferAlternateModel(parent, registry);
+		if (parent?.provider === requested.provider) return { provider: parent.provider, model: parent.id };
 		// Pi's CLI requires --model with --provider. Use the first available
 		// model on the requested provider rather than silently switching providers.
 		const available = registry.getAvailable().find((model) => model.provider === requested.provider);
@@ -100,10 +100,7 @@ export function resolveChildModel(
 		return { provider: available.provider, model: available.id };
 	}
 
-	if (!requested.model) {
-		if (!parent) return { provider: undefined, model: undefined };
-		return preferAlternateModel(parent, registry);
-	}
+	if (!requested.model) return { provider: parent?.provider, model: parent?.id };
 	// IDs can contain slashes (e.g. gateway models). Only a registered provider
 	// prefix denotes an explicit switch, unless it's an exact ID on the parent.
 	const separator = requested.model.indexOf("/");
@@ -117,13 +114,6 @@ export function resolveChildModel(
 		}
 	}
 	return { provider: parent?.provider, model: requested.model };
-}
-
-function preferAlternateModel(parent: ModelIdentity, registry: ChildModelRegistry): { provider: string; model: string } {
-	// Use Pi's available catalog, not name-based guesses about model quality.
-	const alternate = registry.getAvailable().find((model) =>
-		model.provider === parent.provider && model.id !== parent.id);
-	return { provider: parent.provider, model: alternate?.id ?? parent.id };
 }
 
 export interface ChildArgvOptions {
