@@ -30,6 +30,7 @@
  *   PI_GUARDIAN_ROLE      name of role under ~/.pi/agent/roles/<name>.json
  *   PI_GUARDIAN_BANNED_PHRASES  JSON array              (alias: PI_FLEET_BANNED_PHRASES)
  *   PI_GUARDIAN_EXECPOLICY      JSON path override (default ~/.pi/agent/execpolicy.json)
+ *   PI_PORTFOLIO_PROGRESS_FILE portfolio children only; snapshot path in agent state
  *
  * Legacy env vars are honored for back-compat with pi-fleet's Python
  * supervisor; the `PI_GUARDIAN_*` vars take precedence when both are set.
@@ -58,7 +59,14 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+	PORTFOLIO_PROGRESS_MESSAGE_MAX,
+	PORTFOLIO_PROGRESS_STATES,
+	writePortfolioProgress,
+} from "./lib/portfolio-progress.ts";
 import { resolveRoleTools } from "./lib/subagent-safety.ts";
 
 const execAsync = promisify(exec);
@@ -573,6 +581,28 @@ export default function guardian(pi: ExtensionAPI): void {
 
 	const role = loadRole(ROLE_NAME);
 	const roleTools = resolveRoleTools(IN_SUBAGENT, ROLE_NAME, role);
+	const progressFile = envVar("PI_PORTFOLIO_PROGRESS_FILE");
+	// No role capabilities outside a child; an empty allowlist stays empty.
+	if (roleTools?.length && progressFile) {
+		const name = "portfolio_report";
+		pi.registerTool({
+			name,
+			label: "Portfolio Progress",
+			description: "Report a short advisory progress update to the portfolio supervisor. Replaces your previous report; does not finish the task or release its lease.",
+			exposure: "model-only",
+			defaultActive: false,
+			parameters: Type.Object({
+				state: StringEnum(PORTFOLIO_PROGRESS_STATES),
+				message: Type.String({ maxLength: PORTFOLIO_PROGRESS_MESSAGE_MAX }),
+			}, { additionalProperties: false }),
+			async execute(_id, input, signal) {
+				signal?.throwIfAborted();
+				writePortfolioProgress(progressFile, input);
+				return { content: [{ type: "text", text: "Progress recorded (advisory only)." }], details: undefined };
+			},
+		});
+		if (!roleTools.includes(name)) roleTools.push(name);
+	}
 	const execpolicy = loadExecPolicy();
 	logGuardian(
 		`guardian loaded  in_subagent=${IN_SUBAGENT}  role=${ROLE_NAME || "(none)"}  ` +
