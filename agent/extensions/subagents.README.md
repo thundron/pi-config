@@ -63,7 +63,7 @@ parent agent. Codex naming preserved where possible.
 | `thinking` | enum | Override parent's thinking level. |
 | `provider` | string | Override parent's provider. |
 | `role` | string | Load a role and enforce its executable tool allowlist. Bundled roles: `explorer`, `awaiter`, `worker`. |
-| `timeout_ms` | integer | Hard wall-clock deadline, from 1 second to 24 hours. Defaults to 30 minutes. |
+| `timeout_ms` | integer | Optional child runtime limit, from 1 second to 24 hours. Omit for no runtime limit. |
 | `extra_args` | string[] | Additional pi CLI flags. Extension-loading flags are rejected. |
 
 Compatibility aliases accepted before validation (Codex MultiAgentV2-ish callers):
@@ -169,7 +169,11 @@ In-memory semaphore, default 16 (matches codex's `DEFAULT_AGENT_JOB_CONCURRENCY`
 ceiling 64 (codex's `MAX_AGENT_JOB_CONCURRENCY`). Override per-session
 with `/subagents cap N` or per-manifest with `"concurrency": N`.
 
-Every child also has a wall-clock deadline (30 minutes by default). Expiry sends
+Children have no automatic runtime cutoff. Use `subagent_list` and the child
+logs to inspect progress, or `subagent_close` to stop a child. An explicit
+`subagent_spawn.timeout_ms` starts when the child launches, not while queued.
+It is separate from `subagent_wait.timeout_ms`, which only limits the wait.
+Expiry of an explicit child runtime limit sends
 SIGTERM, escalates to SIGKILL after 5 seconds, and records a terminal timeout
 error even if the child emits a late graceful result while shutting down.
 

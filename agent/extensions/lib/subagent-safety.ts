@@ -2,7 +2,6 @@ export interface AgentRoleCapabilities {
 	tools?: unknown;
 }
 
-export const DEFAULT_SUBAGENT_TIMEOUT_MS = 30 * 60 * 1000;
 export const MIN_SUBAGENT_TIMEOUT_MS = 1000;
 export const MAX_SUBAGENT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
@@ -58,8 +57,8 @@ export function resolveRoleTools(
 	return [...new Set(role.tools)];
 }
 
-export function normalizeSubagentTimeoutMs(value: number | undefined): number {
-	if (value === undefined) return DEFAULT_SUBAGENT_TIMEOUT_MS;
+export function normalizeSubagentTimeoutMs(value: number | undefined): number | undefined {
+	if (value === undefined) return undefined;
 	if (
 		!Number.isFinite(value) ||
 		value < MIN_SUBAGENT_TIMEOUT_MS ||
