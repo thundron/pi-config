@@ -8,8 +8,32 @@
     { "id": "storefront", "parent": "shop" }
   ],
   "items": [
-    { "id": "catalog", "component": "catalog", "writes": ["src/catalog"], "needs": [] },
-    { "id": "storefront", "component": "storefront", "writes": ["src/storefront"], "needs": [] },
-    { "id": "catalog-seam", "component": "shop", "writes": ["tests/catalog-seam.mjs"], "needs": ["catalog", "storefront"] }
+    {
+      "id": "catalog", "component": "catalog", "writes": ["src/catalog"], "needs": [],
+      "assignment": {
+        "deliverable": "Implement src/catalog/index.mjs and export lookup(sku).",
+        "fixed": ["Return { cents: 125 } for 'collar' and null otherwise."],
+        "provisional": ["Choose the private data representation."],
+        "acceptance": ["Run a small local check for a hit and a miss without installing dependencies."]
+      }
+    },
+    {
+      "id": "storefront", "component": "storefront", "writes": ["src/storefront"], "needs": [],
+      "assignment": {
+        "deliverable": "Implement src/storefront/index.mjs and export label(lookup, sku).",
+        "fixed": ["Call lookup(sku). Return 'Unavailable' on null; otherwise return 'Price: N cents' with the integer cents."],
+        "provisional": ["Test locally with a stand-in lookup."],
+        "acceptance": ["Check available and missing items against the stand-in without installing dependencies."]
+      }
+    },
+    {
+      "id": "catalog-seam", "component": "shop", "writes": ["tests/catalog-seam.mjs"], "needs": ["catalog", "storefront"],
+      "assignment": {
+        "deliverable": "Write and run tests/catalog-seam.mjs; do not edit production code.",
+        "fixed": ["Use the real catalog and storefront together."],
+        "provisional": [],
+        "acceptance": ["Assert 'Price: 125 cents' for 'collar' and 'Unavailable' for a missing SKU. Use Node built-ins only."]
+      }
+    }
   ]
 }

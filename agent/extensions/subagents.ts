@@ -97,6 +97,8 @@ import { portfolioCommit, runPortfolioAcceptance, type AcceptanceEvidence } from
 import { checkpointPortfolio, restorePortfolioCheckpoint } from "./lib/portfolio-recovery.ts";
 import { MAX_PORTFOLIO_TURNS, portfolioFrontier, portfolioWakeKey } from "./lib/portfolio-continuation.ts";
 import { revisePortfolio } from "./lib/portfolio-revision.ts";
+import { readPortfolioProgress } from "./lib/portfolio-progress.ts";
+import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
 
 // Use argv, not shell quoting (cmd.exe takes single quotes literally).
 const execFileAsync = promisify(execFileCb);
@@ -227,6 +229,8 @@ interface AgentRecord {
 	resultText?: string;
 	errorMessage?: string;
 	stopReason?: string;
+	baseCommit?: string;
+	deliveredCommit?: string;
 	extraArgs: string[];
 }
 
@@ -692,7 +696,7 @@ export default function (pi: ExtensionAPI) {
 	const spawnAgent = async (
 		ctx: ExtensionContext,
 		args: SpawnArgs,
-		launch?: { cwd: string; signal?: AbortSignal },
+		launch?: { cwd: string; signal?: AbortSignal; base: string; claims: readonly string[] },
 	): Promise<AgentRecord> => {
 		// Validate before creating run state or a worktree.
 		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
@@ -737,6 +741,7 @@ export default function (pi: ExtensionAPI) {
 			timeoutMs,
 			timedOut: false,
 			startedAt: nowMs(),
+			baseCommit: launch?.base,
 			extraArgs: args.extra_args ?? [],
 		};
 		persistAgent(record);
@@ -782,8 +787,9 @@ export default function (pi: ExtensionAPI) {
 					extraArgs: record.extraArgs,
 				});
 				// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
-				const { PI_GUARDIAN_LOADED: _drop, ...inheritedEnv } = process.env;
+				const { PI_GUARDIAN_LOADED: _drop, PI_PORTFOLIO_PROGRESS_FILE: _progress, ...inheritedEnv } = process.env;
 				void _drop;
+				void _progress;
 				const invocation = childPiInvocation(argv);
 				const child = spawnProc(invocation.command, invocation.args, {
 					cwd: record.cwd,
@@ -796,6 +802,7 @@ export default function (pi: ExtensionAPI) {
 						PI_GUARDIAN_AGENT_ID: id,
 						PI_GUARDIAN_RUN_DIR: runDir(rid),
 						PI_GUARDIAN_AGENT_DIR: ad,
+						...(launch ? { PI_PORTFOLIO_PROGRESS_FILE: join(ad, "portfolio-progress.json") } : {}),
 						...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
 						// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
 						// Python supervisor + the fleet-citizen.ts stub.
@@ -860,6 +867,13 @@ export default function (pi: ExtensionAPI) {
 						record.errorMessage =
 							record.errorMessage ?? `child exited with code ${exitCode ?? "?"}`;
 					}
+				}
+				if (launch && record.status === "done" && exitCode === 0) {
+					const head = await portfolioCommit(record.cwd);
+					const branch = (await git(["symbolic-ref", "--quiet", "HEAD"], record.cwd)).stdout.trim();
+					if (branch !== `refs/heads/fleet-mode/${rid}/${id}`) throw new Error("Portfolio worker did not deliver on its assigned fleet branch");
+					await verifyPortfolioDiff(record.cwd, launch.base, head, launch.claims);
+					record.deliveredCommit = head;
 				}
 				record.endedAt = nowMs();
 				persistAgent(record);
@@ -1086,10 +1100,12 @@ export default function (pi: ExtensionAPI) {
 					const { record } = target;
 					const item = current.agents.get(record.id);
 					if (!item || current.state.milestones.get(item)?.state !== "active") continue;
-					const failure = record.worktreeCleanupError ?? record.errorMessage;
+					const report = progressFor(record);
+					const failure = record.worktreeCleanupError ?? record.errorMessage
+						?? (report?.state === "blocked" ? `worker reported blocked: ${report.message}` : undefined);
 					current.state = recordMilestone(current.state, revision, item, {
-						state: record.status === "done" && target.exitCode === 0 && !failure ? "collected" : "blocked",
-						evidence: `subagent ${record.id}: ${failure ?? `${record.status} (exit code ${target.exitCode ?? "unknown"})`}`,
+						state: record.status === "done" && record.deliveredCommit && !failure ? "collected" : "blocked",
+						evidence: `subagent ${record.id}: ${failure ?? record.deliveredCommit ?? `${record.status} (exit code ${target.exitCode ?? "unknown"})`}`,
 					});
 				}
 				if (before !== current.state) savePortfolio(current);
@@ -1101,7 +1117,7 @@ export default function (pi: ExtensionAPI) {
 				...records.map((r) =>
 					`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ${r.stopReason ?? ""}${
 						r.errorMessage ? `  err: ${r.errorMessage.slice(0, 80)}` : ""
-					}${r.worktreeCleanedAt ? "  worktree=cleaned" : ""}${
+					}${r.deliveredCommit ? `  delivery=${r.deliveredCommit}` : ""}${r.worktreeCleanedAt ? "  worktree=cleaned" : ""}${
 						r.worktreeCleanupError ? `  WORKTREE_CLEANUP_REQUIRED: ${r.worktreeCleanupError}` : ""
 					}`,
 				),
@@ -1124,6 +1140,9 @@ export default function (pi: ExtensionAPI) {
 						stopReason: r.stopReason,
 						errorMessage: r.errorMessage,
 						resultText: r.resultText,
+						baseCommit: r.baseCommit,
+						deliveredCommit: r.deliveredCommit,
+						progress: progressFor(r),
 						worktreeCleanedAt: r.worktreeCleanedAt,
 						worktreeCleanupError: r.worktreeCleanupError,
 					})),
@@ -1143,14 +1162,15 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			const filter = (params as { status_filter?: AgentStatus }).status_filter;
 			const all = Array.from(live.values()).map((a) => a.record);
-			const filtered = filter ? all.filter((r) => r.status === filter) : all;
+			const filtered = (filter ? all.filter((r) => r.status === filter) : all)
+				.map((record) => ({ ...record, progress: progressFor(record) }));
 			const lines =
 				filtered.length === 0
 					? ["No sub-agents."]
 					: filtered.map(
 							(r) =>
 								`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ` +
-								`${(r.model ?? "(default)").padEnd(24)} ${r.cwd}`,
+								`${(r.model ?? "(default)").padEnd(24)} ${r.cwd}${r.progress ? ` [worker reports ${r.progress.state}]` : ""}`,
 					);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
@@ -1208,7 +1228,10 @@ export default function (pi: ExtensionAPI) {
 
 	// ─── Opt-in portfolio orchestration ──────────────────────────────────────
 
-	const portfolioStatus = () => {
+	const progressFor = (record: AgentRecord) => portfolio?.agents.has(record.id)
+		? readPortfolioProgress(join(agentDir(record.runId, record.id), "portfolio-progress.json")) : undefined;
+
+	const portfolioStatus = (withReportText = false) => {
 		if (!portfolio) return "No portfolio open.";
 		const { design, milestones } = portfolio.state;
 		const agentsByItem = new Map([...portfolio.agents].map(([agent, item]) => [item, agent]));
@@ -1220,7 +1243,9 @@ export default function (pi: ExtensionAPI) {
 				const pending = needs.filter((need) => milestones.get(need)?.state !== "verified");
 				const agent = agentsByItem.get(id);
 				const record = agent ? live.get(agent) : undefined;
-				const worker = record ? ` [${agent}: ${record.record.status}${record.settled ? ", settled" : ""}]` : "";
+				const progress = record ? progressFor(record.record) : undefined;
+				const report = progress ? `; worker reports ${progress.state}${withReportText ? `: ${progress.message.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}` : ""}` : "";
+				const worker = record ? ` [${agent}: ${record.record.status}${record.settled ? ", settled" : ""}${report}]` : "";
 				return `${id} (${component}): ${milestone?.state ?? (pending.length ? `waiting for ${pending.join(", ")}` : "ready")}${worker}`;
 			}),
 		].join("\n");
@@ -1233,19 +1258,33 @@ export default function (pi: ExtensionAPI) {
 		defaultActive: false,
 		parameters: Type.Object({
 			revision: Type.Integer({ minimum: 1 }),
-			assignments: Type.Array(Type.Object({
-				id: Type.String({ maxLength: 64 }),
-				instruction: Type.String({ minLength: 1, maxLength: 24_000 }),
-			}), { minItems: 1, maxItems: 64 }),
-		}),
+			item_ids: Type.Array(Type.String({ maxLength: 64 }), { minItems: 1, maxItems: 64 }),
+		}, { additionalProperties: false }),
 		async execute(_id, args, signal, _update, ctx) {
 			const current = portfolio;
 			if (!current || sessionShuttingDown) throw new Error("No active portfolio");
 			if (!pi.getActiveTools().includes("subagent_spawn")) throw new Error("Dispatch requires subagent_spawn to be enabled");
 			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
-			const { revision, assignments } = args as { revision: number; assignments: { id: string; instruction: string }[] };
+			const { revision, item_ids } = args as { revision: number; item_ids: string[] };
+			const admitted = dispatch(current.state, revision, item_ids);
+			const briefs = item_ids.map((id) => {
+				const item = admitted.design.items.find((candidate) => candidate.id === id)!;
+				if (!item.assignment) throw new Error(`Missing pinned assignment for ${id}; revise the design before dispatch`);
+				const { deliverable, fixed, provisional, acceptance } = item.assignment;
+				const lines = [
+					`Portfolio revision ${revision}; item ${id}; component ${item.component}.`,
+					`Deliverable: ${deliverable}`,
+					`Write claims: ${item.writes.join(", ") || "none (read-only)"}.`,
+					...fixed.map((value) => `Fixed: ${value}`),
+					...provisional.map((value) => `Provisional: ${value}`),
+					...acceptance.map((value) => `Acceptance: ${value}`),
+					"Use portfolio_report for meaningful progress and blockers. A report does not settle your worker. Commit within the stated claims on your assigned branch.",
+				];
+				const instruction = lines.join("\n");
+				if (instruction.length > 12_000) throw new Error(`Pinned assignment for ${id} is too long to launch`);
+				return { item, instruction };
+			});
 			const sequence = ++portfolioSequence;
-			const admitted = dispatch(current.state, revision, assignments.map(({ id }) => id));
 			savePortfolio({ ...current, state: admitted, evidence: undefined });
 			current.state = admitted;
 			current.evidence = undefined;
@@ -1259,18 +1298,17 @@ export default function (pi: ExtensionAPI) {
 				preflightError = error instanceof Error ? error.message : String(error);
 			}
 			const results: { item: string; agent?: string; error?: string }[] = [];
-			for (const assignment of assignments) {
-				const id = assignment.id;
+			for (const { item, instruction } of briefs) {
+				const id = item.id;
 				try {
-					if (preflightError) throw new Error(preflightError);
+					if (!parentRef) throw new Error(preflightError ?? "Could not resolve worker baseline");
 					if (sessionShuttingDown || signal?.aborted) throw new Error("Dispatch cancelled before launch");
-					const item = current.state.design.items.find((candidate) => candidate.id === id)!;
 					const agentId = `portfolio-${portfolioGeneration}-${sequence}-${id}`;
 					const record = await spawnAgent(ctx, {
 						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
 						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
-						instruction: `Portfolio revision ${revision}; item ${id}; component ${item.component}. Write scope: ${item.writes.join(", ") || "none (read-only brief)"}. Report progress, evidence, and blockers.\n\n${assignment.instruction}`,
-					}, { cwd: current.cwd, signal });
+						instruction: `${instruction}\nPinned Git base: ${parentRef}`,
+					}, { cwd: current.cwd, signal, base: parentRef, claims: item.writes });
 					current.agents.set(record.id, id);
 					results.push({ item: id, agent: record.id });
 				} catch (error) {
@@ -1290,7 +1328,7 @@ export default function (pi: ExtensionAPI) {
 			const [action, ...args] = raw.trim().split(/\s+/);
 			try {
 				if (!action || action === "status") {
-					ctx.ui.notify(portfolioStatus(), "info");
+					ctx.ui.notify(portfolioStatus(true), "info");
 					return;
 				}
 				if (action === "start") {
