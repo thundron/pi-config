@@ -2,6 +2,7 @@
 export interface PortfolioDesign {
 	revision: number;
 	capacity: number;
+	acceptance?: string;
 	components: { id: string; parent?: string }[];
 	items: {
 		id: string;
@@ -116,6 +117,14 @@ export function recordMilestone(portfolio: Portfolio, revision: number, id: stri
 	if (!next.evidence.trim()) throw new Error("Evidence is required");
 	const milestones = new Map(portfolio.milestones);
 	milestones.set(id, { ...next });
+	return { design: portfolio.design, milestones };
+}
+
+export function retryBlocked(portfolio: Portfolio, revision: number, id: string): Portfolio {
+	requireRevision(portfolio, revision);
+	if (portfolio.milestones.get(id)?.state !== "blocked") throw new Error(`Item is not blocked: ${id}`);
+	const milestones = new Map(portfolio.milestones);
+	milestones.delete(id);
 	return { design: portfolio.design, milestones };
 }
 

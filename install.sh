@@ -179,6 +179,8 @@ link "$HOME/.pi/agent/extensions/lib/multi-agent-mode.ts"  "agent/extensions/lib
 link "$HOME/.pi/agent/extensions/lib/subagent-safety.ts"    "agent/extensions/lib/subagent-safety.ts"
 link "$HOME/.pi/agent/extensions/lib/portfolio.ts"         "agent/extensions/lib/portfolio.ts"
 link "$HOME/.pi/agent/extensions/lib/portfolio-input.ts"   "agent/extensions/lib/portfolio-input.ts"
+link "$HOME/.pi/agent/extensions/lib/portfolio-acceptance.ts" "agent/extensions/lib/portfolio-acceptance.ts"
+link "$HOME/.pi/agent/extensions/lib/portfolio-recovery.ts" "agent/extensions/lib/portfolio-recovery.ts"
 link "$HOME/.pi/agent/extensions/subagents.README.md"     "agent/extensions/subagents.README.md"
 link "$HOME/.pi/agent/extensions/codex-cli-extras.ts"     "agent/extensions/codex-cli-extras.ts"
 link "$HOME/.pi/agent/extensions/side-conversation.ts"    "agent/extensions/side-conversation.ts"

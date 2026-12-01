@@ -19,9 +19,11 @@ canceling the other. The integration item must remain unavailable until both
 prerequisites have been verified. In an unblocked run, inspect and integrate
 both diffs, record their acceptance with `/portfolio verify`, and commit before
 launching the seam item so its worktree contains the integration candidate.
-Verify the seam against the real modules before `/portfolio close`. A blocked
-run ends with `/portfolio abandon` after outstanding workers settle; it is not
-a passing result.
+Verify the seam against the real modules and commit the test. Then run
+`/portfolio accept` followed by `/portfolio close`. The configured acceptance
+script runs against a detached checkout of the committed result. A blocked run
+can be reconciled and retried or abandoned after outstanding workers settle;
+abandoning is not a passing result.
 
 ## Repeat the live pilot
 
