@@ -605,6 +605,8 @@ export default function guardian(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", async (event, _ctx) => {
+		event.systemPromptOptions.sections.pi_config_feedback =
+			"If a pi-config tool, extension, or skill causes a concrete failure, surprise, workaround, or useful improvement during this task (including findings reported by a subagent), surface it briefly in your visible final response (to the user or dispatching parent). Name the component, what happened, and the impact or evidence. Do not leave actionable feedback only in internal reasoning. Skip this when there is nothing useful to report; do not send telemetry or open issues automatically.";
 		if (!IN_SUBAGENT) return undefined;
 		const cwd = process.cwd();
 		const info = await gitInfoAsync(cwd, { skipDirty: true });
