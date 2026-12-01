@@ -21,6 +21,14 @@ Proof: <early risk check and real integration success/failure examples>
 
 Agree on semantics before coding: what a timeout means, what can change state, what must be rejected, and who owns shared resources. Defer naming, encoding, or layout only if changing it would remain local. If an assumption leaks beyond a narrow boundary or a platform probe contradicts the brief, align now. Update the shared brief explicitly and tell affected contributors; don't silently change the target.
 
+## Keep a rolling lookahead
+
+For substantial work with moving interfaces, start from the project outcome and the latest verified state, not just the current patch. On each substantive turn, look ahead roughly ten decisions when the horizon supports it. Include the intermediate dependencies from today's work to the real end-to-end outcome; don't jump from a local check to declaring the project ready. Mark distant steps as conditional rather than inventing certainty or padding the list.
+
+For risky downstream assumptions, ask: **What would make today's interface the wrong shape, and what's the cheapest credible check we can run now?** Use a platform probe, reference fixture, or thin real producer–consumer path as appropriate. Name what result would redirect the design, not just what would confirm it. If the check contradicts a fixed invariant, update the shared brief before more work depends on it.
+
+While workers run, the parent can review the roadmap and evidence, narrow an upcoming decision, or prepare a bounded check outside their write scopes. Treat pending results as unknown. Recheck the forecast when evidence arrives, and collect required worker results before claiming completion. Use the forecast to choose current work, not to create new gates, assign all ten steps, or expand authorization. Surface what changed the current decision or what needs alignment; show the full forecast when requested. Reuse an existing plan if the forecast must survive a handoff; no separate status document is required.
+
 ## Build and hand off
 
 - Keep each side's assumptions in one place per boundary. Prefer an existing adapter or seam over a new abstraction when one already fits.

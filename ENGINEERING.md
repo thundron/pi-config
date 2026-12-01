@@ -45,7 +45,9 @@ For independently editable parts with a moving interface, prefer
 [shape contracts](agent/skills/shape-contracts/SKILL.md), whether working alone,
 with other developers, or with agents. Fix intent, invariants, failure behavior,
 and ownership early; defer only details that can change at one seam. Verify
-feasibility early where a wrong assumption would be expensive. Converge on one
+feasibility early where a wrong assumption would be expensive. Keep a rolling
+lookahead through intermediate dependencies and use early checks to redirect
+current work, not to create extra gates. Converge on one
 contract and test the real parts together; apply the coverage policy below to
 consequential decisions. This is guidance, not a required artifact or runtime gate.
 
