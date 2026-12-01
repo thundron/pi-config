@@ -67,10 +67,14 @@ Block until the named sub-agents reach a terminal status
 reason, and **result text** (the last assistant message from each
 sub-agent).
 
-- Pass an empty `agent_ids` array (or omit the field) to wait for all
-  live sub-agents.
+- Pass `agent_ids: []` to wait for all agents tracked in this run.
 - `timeout_ms` is optional; on timeout, you get a partial snapshot,
-  not an error.
+  not an error or cancellation.
+- If you dispatched work for the current task, collect the required results
+  with `subagent_wait` and verify them before the final response. A timeout is
+  not completion. An external process is not a registered subagent; use its
+  process runner to await exit instead of polling logs for a success string.
+  Leave work running only when the user explicitly wants an asynchronous handoff.
 
 ### `subagent_list(status_filter?)`
 
@@ -134,6 +138,10 @@ A sub-agent receives ONLY the `instruction` you pass — none of your
 session history, none of the user's previous turns, none of the files
 you've already read. The brief must be a complete, self-contained
 prompt.
+
+For dependent interfaces with independent write scopes, use the
+[shape-contracts skill](../shape-contracts/SKILL.md). Give workers the same
+brief revision and distinct scopes; the parent owns convergence on the real seam.
 
 Always include:
 
