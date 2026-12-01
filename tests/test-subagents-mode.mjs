@@ -4,9 +4,12 @@
 
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -220,6 +223,100 @@ console.log("\n=== real worktree path with spaces and an apostrophe ===");
 			else process.env[key] = previousEnv[i];
 		}
 		rmSync(repo, { recursive: true, force: true });
+	}
+}
+
+console.log("\n=== child runtime limits are opt-in ===");
+{
+	const home = mkdtempSync(join(tmpdir(), "pi deadline test-"));
+	const envKeys = ["HOME", "USERPROFILE", "PI_FLEET_HOME"];
+	const previousEnv = envKeys.map((key) => process.env[key]);
+	const originalSpawn = childProcess.spawn;
+	const children = [];
+	try {
+		process.env.HOME = process.env.USERPROFILE = home;
+		process.env.PI_FLEET_HOME = join(home, "fleet");
+		const extensions = join(home, ".pi", "agent", "extensions");
+		mkdirSync(extensions, { recursive: true });
+		writeFileSync(join(extensions, "guardian.ts"), "");
+		childProcess.spawn = () => {
+			const child = new EventEmitter();
+			child.signals = [];
+			child.kill = (signal) => {
+				child.signals.push(signal);
+				queueMicrotask(() => child.emit("exit", null));
+				return true;
+			};
+			children.push(child);
+			return child;
+		};
+		syncBuiltinESMExports();
+		mock.timers.enable({ apis: ["setTimeout"] });
+		const deadlineModule = await import(`${pathToFileURL(EXT_PATH).href}?deadline=1`);
+		const deadlineTools = new Map();
+		const lifecycle = new Map();
+		deadlineModule.default({
+			on: (event, handler) => lifecycle.set(event, handler),
+			registerCommand: () => {},
+			registerTool: (tool) => deadlineTools.set(tool.name, tool),
+		});
+		let stale = false;
+		const ctx = { ...ctxFor(), cwd: home, get hasUI() {
+			assert.ok(!stale, "old context accessed after reload");
+			return true;
+		} };
+		const execute = (name, args) => deadlineTools.get(name).execute(name, args, undefined, undefined, ctx);
+		const start = async (id, opts = {}) => {
+			const result = await execute("subagent_spawn", { id, instruction: "Test only", ...opts });
+			assert.ok(!result.isError, result.content[0].text);
+			return children.at(-1);
+		};
+
+		const unlimited = await start("unlimited");
+		assert.ok(unlimited, "child launched");
+		mock.timers.tick(30 * 60 * 1000);
+		assert.deepEqual(unlimited.signals, [], "no kill at the former default deadline");
+		const shortWait = execute("subagent_wait", { agent_ids: [], timeout_ms: 10 });
+		mock.timers.tick(10);
+		assert.equal((await shortWait).details.reason, "timeout");
+		assert.deepEqual(unlimited.signals, [], "a wait timeout must not kill the child");
+		unlimited.emit("exit", 0);
+		const completed = await execute("subagent_wait", { agent_ids: ["unlimited"] });
+		assert.equal(completed.details.agents[0].status, "done");
+
+		const limited = await start("limited", { timeout_ms: 1000 });
+		mock.timers.tick(999);
+		assert.deepEqual(limited.signals, []);
+		mock.timers.tick(1);
+		const expired = await execute("subagent_wait", { agent_ids: ["limited"] });
+		assert.deepEqual(limited.signals, ["SIGTERM"]);
+		assert.equal(expired.details.agents[0].status, "error");
+		assert.equal(expired.details.agents[0].stopReason, "timeout");
+		ok("no implicit deadline; explicit deadline terminates the child", true);
+
+		const running = Array.from({ length: 16 }, (_, i) => `reloading-${i}`);
+		for (const id of running) await start(id);
+		const childCount = children.length;
+		const queued = await execute("subagent_spawn", { id: "queued", instruction: "Must not launch after reload" });
+		assert.equal(queued.details.status, "queued");
+		const settled = execute("subagent_wait", { agent_ids: [...running, "queued"] });
+		const shutdown = lifecycle.get("session_shutdown")({ reason: "reload" }, ctx);
+		stale = true;
+		await shutdown;
+		const stopped = await settled;
+		for (const child of children.slice(-running.length)) assert.deepEqual(child.signals, ["SIGTERM"]);
+		assert.deepEqual(stopped.details.agents.map((agent) => agent.status), Array(running.length + 1).fill("aborted"));
+		assert.equal(children.length, childCount, "queued child must not start after shutdown");
+		ok("running child can exit after reload and queued child never launches", true);
+	} finally {
+		mock.timers.reset();
+		childProcess.spawn = originalSpawn;
+		syncBuiltinESMExports();
+		for (const [i, key] of envKeys.entries()) {
+			if (previousEnv[i] === undefined) delete process.env[key];
+			else process.env[key] = previousEnv[i];
+		}
+		rmSync(home, { recursive: true, force: true });
 	}
 }
 

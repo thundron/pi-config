@@ -8,7 +8,7 @@ The purpose is not stylistic uniformity. The purpose is to make failures bounded
 
 ### Safety
 
-- **Bound work.** Every loop, retry, queue, subprocess, wait, file read, and collection must have a credible upper bound. Long-running child processes need a deadline and a defined termination path.
+- **Bound work.** Bound loops, retries, queues, subprocess fan-out, waits, reads, and collections. Long-running child processes need observable progress and a defined termination path. Use wall-clock limits when the operation has a known budget or the caller explicitly requests one; elapsed time alone is not evidence that a worker is hung.
 - **Do not use recursion.** Prefer an explicit work list with a visible size/depth limit. Recursive delegation is forbidden: a spawned sub-agent must not retain the tool that can spawn more sub-agents.
 - **Fail closed at trust boundaries.** Invalid role files, policies, manifests, paths, environment values, and child output must not silently broaden permissions.
 - **Handle every error.** Propagate it, convert it into an explicit status, or deliberately ignore it with a rationale comment. Empty catch blocks and floating promises are forbidden.
@@ -74,7 +74,7 @@ This is a ratchet, not a claim that the legacy repository already has 100% MC/DC
 - **Now:** `agent/extensions/lib/multi-agent-mode.ts` and `agent/extensions/lib/subagent-safety.ts` are enforced slices. Run `bash tests/check-mcdc-pilot.sh` plus `bash tests/check-mcdc-subagent-safety.sh`, or their `.ps1` equivalents on native Windows.
 - **New safety logic:** new policy, permission, lifecycle, path-selection, installer, wrapper, and subprocess-control helpers must enter an enforced 100% slice with the change.
 - **Modified legacy logic:** do not reduce coverage. Prefer extracting the changed decision into a small pure helper, then bring that helper to 100% rather than excluding it.
-- **Completed safety slices:** recursive-spawn prevention, executable role capabilities, and bounded worker deadlines.
+- **Completed safety slices:** recursive-spawn prevention, executable role capabilities, and opt-in worker deadline validation.
 - **Expansion order:** guardian execution policy; wrapper executable discovery; installer link/copy decisions; remaining extension lifecycle code.
 - **No metric gaming:** do not add ignore directives, weaken assertions, change production behavior only to simplify instrumentation, or split expressions solely to make the denominator disappear.
 

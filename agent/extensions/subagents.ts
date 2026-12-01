@@ -183,7 +183,7 @@ interface SpawnArgs {
 	 * codex source: codex-rs/core/src/agent/role.rs (apply_role_to_config)
 	 */
 	role?: string;
-	/** Hard wall-clock deadline. Defaults to 30 minutes; bounded to 1 second..24 hours. */
+	/** Optional wall-clock limit, bounded to 1 second..24 hours. */
 	timeout_ms?: number;
 	/** Extra raw pi CLI args. Use sparingly. */
 	extra_args?: string[];
@@ -204,8 +204,8 @@ interface AgentRecord {
 	thinking?: string;
 	provider?: string;
 	role?: string;
-	timeoutMs: number;
-	deadlineAt: number;
+	timeoutMs?: number;
+	deadlineAt?: number;
 	timedOut: boolean;
 	pid?: number;
 	startedAt: number;
@@ -471,7 +471,7 @@ const SpawnParams = Type.Object({
 		Type.Integer({
 			minimum: 1000,
 			maximum: 86_400_000,
-			description: "Hard wall-clock deadline in milliseconds. Defaults to 30 minutes.",
+			description: "Optional child runtime limit in milliseconds. Omit for no runtime limit.",
 		}),
 	),
 	extra_args: Type.Optional(
@@ -517,6 +517,7 @@ export default function (pi: ExtensionAPI) {
 	const live = new Map<string, LiveAgent>();
 	const semaphore = new Semaphore(DEFAULT_MAX_CONCURRENCY);
 	let currentCap = DEFAULT_MAX_CONCURRENCY;
+	let sessionShuttingDown = false;
 	let multiAgentMode: MultiAgentMode = DEFAULT_MULTI_AGENT_MODE;
 
 	const recomputeMode = (ctx: ExtensionContext): void => {
@@ -526,7 +527,8 @@ export default function (pi: ExtensionAPI) {
 	// ─── Footer ────────────────────────────────────────────────────────────
 
 	const refreshFooter = (ctx: ExtensionContext): void => {
-		if (!ctx.hasUI) return;
+		// A detached child can finish after Pi has invalidated its tool context.
+		if (sessionShuttingDown || !ctx.hasUI) return;
 		if (live.size === 0) {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 			return;
@@ -593,6 +595,8 @@ export default function (pi: ExtensionAPI) {
 		ctx: ExtensionContext,
 		args: SpawnArgs,
 	): Promise<AgentRecord> => {
+		// Validate before creating run state or a worktree.
+		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
 		const rid = ensureRun(ctx);
 		const id = args.id?.trim() || `agent-${nextAutoId++}`;
 		if (live.has(id)) {
@@ -600,14 +604,15 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		// Resolve cwd / worktree.
-		let cwd = args.cwd ?? ctx.cwd;
+		const sessionCwd = ctx.cwd;
+		let cwd = args.cwd ?? sessionCwd;
 		let worktree: string | undefined;
 		if (args.worktree_root) {
-			const repoRoot = await findRepoRoot(ctx.cwd);
+			const repoRoot = await findRepoRoot(sessionCwd);
 			worktree = await ensureWorktree(args.worktree_root, rid, id, args.parent_ref, repoRoot);
 			cwd = worktree;
 		}
-		if (!isAbsolute(cwd)) cwd = resolve(ctx.cwd, cwd);
+		if (!isAbsolute(cwd)) cwd = resolve(sessionCwd, cwd);
 
 		const ad = agentDir(rid, id);
 		ensureDir(ad);
@@ -629,8 +634,7 @@ export default function (pi: ExtensionAPI) {
 			thinking: args.thinking,
 			provider: args.provider,
 			role: args.role,
-			timeoutMs: normalizeSubagentTimeoutMs(args.timeout_ms),
-			deadlineAt: 0,
+			timeoutMs,
 			timedOut: false,
 			startedAt: nowMs(),
 			extraArgs: args.extra_args ?? [],
@@ -654,8 +658,15 @@ export default function (pi: ExtensionAPI) {
 		(async () => {
 			await semaphore.acquire();
 			try {
+				if (sessionShuttingDown) {
+					record.status = "aborted";
+					record.endedAt = nowMs();
+					persistAgent(record);
+					await cleanupEphemeralWorktree(record);
+					persistAgent(record);
+					return;
+				}
 				record.status = "starting";
-				record.deadlineAt = nowMs() + record.timeoutMs;
 				persistAgent(record);
 				refreshFooter(ctx);
 
@@ -705,18 +716,23 @@ export default function (pi: ExtensionAPI) {
 				attachStdoutWatcher(child, eventsPath, record);
 				attachStderrWatcher(child, stderrPath);
 
+				let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 				let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
-				const deadlineTimer = setTimeout(() => {
-					if (!shouldTimeoutAgent(record.status)) return;
-					record.timedOut = true;
-					record.stopReason = "timeout";
-					record.errorMessage = `child exceeded ${record.timeoutMs}ms deadline`;
+				if (timeoutMs !== undefined) {
+					record.deadlineAt = nowMs() + timeoutMs;
 					persistAgent(record);
-					child.kill("SIGTERM");
-					forceKillTimer = setTimeout(() => {
-						if (shouldTimeoutAgent(record.status)) child.kill("SIGKILL");
-					}, 5_000);
-				}, record.timeoutMs);
+					deadlineTimer = setTimeout(() => {
+						if (!shouldTimeoutAgent(record.status)) return;
+						record.timedOut = true;
+						record.stopReason = "timeout";
+						record.errorMessage = `child exceeded ${timeoutMs}ms deadline`;
+						persistAgent(record);
+						child.kill("SIGTERM");
+						forceKillTimer = setTimeout(() => {
+							if (shouldTimeoutAgent(record.status)) child.kill("SIGKILL");
+						}, 5_000);
+					}, timeoutMs);
+				}
 
 				const exitCode: number | null = await new Promise((res) => {
 					child.once("exit", (code) => res(code));
@@ -1304,6 +1320,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		sessionShuttingDown = true;
 		// Best-effort: SIGTERM any still-streaming children so we don't leak them.
 		for (const a of live.values()) {
 			if (a.child && (a.record.status === "starting" || a.record.status === "streaming")) {

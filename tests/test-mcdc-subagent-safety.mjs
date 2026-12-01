@@ -29,7 +29,6 @@ const safety = await import(
 	pathToFileURL(resolve(testDir, "..", "agent", "extensions", "lib", "subagent-safety.ts")).href
 );
 const {
-	DEFAULT_SUBAGENT_TIMEOUT_MS,
 	DEFAULT_SUBAGENT_TOOLS,
 	assertSafeExtraArgs,
 	buildSubagentChildArgv,
@@ -54,7 +53,7 @@ assert.deepEqual(resolveRoleTools(true, "numeric", { tools: [1] }), []);
 assert.deepEqual(resolveRoleTools(true, "blank", { tools: [" "] }), []);
 assert.deepEqual(resolveRoleTools(true, "explorer", { tools: ["read", "read", "grep"] }), ["read", "grep"]);
 
-assert.equal(normalizeSubagentTimeoutMs(undefined), DEFAULT_SUBAGENT_TIMEOUT_MS);
+assert.equal(normalizeSubagentTimeoutMs(undefined), undefined);
 assert.throws(() => normalizeSubagentTimeoutMs(Number.NaN), /timeout_ms/);
 assert.throws(() => normalizeSubagentTimeoutMs(999), /timeout_ms/);
 assert.throws(() => normalizeSubagentTimeoutMs(86_400_001), /timeout_ms/);
