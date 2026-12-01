@@ -109,6 +109,7 @@ useful only once `pi-fleet` itself is installed.
 | `~/.pi/agent/extensions/context-diet.README.md`      | → | `agent/extensions/context-diet.README.md` |
 | `~/.pi/agent/skills/claude-code/SKILL.md`            | → | `agent/skills/claude-code/SKILL.md`      |
 | `~/.pi/agent/skills/subagents/SKILL.md`              | → | `agent/skills/subagents/SKILL.md`        |
+| `~/.pi/agent/skills/shape-contracts/SKILL.md`        | → | `agent/skills/shape-contracts/SKILL.md`  |
 
 ### Copy (pi rewrites it at runtime; cannot be a symlink)
 
@@ -400,7 +401,9 @@ git diff agent/settings.json
 ## Engineering and tests
 
 Repository changes follow the adapted TigerStyle and strict MC/DC policy in
-[`ENGINEERING.md`](./ENGINEERING.md). The optional
+[`ENGINEERING.md`](./ENGINEERING.md). For staged refactors or dependent work
+across interfaces, use the [shape-contracts skill](./agent/skills/shape-contracts/SKILL.md)
+with or without delegation (`/skill:shape-contracts`). The optional
 [shape-contract convergence pilot](./benchmarks/shape-contracts/README.md)
 compares planning guidance and an assumption review tool against real integration tests.
 

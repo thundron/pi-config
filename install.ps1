@@ -132,6 +132,7 @@ $links = @(
     @("$PiHome\extensions\tool-pairing-guard.README.md", "agent/extensions/tool-pairing-guard.README.md"),
     @("$PiHome\skills\claude-code\SKILL.md", "agent/skills/claude-code/SKILL.md"),
     @("$PiHome\skills\subagents\SKILL.md", "agent/skills/subagents/SKILL.md"),
+    @("$PiHome\skills\shape-contracts\SKILL.md", "agent/skills/shape-contracts/SKILL.md"),
     @("$PiHome\roles\awaiter.json", "agent/roles/awaiter.json"),
     @("$PiHome\roles\explorer.json", "agent/roles/explorer.json"),
     @("$PiHome\roles\worker.json", "agent/roles/worker.json"),

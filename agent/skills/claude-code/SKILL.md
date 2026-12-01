@@ -8,6 +8,11 @@ license: MIT
 
 Delegate coding tasks to [Claude Code](https://code.claude.com/docs/en/cli-reference) (Anthropic's autonomous coding agent CLI) from pi via its `bash` tool. Claude Code v2.x can read files, write code, run shell commands, spawn subagents, and manage git workflows autonomously.
 
+For dependent interfaces across sessions, use the
+[shape-contracts skill](../shape-contracts/SKILL.md) to share one brief and verify
+convergence. Collect required Claude sessions through completion before reporting
+results; they are external processes, not `subagent_wait` targets.
+
 ## Prerequisites
 
 - **Install:** `npm install -g @anthropic-ai/claude-code`

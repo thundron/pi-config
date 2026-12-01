@@ -28,6 +28,10 @@ try {
 	for (const name of retired) assert.throws(() => lstatSync(join(extensions, name)), { code: "ENOENT" });
 	assert.equal(readlinkSync(join(extensions, "compaction.ts")), resolve(repo, "agent/extensions/compaction.ts"));
 	assert.equal(existsSync(join(extensions, "compaction.ts")), true);
+	const skill = "agent/skills/shape-contracts/SKILL.md";
+	const installedSkill = join(home, ".pi", skill);
+	assert.equal(readlinkSync(installedSkill), resolve(repo, skill));
+	assert.equal(readFileSync(installedSkill, "utf8"), readFileSync(join(repo, skill), "utf8"));
 
 	// Real files and even dangling external symlinks belong to the user.
 	const real = join(extensions, "compaction-diet.ts");
