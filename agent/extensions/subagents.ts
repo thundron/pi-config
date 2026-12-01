@@ -94,6 +94,8 @@ import { assertClosable, createPortfolio, dispatch, recordMilestone, retryBlocke
 import { loadPortfolioDesign } from "./lib/portfolio-input.ts";
 import { portfolioCommit, runPortfolioAcceptance, type AcceptanceEvidence } from "./lib/portfolio-acceptance.ts";
 import { checkpointPortfolio, restorePortfolioCheckpoint } from "./lib/portfolio-recovery.ts";
+import { MAX_PORTFOLIO_TURNS, portfolioFrontier, portfolioWakeKey } from "./lib/portfolio-continuation.ts";
+import { revisePortfolio } from "./lib/portfolio-revision.ts";
 
 const execAsync = promisify(execCb);
 // git with its arguments as an array: no shell, so paths need no quoting
@@ -539,6 +541,8 @@ export default function (pi: ExtensionAPI) {
 	const live = new Map<string, LiveAgent>();
 	type OpenPortfolio = { state: Portfolio; agents: Map<string, string>; cwd: string; evidence?: AcceptanceEvidence };
 	let portfolio: OpenPortfolio | undefined;
+	type Continuation = { remaining: number; seen: Set<string>; ctx: ExtensionContext };
+	let continuation: Continuation | undefined;
 	const savePortfolio = (current: OpenPortfolio) => {
 		pi.appendEntry("portfolio/checkpoint", checkpointPortfolio(current.state, current.cwd, current.evidence));
 	};
@@ -551,6 +555,34 @@ export default function (pi: ExtensionAPI) {
 	let currentCap = DEFAULT_MAX_CONCURRENCY;
 	let sessionShuttingDown = false;
 	let multiAgentMode: MultiAgentMode = DEFAULT_MULTI_AGENT_MODE;
+
+	function wakePortfolio(): void {
+		const armed = continuation;
+		const current = portfolio;
+		if (sessionShuttingDown || !armed || !current || armed.remaining === 0) return;
+		const { ctx } = armed;
+		const compaction = (globalThis as { __piCompactionIntent?: { count: number } }).__piCompactionIntent;
+		if (compaction?.count || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+		const enabled = pi.getActiveTools();
+		if (!enabled.includes(portfolioTool) || !enabled.includes("subagent_wait") || !enabled.includes("subagent_spawn")) return;
+		const settled = new Map<string, string>();
+		for (const [agent, item] of current.agents) {
+			if (live.get(agent)?.settled) settled.set(item, agent);
+		}
+		const frontier = portfolioFrontier(current.state, settled);
+		const key = portfolioWakeKey(frontier);
+		if (!key || armed.seen.has(key)) return;
+		armed.seen.add(key);
+		armed.remaining -= 1;
+		try {
+			pi.sendMessage({ customType: "portfolio/continue", display: false,
+				content: `Portfolio revision ${current.state.design.revision}: ${key}\nAct on the listed frontier: collect settled workers, dispatch independent ready work, or integrate collected results. No new scope. Report concrete blockers and do not claim closure without acceptance.`,
+			}, { triggerTurn: true, deliverAs: "followUp" });
+		} catch (error) {
+			continuation = undefined;
+			ctx.ui.notify(`Portfolio continuation paused: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
+	}
 
 	const recomputeMode = (ctx: ExtensionContext): void => {
 		multiAgentMode = findMultiAgentMode(ctx);
@@ -812,6 +844,7 @@ export default function (pi: ExtensionAPI) {
 				semaphore.release();
 				liveAgent.settled = true;
 				completeFn(record);
+				wakePortfolio();
 			}
 		})();
 
@@ -1147,6 +1180,7 @@ export default function (pi: ExtensionAPI) {
 		const agentsByItem = new Map([...portfolio.agents].map(([agent, item]) => [item, agent]));
 		return [`Portfolio revision ${design.revision} open (capacity ${design.capacity})`,
 			portfolio.evidence ? `Acceptance recorded at ${portfolio.evidence.commit}; close checks for staleness.` : "Acceptance not recorded.",
+			continuation ? `Continuation: ${continuation.remaining} turns left.` : "Continuation: off.",
 			...design.items.map(({ id, component, needs }) => {
 				const milestone = milestones.get(id);
 				const pending = needs.filter((need) => milestones.get(need)?.state !== "verified");
@@ -1217,7 +1251,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("portfolio", {
-		description: "Opt-in orchestration: start <design.json>, status, verify <item> <evidence>, retry <item> reconciled, accept, close, abandon",
+		description: "Opt-in orchestration: start <design.json>, status, advance <turns>, pause, revise <path> [--changed id,id], verify <item> <evidence>, retry <item> reconciled, accept, close, abandon",
 		async handler(raw, ctx) {
 			const [action, ...args] = raw.trim().split(/\s+/);
 			try {
@@ -1257,12 +1291,44 @@ export default function (pi: ExtensionAPI) {
 				const { state } = current;
 				const revision = state.design.revision;
 				switch (action) {
+					case "advance": {
+						const turns = Number(args[0]);
+						if (args.length !== 1 || !Number.isInteger(turns) || turns < 1 || turns > MAX_PORTFOLIO_TURNS) {
+							throw new Error(`Usage: /portfolio advance <1-${MAX_PORTFOLIO_TURNS}>`);
+						}
+						continuation = { remaining: turns, seen: new Set(), ctx };
+						ctx.ui.notify(`Portfolio continuation armed for at most ${turns} turns.`, "info");
+						wakePortfolio();
+						return;
+					}
+					case "pause":
+						continuation = undefined;
+						ctx.ui.notify("Portfolio continuation paused; existing workers are unchanged.", "info");
+						return;
+					case "revise": {
+						const tail = raw.trim().slice(action.length).trim();
+						const [path, explicitlyChanged, ...extra] = tail.split(/\s+--changed\s+/);
+						if (!path || extra.length) throw new Error("Usage: /portfolio revise <design.json> [--changed id,id]");
+						const design = loadPortfolioDesign(resolve(current.cwd, path));
+						if (!design.items.length) throw new Error("Portfolio must contain work items");
+						if (design.capacity > currentCap) throw new Error(`Portfolio capacity exceeds the session cap (${currentCap})`);
+						const revised = revisePortfolio(state, design, explicitlyChanged?.split(",").map((id) => id.trim()) ?? []);
+						savePortfolio({ ...current, state: revised, evidence: undefined });
+						current.state = revised;
+						current.evidence = undefined;
+						current.agents.clear();
+						continuation = undefined;
+						if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${revised.design.revision} open`);
+						ctx.ui.notify(portfolioStatus(), "info");
+						return;
+					}
 					case "verify": {
 						const verified = recordMilestone(state, revision, args[0], { state: "verified", evidence: args.slice(1).join(" ") });
 						savePortfolio({ ...current, state: verified, evidence: undefined });
 						current.state = verified;
 						current.evidence = undefined;
 						ctx.ui.notify(portfolioStatus(), "info");
+						wakePortfolio();
 						return;
 					}
 					case "retry": {
@@ -1275,6 +1341,7 @@ export default function (pi: ExtensionAPI) {
 						current.evidence = undefined;
 						for (const [agent, item] of current.agents) if (item === args[0]) current.agents.delete(agent);
 						ctx.ui.notify(portfolioStatus(), "info");
+						wakePortfolio();
 						return;
 					}
 					case "accept": {
@@ -1309,11 +1376,12 @@ export default function (pi: ExtensionAPI) {
 						}
 						break;
 					default:
-						throw new Error("Usage: /portfolio start|status|verify|retry|accept|close|abandon");
+						throw new Error("Usage: /portfolio start|status|advance|pause|revise|verify|retry|accept|close|abandon");
 				}
 				pi.appendEntry("portfolio/outcome", { revision, outcome: action, milestones: [...state.milestones], evidence: current.evidence });
 				pi.setActiveTools(pi.getActiveTools().filter((name) => name !== portfolioTool));
 				portfolio = undefined;
+				continuation = undefined;
 				if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, undefined);
 				ctx.ui.notify(`Portfolio revision ${revision} ${action === "close" ? "verified and closed" : "abandoned without verification"}.`, "info");
 			} catch (error) {
@@ -1601,8 +1669,16 @@ export default function (pi: ExtensionAPI) {
 		refreshFooter(ctx);
 	});
 
+	pi.on("agent_settled", async (event, ctx) => {
+		if (event.aborted) continuation = undefined;
+		if (!continuation) return;
+		continuation.ctx = ctx;
+		wakePortfolio();
+	});
+
 	pi.on("session_shutdown", async (event, ctx) => {
 		sessionShuttingDown = true;
+		continuation = undefined;
 		// The worker message and the OS process need not finish at the same time.
 		for (const agent of live.values()) {
 			try { cancelAgent(agent); } catch { /* shutdown cancellation is best effort */ }
