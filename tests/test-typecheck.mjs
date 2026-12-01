@@ -161,7 +161,7 @@ try {
 			baseUrl: REPO_ROOT,
 			paths,
 		},
-		include: [`${REPO_ROOT.replaceAll("\\", "/")}/agent/extensions/*.ts`],
+		include: [`${REPO_ROOT.replaceAll("\\", "/")}/agent/extensions/**/*.ts`],
 	};
 	const cfgPath = join(work, "tsconfig.json");
 	writeFileSync(cfgPath, JSON.stringify(tsconfig, null, 2));

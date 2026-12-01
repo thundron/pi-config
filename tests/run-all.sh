@@ -50,6 +50,7 @@ case "$mode" in
     exit 0
     ;;
   --quick)
+    run_step "portfolio planning"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio.mjs
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
     run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs
@@ -86,6 +87,7 @@ case "$mode" in
     run_step "harness ($*)"           $PYTHON_RUNTIME tests/harness.py "$@"
     ;;
   all|"")
+    run_step "portfolio planning"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio.mjs
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
     run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs

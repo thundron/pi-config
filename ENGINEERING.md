@@ -51,6 +51,10 @@ current work, not to create extra gates. Converge on one
 contract and test the real parts together; apply the coverage policy below to
 consequential decisions. This is guidance, not a required artifact or runtime gate.
 
+For larger projects with multiple owned areas, see the proposed
+[portfolio orchestration design](ORCHESTRATION-DESIGN.md). The design builds on
+shape contracts; a planning prototype exists, but live enforcement is not wired.
+
 ## Strict MC/DC standard
 
 Branch coverage is necessary but insufficient. For each changed safety-relevant decision:
