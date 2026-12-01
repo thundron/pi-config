@@ -75,6 +75,47 @@ export function shouldTimeoutAgent(status: string): boolean {
 	return status === "starting" || status === "streaming";
 }
 
+interface ModelIdentity {
+	provider: string;
+	id: string;
+}
+
+interface ChildModelRegistry {
+	getAll(): readonly ModelIdentity[];
+	getAvailable(): readonly ModelIdentity[];
+}
+
+export function resolveChildModel(
+	requested: { provider?: string; model?: string },
+	parent: ModelIdentity | undefined,
+	registry: ChildModelRegistry,
+): { provider?: string; model?: string } {
+	if (requested.provider) {
+		if (requested.model) return { provider: requested.provider, model: requested.model };
+		if (parent?.provider === requested.provider) return { provider: parent.provider, model: parent.id };
+		// Pi's CLI requires --model with --provider. Use the first available
+		// model on the requested provider rather than silently switching providers.
+		const available = registry.getAvailable().find((model) => model.provider === requested.provider);
+		if (!available) throw new Error(`No available model for provider "${requested.provider}"; specify a model or configure provider auth.`);
+		return { provider: available.provider, model: available.id };
+	}
+
+	if (!requested.model) return { provider: parent?.provider, model: parent?.id };
+	// IDs can contain slashes (e.g. gateway models). Only a registered provider
+	// prefix denotes an explicit switch, unless it's an exact ID on the parent.
+	const separator = requested.model.indexOf("/");
+	if (separator > 0) {
+		const prefix = requested.model.slice(0, separator);
+		const models = registry.getAll();
+		const exactParentId = models.find((model) => model.provider === parent?.provider && model.id === requested.model);
+		if (!exactParentId) {
+			const qualified = models.find((model) => model.provider === prefix);
+			if (qualified) return { provider: qualified.provider, model: requested.model.slice(separator + 1) };
+		}
+	}
+	return { provider: parent?.provider, model: requested.model };
+}
+
 export interface ChildArgvOptions {
 	instruction: string;
 	guardianPath: string;

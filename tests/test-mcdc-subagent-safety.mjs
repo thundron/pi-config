@@ -33,6 +33,7 @@ const {
 	assertSafeExtraArgs,
 	buildSubagentChildArgv,
 	normalizeSubagentTimeoutMs,
+	resolveChildModel,
 	resolveRoleTools,
 	shouldTimeoutAgent,
 } = safety;
@@ -61,6 +62,23 @@ assert.equal(normalizeSubagentTimeoutMs(1500.9), 1500);
 assert.equal(shouldTimeoutAgent("starting"), true);
 assert.equal(shouldTimeoutAgent("streaming"), true);
 assert.equal(shouldTimeoutAgent("done"), false);
+
+const parent = { provider: "gateway", id: "current" };
+const catalog = [parent, { provider: "other", id: "different" }, { provider: "gateway", id: "other/proxy-id" }];
+const registry = { getAll: () => catalog, getAvailable: () => catalog };
+assert.deepEqual(resolveChildModel({}, parent, registry), { provider: "gateway", model: "current" });
+assert.deepEqual(resolveChildModel({}, undefined, registry), { provider: undefined, model: undefined });
+assert.deepEqual(resolveChildModel({ model: "alternate" }, undefined, registry), { provider: undefined, model: "alternate" });
+assert.deepEqual(resolveChildModel({ model: "other/different" }, undefined, registry), { provider: "other", model: "different" });
+assert.deepEqual(resolveChildModel({ provider: "other" }, undefined, registry), { provider: "other", model: "different" });
+assert.deepEqual(resolveChildModel({ model: "alternate" }, parent, registry), { provider: "gateway", model: "alternate" });
+assert.deepEqual(resolveChildModel({ model: "other/different" }, parent, registry), { provider: "other", model: "different" });
+assert.deepEqual(resolveChildModel({ model: "other/proxy-id" }, parent, registry), { provider: "gateway", model: "other/proxy-id" });
+assert.deepEqual(resolveChildModel({ model: "unknown/raw-id" }, parent, registry), { provider: "gateway", model: "unknown/raw-id" });
+assert.deepEqual(resolveChildModel({ provider: "gateway" }, parent, registry), { provider: "gateway", model: "current" });
+assert.deepEqual(resolveChildModel({ provider: "other" }, parent, registry), { provider: "other", model: "different" });
+assert.deepEqual(resolveChildModel({ provider: "other", model: "exact" }, parent, registry), { provider: "other", model: "exact" });
+assert.throws(() => resolveChildModel({ provider: "missing" }, parent, registry), /No available model/);
 
 const minimal = buildSubagentChildArgv({
 	instruction: "inspect only",

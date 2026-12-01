@@ -59,9 +59,9 @@ parent agent. Codex naming preserved where possible.
 | `cwd` | string | Working directory for the sub-agent. Defaults to parent's cwd. |
 | `worktree_root` | string | If set, auto-creates a git worktree at `<root>/<runId>-<id>` and runs the sub-agent there. |
 | `parent_ref` | string | Git ref to base the worktree on. Defaults to `HEAD`. |
-| `model` | string | Override parent's model. |
-| `thinking` | enum | Override parent's thinking level. |
-| `provider` | string | Override parent's provider. |
+| `model` | string | Defaults to the active session model. A bare ID stays on the active provider; `provider/id` can select another provider. |
+| `thinking` | enum | Set the child's thinking level. |
+| `provider` | string | Explicit provider override. If omitted, prefer the active session provider. If supplied alone for a different provider, use its first available model; pass `model` too to choose precisely. |
 | `role` | string | Load a role and enforce its executable tool allowlist. Bundled roles: `explorer`, `awaiter`, `worker`. |
 | `timeout_ms` | integer | Optional child runtime limit, from 1 second to 24 hours. Omit for no runtime limit. |
 | `extra_args` | string[] | Additional pi CLI flags. Extension-loading flags are rejected. |
