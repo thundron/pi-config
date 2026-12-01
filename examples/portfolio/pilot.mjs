@@ -22,8 +22,6 @@ if (!provider || !model) {
 }
 const ctx = {
 	cwd: repo, model: { provider, id: model }, hasUI: false,
-	// Keep the pilot pinned to the single model passed on the command line.
-	modelRegistry: { getAvailable: () => [{ provider, id: model }] },
 	sessionManager: { getSessionName: () => "live-portfolio", getSessionId: () => "live-portfolio" },
 	ui: { notify: (message, type) => { notices.push({ message, type }); console.log(message); } },
 };

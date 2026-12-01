@@ -67,7 +67,7 @@ function ctxFor(branch = []) {
 		hasUI: true,
 		cwd: process.cwd(),
 		model: { provider: "session-provider", id: "session-model" },
-		modelRegistry: { getAvailable: () => [{ provider: "session-provider", id: "worker-model" }] },
+		modelRegistry: { getAll: () => [{ provider: "other-provider", id: "specialist" }] },
 		sessionManager: {
 			getBranch: () => branch,
 			getSessionName: () => "test-session",
@@ -298,7 +298,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const unlimited = await start("unlimited");
 		assert.ok(unlimited, "child launched");
 		assert.equal(unlimited.argv[unlimited.argv.indexOf("--provider") + 1], "session-provider");
-		assert.equal(unlimited.argv[unlimited.argv.indexOf("--model") + 1], "worker-model");
+		assert.equal(unlimited.argv[unlimited.argv.indexOf("--model") + 1], "session-model");
 		mock.timers.tick(30 * 60 * 1000);
 		assert.deepEqual(unlimited.signals, [], "no kill at the former default deadline");
 		const shortWait = execute("subagent_wait", { agent_ids: [], timeout_ms: 10 });
@@ -498,15 +498,24 @@ console.log("\n=== child runtime limits are opt-in ===");
 		] };
 		writeFileSync(join(home, "multi design.json"), JSON.stringify(multiPlan));
 		await portfolioCommand("start multi design.json");
-		const a = (await wave("source")).details.results[0].agent;
+		const select = (item_ids, model_overrides) => execute("portfolio_dispatch", { revision: 1, item_ids, model_overrides });
+		await assert.rejects(select(["source"], [{ id: "peer", model: "worker-model" }]), /outside the wave/);
+		await assert.rejects(select(["source"], [{ id: "source", model: "one" }, { id: "source", model: "two" }]), /Duplicate model override/);
+		await assert.rejects(select(["source"], [{ id: "source", model: " " }]), /Blank model override/);
+		const a = (await select(["source"], [{ id: "source", model: "worker-model" }])).details.results[0].agent;
 		const reporting = children.find((candidate) => candidate.id === a);
+		assert.equal(reporting.argv[reporting.argv.indexOf("--provider") + 1], "session-provider");
+		assert.equal(reporting.argv[reporting.argv.indexOf("--model") + 1], "worker-model");
+		assert.match(reporting.argv.at(-1), /Deliverable: Create source\.txt/);
 		writeFileSync(reporting.progressPath, JSON.stringify({ state: "blocked", message: "fixture probe failed" }));
 		await portfolioCommand("status");
 		assert.match(ctx.notifications.at(-1).message, /source .*active.*worker reports blocked: fixture probe failed/);
 		await assert.rejects(wave("overlap"), /Conflicting write claim/);
 		await assert.rejects(wave("integrate"), /Unverified prerequisite: source/);
-		const b = (await wave("peer")).details.results[0].agent;
+		const b = (await select(["peer"], [{ id: "peer", model: "other-provider/specialist" }])).details.results[0].agent;
 		const peer = children.find((candidate) => candidate.id === b);
+		assert.equal(peer.argv[peer.argv.indexOf("--provider") + 1], "other-provider");
+		assert.equal(peer.argv[peer.argv.indexOf("--model") + 1], "specialist");
 		commitDelivery(peer, "peer.txt");
 		await finish(b);
 		await portfolioCommand("verify peer fixture confirmed");

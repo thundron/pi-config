@@ -52,11 +52,15 @@ Optional:
   Defaults to `false`. Use only when the user explicitly needs a long-lived
   worktree, and remove it as soon as that need ends.
 - `parent_ref` — git ref the worktree branches from. Defaults to `HEAD`.
-- `model` / `thinking` / `provider` — omitting `model` prefers a different
-  available model on the active provider; if none exists, use the session
-  model. Use a bare model ID to choose explicitly on that provider; switch providers
-  only when explicitly requested, using `provider` (and preferably `model`) or
-  a `provider/model` reference. Set `thinking` independently when needed.
+- Choose `model` per task, not per wave. Prefer the active provider and check
+  available models and their capabilities rather than guessing from catalog order.
+  For example, on OpenAI Codex consider Luna for clear, simple work, Sol for
+  ordinary implementation, and Astra for difficult coding or reasoning when
+  available. These are examples, not mandatory routes. Reuse the session model
+  when it fits or there is no better choice. Use a bare ID on the active provider,
+  or `provider/model` for a deliberate, authorized provider switch with a concrete
+  benefit. Set `thinking` independently when needed. In a portfolio wave, use
+  `model_overrides: [{id, model}]` to make individual choices.
 - `extra_args` — raw pi CLI flags. E.g. `["--no-tools"]` for a
   read-only sub-agent. Use sparingly.
 

@@ -513,7 +513,7 @@ const SpawnParams = Type.Object({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
 		}),
 	),
-	model: Type.Optional(Type.String({ description: "Default: first available alternate model on the session provider, or the session model if none. A bare model ID uses the session provider; use provider/id or provider to switch explicitly." })),
+	model: Type.Optional(Type.String({ description: "Choose a model appropriate for the task. Omit to use the session model. A bare ID uses the session provider; provider/id can select another provider deliberately." })),
 	thinking: Type.Optional(
 		StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
 			description: "Override parent's thinking level.",
@@ -1254,18 +1254,31 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: portfolioTool,
 		label: "dispatch portfolio work",
-		description: "Atomically admit a wave against the current design; launch each admitted item in a separate worktree. Collect with subagent_wait. Only available in an open portfolio.",
+		description: "Atomically admit a wave against the current design. Use model_overrides to choose task-appropriate models per item without changing pinned assignments. Collect with subagent_wait. Only available in an open portfolio.",
 		defaultActive: false,
 		parameters: Type.Object({
 			revision: Type.Integer({ minimum: 1 }),
 			item_ids: Type.Array(Type.String({ maxLength: 64 }), { minItems: 1, maxItems: 64 }),
+			model_overrides: Type.Optional(Type.Array(Type.Object({
+				id: Type.String({ maxLength: 64 }),
+				model: Type.String({ minLength: 1, maxLength: 512, description: "Bare model ID on the session provider, or provider/id for a deliberate provider switch." }),
+			}, { additionalProperties: false }), { maxItems: 64 })),
 		}, { additionalProperties: false }),
 		async execute(_id, args, signal, _update, ctx) {
 			const current = portfolio;
 			if (!current || sessionShuttingDown) throw new Error("No active portfolio");
 			if (!pi.getActiveTools().includes("subagent_spawn")) throw new Error("Dispatch requires subagent_spawn to be enabled");
 			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
-			const { revision, item_ids } = args as { revision: number; item_ids: string[] };
+			const { revision, item_ids, model_overrides = [] } = args as {
+				revision: number; item_ids: string[]; model_overrides?: { id: string; model: string }[];
+			};
+			const models = new Map<string, string>();
+			for (const { id, model } of model_overrides) {
+				if (!item_ids.includes(id)) throw new Error(`Model override is outside the wave: ${id}`);
+				if (models.has(id)) throw new Error(`Duplicate model override for ${id}`);
+				if (!model.trim()) throw new Error(`Blank model override for ${id}`);
+				models.set(id, model.trim());
+			}
 			const admitted = dispatch(current.state, revision, item_ids);
 			const briefs = item_ids.map((id) => {
 				const item = admitted.design.items.find((candidate) => candidate.id === id)!;
@@ -1306,6 +1319,7 @@ export default function (pi: ExtensionAPI) {
 					const agentId = `portfolio-${portfolioGeneration}-${sequence}-${id}`;
 					const record = await spawnAgent(ctx, {
 						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
+						model: models.get(id),
 						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
 						instruction: `${instruction}\nPinned Git base: ${parentRef}`,
 					}, { cwd: current.cwd, signal, base: parentRef, claims: item.writes });
@@ -1467,7 +1481,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nOmit the model to prefer a different available model on the active session's provider. Switch providers only when explicitly requested.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose subagent models per task, preferring the active provider. Use a lighter model for straightforward work, a stronger one when the task warrants it, and the session model when it fits or there is no better choice. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not select a model just because it is different.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}
