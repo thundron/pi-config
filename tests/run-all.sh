@@ -50,6 +50,10 @@ case "$mode" in
     exit 0
     ;;
   --quick)
+    run_step "portfolio assignments"  "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-assignment.mjs
+    run_step "portfolio progress"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-progress.mjs
+    run_step "portfolio diff"         "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-diff.mjs
+    run_step "portfolio wave"         "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-wave.mjs
     run_step "subagent long paths"     "$JS_RUNTIME" tests/test-subagents-long-path.mjs
     run_step "portfolio continuation" "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-continuation.mjs
     run_step "portfolio revision"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-revision.mjs
@@ -93,6 +97,10 @@ case "$mode" in
     run_step "harness ($*)"           $PYTHON_RUNTIME tests/harness.py "$@"
     ;;
   all|"")
+    run_step "portfolio assignments"  "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-assignment.mjs
+    run_step "portfolio progress"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-progress.mjs
+    run_step "portfolio diff"         "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-diff.mjs
+    run_step "portfolio wave"         "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-wave.mjs
     run_step "subagent long paths"     "$JS_RUNTIME" tests/test-subagents-long-path.mjs
     run_step "portfolio continuation" "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-continuation.mjs
     run_step "portfolio revision"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-revision.mjs

@@ -244,6 +244,8 @@ console.log("\n=== child runtime limits are opt-in ===");
 			const child = new EventEmitter();
 			child.id = options.env.PI_GUARDIAN_AGENT_ID;
 			child.argv = argv;
+			child.cwd = options.cwd;
+			child.progressPath = options.env.PI_PORTFOLIO_PROGRESS_FILE;
 			child.stdout = new EventEmitter();
 			child.stdout.setEncoding = () => {};
 			child.signals = [];
@@ -322,8 +324,19 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const setCap = (cap) => localCommands.get("subagents").handler(`cap ${cap}`, ctx);
 		const offset = children.length;
 		const launched = () => children.slice(offset).map((child) => child.id);
+		const commitDelivery = (child, path) => {
+			const file = join(child.cwd, path);
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(file, "fixture delivery\n");
+			for (const args of [["add", "--", path], ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture delivery"]]) {
+				const result = spawnSync("git", args, { cwd: child.cwd, encoding: "utf8", timeout: 10_000 });
+				assert.equal(result.status, 0, result.stderr);
+			}
+		};
 		const finish = async (id) => {
-			children.find((child) => child.id === id).emit("exit", 0);
+			const child = children.find((candidate) => candidate.id === id);
+			if (child.progressPath && id.endsWith("-source")) commitDelivery(child, "source.txt");
+			child.emit("exit", 0);
 			const wait = await execute("subagent_wait", { agent_ids: [id] });
 			assert.equal(wait.details.agents[0].status, "done");
 			await new Promise(setImmediate); // Let admitted children reach the spawn mock.
@@ -367,12 +380,20 @@ console.log("\n=== child runtime limits are opt-in ===");
 		console.log("\n=== opt-in portfolio launches and reconciles work ===");
 		const portfolioCommand = (input) => localCommands.get("portfolio").handler(input, ctx);
 		const plan = { revision: 1, capacity: 1, acceptance: "accept.mjs", components: [{ id: "product" }], items: [
-			{ id: "source", component: "product", writes: ["source.txt"], needs: [] },
-			{ id: "integrate", component: "product", writes: [], needs: ["source"] },
+			{ id: "source", component: "product", writes: ["source.txt"], needs: [], assignment: { deliverable: "Create source.txt", fixed: ["Only write source.txt"], provisional: [], acceptance: ["Commit source.txt"] } },
+			{ id: "integrate", component: "product", writes: [], needs: ["source"], assignment: { deliverable: "Inspect the fixture", fixed: [], provisional: [], acceptance: ["Report the result without edits"] } },
 		] };
 		writeFileSync(join(home, "my design.json"), JSON.stringify(plan));
-		const wave = (id) => execute("portfolio_dispatch", { revision: 1, assignments: [{ id, instruction: "Test only" }] });
+		const wave = (id) => execute("portfolio_dispatch", { revision: 1, item_ids: [id] });
 		assert.equal(deadlineTools.get("portfolio_dispatch").defaultActive, false);
+		const legacyPlan = structuredClone(plan);
+		delete legacyPlan.items[0].assignment;
+		writeFileSync(join(home, "legacy design.json"), JSON.stringify(legacyPlan));
+		await portfolioCommand("start legacy design.json");
+		await assert.rejects(wave("source"), /Missing pinned assignment/);
+		await portfolioCommand("abandon"); // Would fail if the rejected wave held a lease.
+		assert.match(ctx.notifications.at(-1).message, /abandoned without verification/);
+		rmSync(join(home, "legacy design.json"));
 		await portfolioCommand("start my design.json");
 		assert.ok(activeTools.includes("portfolio_dispatch"));
 		await assert.rejects(wave("integrate"), /Unverified prerequisite: source/);
@@ -411,6 +432,9 @@ console.log("\n=== child runtime limits are opt-in ===");
 			const result = await wave(item);
 			const agent = result.details.results[0].agent;
 			assert.ok(agent, JSON.stringify(result.details));
+			const child = children.find((candidate) => candidate.id === agent);
+			assert.match(child.argv.at(-1), /Deliverable: /);
+			assert.match(child.argv.at(-1), /Pinned Git base: [a-f0-9]{40,64}/);
 			await portfolioCommand(`verify ${item} premature`);
 			assert.match(ctx.notifications.at(-1).message, /Invalid milestone/);
 			await finish(agent);
@@ -464,6 +488,38 @@ console.log("\n=== child runtime limits are opt-in ===");
 		await assert.rejects(wave("source"), /Stale design revision/);
 		await portfolioCommand("abandon");
 		ok("cancelled workers stay blocked until an explicit retry or revised design", true);
+
+		await setCap(2);
+		const multiPlan = { ...plan, capacity: 2, items: [
+			...plan.items,
+			{ ...plan.items[0], id: "peer", writes: ["peer.txt"] },
+			{ ...plan.items[0], id: "overlap" },
+		] };
+		writeFileSync(join(home, "multi design.json"), JSON.stringify(multiPlan));
+		await portfolioCommand("start multi design.json");
+		const a = (await wave("source")).details.results[0].agent;
+		const reporting = children.find((candidate) => candidate.id === a);
+		writeFileSync(reporting.progressPath, JSON.stringify({ state: "blocked", message: "fixture probe failed" }));
+		await portfolioCommand("status");
+		assert.match(ctx.notifications.at(-1).message, /source .*active.*worker reports blocked: fixture probe failed/);
+		await assert.rejects(wave("overlap"), /Conflicting write claim/);
+		await assert.rejects(wave("integrate"), /Unverified prerequisite: source/);
+		const b = (await wave("peer")).details.results[0].agent;
+		const peer = children.find((candidate) => candidate.id === b);
+		commitDelivery(peer, "peer.txt");
+		await finish(b);
+		await portfolioCommand("verify peer fixture confirmed");
+		assert.match(ctx.notifications.at(-1).message, /peer \(product\): verified/);
+		commitDelivery(reporting, "off-scope.txt");
+		reporting.emit("exit", 0);
+		const rejected = await execute("subagent_wait", { agent_ids: [a] });
+		assert.equal(rejected.details.agents[0].status, "error");
+		assert.match(rejected.details.agents[0].errorMessage, /off-scope\.txt/);
+		assert.equal(rejected.details.agents[0].deliveredCommit, undefined);
+		await portfolioCommand("verify source invalid delivery");
+		assert.match(ctx.notifications.at(-1).message, /Invalid milestone/);
+		await portfolioCommand("abandon");
+		ok("live blocker retains claims, unrelated lane verifies, and off-scope commit cannot be collected", true);
 
 		console.log("\n=== reload with running and queued children ===");
 		await setCap(16);
