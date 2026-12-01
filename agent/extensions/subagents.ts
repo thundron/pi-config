@@ -64,11 +64,12 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { exec as execCb, execFile as execFileCb } from "node:child_process";
+import { execFile as execFileCb } from "node:child_process";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -97,12 +98,16 @@ import { checkpointPortfolio, restorePortfolioCheckpoint } from "./lib/portfolio
 import { MAX_PORTFOLIO_TURNS, portfolioFrontier, portfolioWakeKey } from "./lib/portfolio-continuation.ts";
 import { revisePortfolio } from "./lib/portfolio-revision.ts";
 
-const execAsync = promisify(execCb);
-// git with its arguments as an array: no shell, so paths need no quoting
-// (cmd.exe takes single quotes literally, which broke worktree paths on Windows).
+// Use argv, not shell quoting (cmd.exe takes single quotes literally).
 const execFileAsync = promisify(execFileCb);
 function git(args: string[], cwd: string) {
 	return execFileAsync("git", args, { cwd });
+}
+
+// Opt in per worktree invocation, including the status Git runs internally
+// during removal. Do not write to repository, global, or system config.
+function worktreeGit(args: string[], cwd: string) {
+	return git(process.platform === "win32" ? ["-c", "core.longPaths=true", ...args] : args, cwd);
 }
 
 /** Node's spawn() does not apply PATHEXT on Windows, so `spawn("pi")`
@@ -319,6 +324,10 @@ function safeReadJson<T>(path: string): T | undefined {
 
 // ─── Worktree helpers ───────────────────────────────────────────────────────
 
+// A pre-existing path can be used as a cwd, but only a worktree we actually
+// created in this process is disposable. Remember its identity, not just its name.
+const ownedWorktrees = new Map<string, { repoRoot: string; checkoutPath: string; gitDir: string }>();
+
 /**
  * Ensure a git worktree exists at <root>/<runId>-<agentId> based on parentRef
  * (default: HEAD). Returns absolute worktree path. Safe to call when the
@@ -337,16 +346,38 @@ async function ensureWorktree(
 	const branch = `fleet-mode/${runId}/${agentId}`;
 	const ref = parentRef ?? "HEAD";
 	ensureDir(absRoot);
-	await git(["worktree", "add", "-b", branch, wtPath, ref], repoRoot);
+	await worktreeGit(["worktree", "add", "-b", branch, wtPath, ref], repoRoot);
+	ownedWorktrees.set(wtPath, {
+		repoRoot,
+		checkoutPath: await realpath(wtPath),
+		gitDir: (await worktreeGit(["rev-parse", "--absolute-git-dir"], wtPath)).stdout,
+	});
 	return wtPath;
 }
 
 async function findRepoRoot(cwd: string): Promise<string> {
 	try {
-		const { stdout } = await execAsync("git rev-parse --show-toplevel", { cwd });
+		const { stdout } = await worktreeGit(["rev-parse", "--show-toplevel"], cwd);
 		return stdout.trim();
 	} catch {
 		return cwd;
+	}
+}
+
+// Git for Windows 2.42 can recurse through directory junctions when deleting
+// even an ignored directory. Refuse linked entries rather than trusting that
+// Git will unlink them without modifying anything outside the checkout.
+async function checkWindowsWorktreeLinks(root: string): Promise<void> {
+	const dirs = [root];
+	while (dirs.length) {
+		const dir = dirs.pop()!;
+		for (const entry of await readdir(dir, { withFileTypes: true })) {
+			const path = join(dir, entry.name);
+			if (entry.isSymbolicLink()) {
+				throw new Error(`cannot safely remove worktree with a junction or symbolic link: ${path}`);
+			}
+			if (entry.isDirectory()) dirs.push(path);
+		}
 	}
 }
 
@@ -362,41 +393,44 @@ async function findRepoRoot(cwd: string): Promise<string> {
  */
 async function cleanupEphemeralWorktree(rec: AgentRecord): Promise<void> {
 	if (!rec.worktree || rec.retainWorktree || rec.worktreeCleanedAt) return;
-	// Already gone (e.g. removed by hand or a prior run): treat as cleaned.
-	if (!existsSync(rec.worktree)) {
-		rec.worktreeCleanedAt = nowMs();
-		rec.worktreeCleanupError = undefined;
-		return;
-	}
 	try {
-		// `--untracked-files=normal` respects .gitignore, so disposable build
-		// artifacts do not count as dirty; genuine new source files still do.
-		const { stdout: status } = await execAsync(
-			"git status --porcelain=v1 --untracked-files=normal",
-			{ cwd: rec.worktree },
+		const owned = ownedWorktrees.get(rec.worktree);
+		if (!owned) throw new Error(`not removing a pre-existing worktree or directory: ${rec.worktree}`);
+		const entry = await lstat(rec.worktree).catch((err) => {
+			if (err.code === "ENOENT") return undefined;
+			throw err;
+		});
+		// Already gone (e.g. removed manually): no checkout left to delete.
+		if (!entry) {
+			ownedWorktrees.delete(rec.worktree);
+			rec.worktreeCleanedAt = nowMs();
+			rec.worktreeCleanupError = undefined;
+			return;
+		}
+		if (
+			!entry.isDirectory() ||
+			(await realpath(rec.worktree)) !== owned.checkoutPath ||
+			(await worktreeGit(["rev-parse", "--absolute-git-dir"], rec.worktree)).stdout !== owned.gitDir
+		) {
+			throw new Error(`worktree identity changed; not removing ${rec.worktree}`);
+		}
+		// Ignored build output is disposable; tracked and untracked work is not.
+		const { stdout: status, stderr } = await worktreeGit(
+			["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"],
+			rec.worktree,
 		);
+		if (stderr.trim()) throw new Error(`cannot verify worktree status: ${stderr.trim()}`);
 		if (status.trim()) {
 			throw new Error(
 				`uncommitted work in ${rec.worktree}; commit it to the fleet branch, ` +
 					"or pass retain_worktree to keep it, then remove it deliberately",
 			);
 		}
-		// The primary worktree is always the first entry; we must run `remove`
-		// from outside the worktree being removed.
-		const { stdout: listing } = await execAsync("git worktree list --porcelain", {
-			cwd: rec.worktree,
-		});
-		const primary = listing
-			.split("\n")
-			.map((line) => line.trim())
-			.find((line) => line.startsWith("worktree "))
-			?.slice("worktree ".length);
-		if (!primary) throw new Error("cannot determine primary git worktree");
-		// --force is required only to discard the gitignored build output we
-		// deliberately classified as safe above; tracked/untracked work has
-		// already fail-closed, so this never destroys meaningful changes.
-		await git(["worktree", "remove", "--force", rec.worktree], primary);
-		await execAsync("git worktree prune", { cwd: primary });
+		if (process.platform === "win32") await checkWindowsWorktreeLinks(owned.checkoutPath);
+		// Git removes ignored output without --force and rechecks for local
+		// changes itself. Do not prune (that would touch other worktree records).
+		await worktreeGit(["worktree", "remove", "--", owned.checkoutPath], owned.repoRoot);
+		ownedWorktrees.delete(rec.worktree);
 		rec.worktreeCleanedAt = nowMs();
 		rec.worktreeCleanupError = undefined;
 	} catch (err) {
