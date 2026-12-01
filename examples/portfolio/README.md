@@ -22,3 +22,18 @@ launching the seam item so its worktree contains the integration candidate.
 Verify the seam against the real modules before `/portfolio close`. A blocked
 run ends with `/portfolio abandon` after outstanding workers settle; it is not
 a passing result.
+
+## Repeat the live pilot
+
+From the `pi-config` checkout, with Pi and this repo's guardian installed:
+
+```text
+node --experimental-strip-types --import ./tests/lib/stub-hook-register.mjs examples/portfolio/pilot.mjs openai-codex/gpt-6.2-sol
+```
+
+This runs three real (potentially billable) Pi children in disposable Git
+worktrees. The driver invokes the extension handlers directly, uses the normal
+child launcher, awaits the children, and checks both real implementations
+before and after integrating the seam test. It is not part of the ordinary test
+suite and does not change settings or push anything. On Windows, if your Node
+cannot resolve `--import` paths, use the hook's absolute `file:///` URL.
