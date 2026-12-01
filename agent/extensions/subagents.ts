@@ -67,7 +67,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { exec as execCb } from "node:child_process";
+import { exec as execCb, execFile as execFileCb } from "node:child_process";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -89,6 +89,12 @@ import {
 } from "./lib/subagent-safety.ts";
 
 const execAsync = promisify(execCb);
+// git with its arguments as an array: no shell, so paths need no quoting
+// (cmd.exe takes single quotes literally, which broke worktree paths on Windows).
+const execFileAsync = promisify(execFileCb);
+function git(args: string[], cwd: string) {
+	return execFileAsync("git", args, { cwd });
+}
 
 /** Node's spawn() does not apply PATHEXT on Windows, so `spawn("pi")`
  * cannot launch npm's pi.cmd shim. Prefer this repo's Node wrapper there. */
@@ -319,15 +325,8 @@ async function ensureWorktree(
 	const branch = `fleet-mode/${runId}/${agentId}`;
 	const ref = parentRef ?? "HEAD";
 	ensureDir(absRoot);
-	await execAsync(`git worktree add -b ${shellQuote(branch)} ${shellQuote(wtPath)} ${shellQuote(ref)}`, {
-		cwd: repoRoot,
-	});
+	await git(["worktree", "add", "-b", branch, wtPath, ref], repoRoot);
 	return wtPath;
-}
-
-function shellQuote(s: string): string {
-	if (/^[\w./-]+$/.test(s)) return s;
-	return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 async function findRepoRoot(cwd: string): Promise<string> {
@@ -384,7 +383,7 @@ async function cleanupEphemeralWorktree(rec: AgentRecord): Promise<void> {
 		// --force is required only to discard the gitignored build output we
 		// deliberately classified as safe above; tracked/untracked work has
 		// already fail-closed, so this never destroys meaningful changes.
-		await execAsync(`git worktree remove --force ${shellQuote(rec.worktree)}`, { cwd: primary });
+		await git(["worktree", "remove", "--force", rec.worktree], primary);
 		await execAsync("git worktree prune", { cwd: primary });
 		rec.worktreeCleanedAt = nowMs();
 		rec.worktreeCleanupError = undefined;
