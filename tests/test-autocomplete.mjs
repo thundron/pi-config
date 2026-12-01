@@ -20,7 +20,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const EXT_DIR = join(REPO_ROOT, "agent/extensions");
@@ -59,7 +59,9 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const EXT_DIR = process.argv[2];
+// Under the Windows-safe --eval bootstrap, the first trailing argument is
+// argv[1]; with a normal script entry point it is argv[2].
+const EXT_DIR = process.argv[2] || process.argv[1];
 const PREFIXES = ["", "a", "p", "x", "show", "off", "on", "  ", "with space"];
 
 const errors = [];
@@ -206,8 +208,9 @@ try {
 		"--experimental-strip-types",
 		"--no-warnings=DeprecationWarning",
 		"--import",
-		hookRegister,
-		runnerPath,
+		pathToFileURL(hookRegister).href,
+		"--eval",
+		`import(${JSON.stringify(pathToFileURL(runnerPath).href)})`,
 		EXT_DIR,
 	];
 	const r = spawnSync(process.execPath, args, { stdio: "inherit" });

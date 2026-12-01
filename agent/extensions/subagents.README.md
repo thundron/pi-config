@@ -62,7 +62,9 @@ parent agent. Codex naming preserved where possible.
 | `model` | string | Override parent's model. |
 | `thinking` | enum | Override parent's thinking level. |
 | `provider` | string | Override parent's provider. |
-| `extra_args` | string[] | Raw pi CLI flags. Use sparingly. |
+| `role` | string | Load a role and enforce its executable tool allowlist. Bundled roles: `explorer`, `awaiter`, `worker`. |
+| `timeout_ms` | integer | Hard wall-clock deadline, from 1 second to 24 hours. Defaults to 30 minutes. |
+| `extra_args` | string[] | Additional pi CLI flags. Extension-loading flags are rejected. |
 
 Compatibility aliases accepted before validation (Codex MultiAgentV2-ish callers):
 
@@ -105,12 +107,20 @@ Compatibility aliases accepted before validation (Codex MultiAgentV2-ish callers
 /subagents cap <N>                 set concurrency cap (1..64)
 ```
 
-The mode is persisted as a hidden branch entry (`subagents/mode`) and injected
-before model calls with Codex's `<multi_agent_mode>...</multi_agent_mode>`
-marker. The default is `explicit-request-only`, matching Codex's safe default:
-sub-agents should not be spawned unless the user explicitly asks for delegation
-or parallel agent work. `proactive` mode overrides that and lets the model spawn
-sub-agents when doing so materially improves speed, coverage, or quality.
+The mode is persisted as a hidden branch entry (`subagents/mode`). Before each
+agent run, the extension writes its guidance to Pi's extension-owned
+`multi_agent_mode` system-prompt section; it does not synthesize a user message.
+The guidance explicitly identifies itself as extension-generated rather than
+user-authored.
+
+The implicit default is `proactive`: when no mode has been deliberately selected,
+the model may spawn sub-agents when parallel delegation would materially improve
+speed, coverage, or quality. This default does not imply that the user requested
+delegation and does not override the user's actual instructions or stated
+preferences. A deliberate `/subagents mode explicit` choice is persisted and
+restored across session branch navigation, and requires an explicit user request
+before spawning. `/subagents mode proactive` deliberately restores proactive
+behavior.
 
 `/subagents fire` reads the existing pi-fleet manifest format and
 dispatches each agent via `subagent_spawn`, so the existing
@@ -134,8 +144,15 @@ the Python `pi-fleet status` CLI still works against runs created here):
     └── result.md                # last assistant message text after agent_end
 ```
 
-`fleet-citizen.ts` (sibling extension, loaded by each child) continues
-to write its own files (`fleet-citizen.log`, `done-summary.txt`,
+Each child starts with extension discovery disabled and loads only
+`guardian.ts`. This prevents a child from loading `subagents.ts` and recursively
+dispatching more agents. The guardian applies role tool capabilities with
+`pi.setActiveTools()`; unknown or malformed named roles fail closed with no
+active tools. Bundled policies are read-only `explorer`, `read` + `bash`
+`awaiter`, and implementation-capable `worker`.
+
+The guardian (with the `fleet-citizen.ts` compatibility name retained for old
+state readers) continues to write its own files (`fleet-citizen.log`, `done-summary.txt`,
 `HALT.md`, `shutdown.json`) into the same per-agent dir. Coupling is
 via environment variables set by the orchestrator at spawn time:
 
@@ -151,6 +168,10 @@ via environment variables set by the orchestrator at spawn time:
 In-memory semaphore, default 16 (matches codex's `DEFAULT_AGENT_JOB_CONCURRENCY`),
 ceiling 64 (codex's `MAX_AGENT_JOB_CONCURRENCY`). Override per-session
 with `/subagents cap N` or per-manifest with `"concurrency": N`.
+
+Every child also has a wall-clock deadline (30 minutes by default). Expiry sends
+SIGTERM, escalates to SIGKILL after 5 seconds, and records a terminal timeout
+error even if the child emits a late graceful result while shutting down.
 
 ## Safety nets
 
@@ -196,6 +217,7 @@ Tool API + concurrency-cap constants adapted from
 `codex-rs/core/src/tools/handlers/agent_jobs.rs`. MultiAgentV2 mode text is
 adapted from `codex-rs/core/src/context/multi_agent_mode_instructions.rs` and
 `codex-rs/protocol/src/config_types.rs`. Topology storage patterned after
-`codex-rs/agent-graph-store/`. Subprocess + JSONL-stream implementation is
-original (codex's agents are in-process within one Rust binary, which is not yet
-possible from a pi extension).
+`codex-rs/agent-graph-store/`. The attribution wording and Pi system-prompt
+section integration are extension-specific. Subprocess + JSONL-stream
+implementation is original (codex's agents are in-process within one Rust binary,
+which is not yet possible from a pi extension).

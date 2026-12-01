@@ -23,7 +23,7 @@
 //
 // Usage: node tests/test-goal-mode-compaction-race.mjs
 
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -48,8 +48,9 @@ if (!process.env.PI_GOAL_RACE_TEST_BOOTSTRAPPED) {
 				"--experimental-strip-types",
 				"--no-warnings=DeprecationWarning",
 				"--import",
-				hook,
-				fileURLToPath(import.meta.url),
+				pathToFileURL(hook).href,
+				"--eval",
+				`import(${JSON.stringify(import.meta.url)})`,
 			],
 			{
 				stdio: "inherit",

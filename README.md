@@ -15,10 +15,43 @@ git clone git@github.com:thundron/pi-config.git ~/dev/pi-config
 ~/dev/pi-config/install.sh
 ```
 
-The installer is **idempotent and cross-platform** (macOS, Linux, WSL).
-It symlinks each tracked file into its expected location, backing up any
-pre-existing real file to `*.pre-symlink.<ts>` first. Re-running it is
+The POSIX installer is **idempotent and cross-platform** (macOS, Linux,
+WSL). It symlinks each tracked file into its expected location, backing up
+any pre-existing real file to `*.pre-symlink.<ts>` first. Re-running it is
 always safe — already-correct links report `ok`.
+
+### Native Windows
+
+Pi requires Bash on Windows; installing [Git for Windows](https://git-scm.com/download/win)
+is sufficient. From PowerShell (not WSL), run:
+
+```powershell
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+Set-ExecutionPolicy -Scope Process Bypass
+.\install.ps1
+```
+
+`install.ps1` installs both the Git Bash `pi` launcher and a native
+`pi.cmd` launcher under `%USERPROFILE%\.local\bin`, and puts that directory
+at the front of the user PATH if needed. Native Windows requires Developer
+Mode or elevation for symbolic links; without either, the installer safely
+falls back to same-volume hard links. **Re-run `install.ps1` after `git pull`**
+because Git can replace a hard-linked repo file during checkout. Existing
+real files are backed up to `*.pre-link.<ts>`.
+
+Open a new terminal and verify:
+
+```powershell
+where.exe pi
+pi --version
+```
+
+The `.local\bin` entries must appear before `%APPDATA%\npm`; PowerShell's
+`(Get-Command pi).Source` should end in `.local\bin\pi.cmd`. Windows Terminal
+users should also apply pi's Shift+Enter/Alt+Enter mappings documented in
+pi's `docs/terminal-setup.md`.
+
+### macOS / Linux / WSL PATH
 
 After install, ensure `~/.local/bin` is on `$PATH` ahead of the real pi
 binary:
@@ -59,11 +92,15 @@ useful only once `pi-fleet` itself is installed.
 | Live path                                            | → | Repo path                                  |
 | ---------------------------------------------------- | --- | ---------------------------------------- |
 | `~/.local/bin/pi`                                    | → | `bin/pi`                                 |
+| `~/.local/bin/pi.cmd` (Windows)                      | → | `bin/pi.cmd`                             |
+| `~/.local/bin/pi-wrapper.cjs` (Windows)              | → | `bin/pi-wrapper.cjs`                     |
 | `~/.pi/agent/system-prompt.txt`                      | → | `agent/system-prompt.txt`                |
 | `~/.pi/agent/extensions/fleet-citizen.ts`            | → | `agent/extensions/fleet-citizen.ts`      |
 | `~/.pi/agent/extensions/goal-mode.ts`                | → | `agent/extensions/goal-mode.ts`          |
 | `~/.pi/agent/extensions/goal-mode.README.md`         | → | `agent/extensions/goal-mode.README.md`   |
 | `~/.pi/agent/extensions/subagents.ts`                | → | `agent/extensions/subagents.ts`          |
+| `~/.pi/agent/extensions/lib/multi-agent-mode.ts`     | → | `agent/extensions/lib/multi-agent-mode.ts` |
+| `~/.pi/agent/extensions/lib/subagent-safety.ts`      | → | `agent/extensions/lib/subagent-safety.ts` |
 | `~/.pi/agent/extensions/subagents.README.md`         | → | `agent/extensions/subagents.README.md`   |
 | `~/.pi/agent/extensions/codex-cli-extras.ts`         | → | `agent/extensions/codex-cli-extras.ts`   |
 | `~/.pi/agent/extensions/compaction.ts`               | → | `agent/extensions/compaction.ts`         |
@@ -85,13 +122,13 @@ on which side is canonical.
 
 ## What's in here
 
-### `bin/pi`
+### `bin/pi` (+ `pi.cmd` / `pi-wrapper.cjs` on Windows)
 
-For chat, the wrapper loads `bin/anthropic-prompt.ts`. It uses the existing
-`~/.pi/agent/system-prompt.txt` only when Pi's active provider is exactly
-`anthropic`. The check runs each turn, including after `/model` switches.
-Other providers (including Claude via OpenRouter) keep their normal prompt.
-Subcommands such as `install`, `update`, and `auth` are forwarded untouched.
+Both the POSIX and native Windows wrappers load `bin/anthropic-prompt.ts`
+for chat. The hook uses `~/.pi/agent/system-prompt.txt` only when Pi's
+active provider is exactly `anthropic`, including after `/model` switches.
+Other providers keep their normal prompt. Subcommands such as `install`,
+`update`, and `auth` are forwarded untouched.
 
 Auto-detects the real `pi` binary by walking `$PATH` and skipping
 itself, so it's portable across `/home/linuxbrew/.linuxbrew/bin/pi`
@@ -358,6 +395,24 @@ cp ~/.pi/agent/settings.json ~/dev/pi-config/agent/settings.json
 jq 'del(.lastChangelogVersion)' ~/dev/pi-config/agent/settings.json \
    > /tmp/s.json && mv /tmp/s.json ~/dev/pi-config/agent/settings.json
 git diff agent/settings.json
+```
+
+## Engineering and tests
+
+Repository changes follow the adapted TigerStyle and strict MC/DC policy in
+[`ENGINEERING.md`](./ENGINEERING.md).
+
+```bash
+bash tests/run-all.sh --quick
+bash tests/check-mcdc-pilot.sh
+bash tests/check-mcdc-subagent-safety.sh
+```
+
+On native Windows, the focused MC/DC gate is also available as:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pilot.ps1
+powershell -ExecutionPolicy Bypass -File tests/check-mcdc-subagent-safety.ps1
 ```
 
 ## Not upstreamable

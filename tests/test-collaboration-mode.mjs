@@ -2,7 +2,7 @@
 // Unit tests for plan-mode.ts collaboration-mode controls.
 // Usage: node tests/test-collaboration-mode.mjs
 
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -17,8 +17,9 @@ if (!process.env.PI_COLLABORATION_MODE_TEST_BOOTSTRAPPED) {
 				"--experimental-strip-types",
 				"--no-warnings=DeprecationWarning",
 				"--import",
-				hook,
-				fileURLToPath(import.meta.url),
+				pathToFileURL(hook).href,
+				"--eval",
+				`import(${JSON.stringify(import.meta.url)})`,
 			],
 			{ stdio: "inherit", env: { ...process.env, PI_COLLABORATION_MODE_TEST_BOOTSTRAPPED: "1" } },
 		);

@@ -7,6 +7,11 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
+if (process.platform === "win32") {
+	console.log("installer migration: POSIX symlink assertions require Linux or macOS; use install.ps1 on Windows.");
+	process.exit(0);
+}
+
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const home = mkdtempSync(join(tmpdir(), "pi-install-migration-"));
 const extensions = join(home, ".pi/agent/extensions");
