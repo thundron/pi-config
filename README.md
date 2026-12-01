@@ -400,7 +400,9 @@ git diff agent/settings.json
 ## Engineering and tests
 
 Repository changes follow the adapted TigerStyle and strict MC/DC policy in
-[`ENGINEERING.md`](./ENGINEERING.md).
+[`ENGINEERING.md`](./ENGINEERING.md). The optional
+[shape-contract convergence pilot](./benchmarks/shape-contracts/README.md)
+compares planning guidance and an assumption review tool against real integration tests.
 
 ```bash
 bash tests/run-all.sh --quick
