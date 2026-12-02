@@ -70,7 +70,7 @@ try {
 	};
 	const execute = (tool, args) => tools.get(tool).execute(tool, args, AbortSignal.timeout(15_000), undefined, ctx);
 	async function start(id) {
-		const result = await execute("subagent_spawn", { id, instruction: "Test only", worktree_root: worktreeRoot });
+		const result = await execute("subagent_spawn", { id, instruction: "Test only", worktree_root: worktreeRoot, model: "session-model" });
 		assert.ok(!result.isError, result.content[0].text);
 		assert.ok(children.has(id));
 		return result.details;

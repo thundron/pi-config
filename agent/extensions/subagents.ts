@@ -513,7 +513,7 @@ const SpawnParams = Type.Object({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
 		}),
 	),
-	model: Type.Optional(Type.String({ description: "Choose a model appropriate for the task. Omit to use the session model. A bare ID uses the session provider; provider/id can select another provider deliberately." })),
+	model: Type.String({ minLength: 1, maxLength: 512, description: "Required: choose a task-appropriate model. A bare ID uses the session provider; provider/id can select another provider deliberately." }),
 	thinking: Type.Optional(
 		StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
 			description: "Override parent's thinking level.",
@@ -700,7 +700,11 @@ export default function (pi: ExtensionAPI) {
 	): Promise<AgentRecord> => {
 		// Validate before creating run state or a worktree.
 		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
-		const { model, provider } = resolveChildModel(args, ctx.model, ctx.modelRegistry);
+		if (typeof args.model !== "string" || !args.model.trim()) throw new Error("Choose a model explicitly before spawning a subagent");
+		for (const arg of args.extra_args ?? []) {
+			if (/^--(?:model|models|provider)(?:=|$)/.test(arg)) throw new Error("Choose the worker model through model and provider, not extra_args");
+		}
+		const { model, provider } = resolveChildModel({ ...args, model: args.model.trim() }, ctx.model, ctx.modelRegistry);
 		const rid = ensureRun(ctx);
 		const id = args.id?.trim() || `agent-${nextAutoId++}`;
 		if (live.has(id)) {
@@ -1254,15 +1258,15 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: portfolioTool,
 		label: "dispatch portfolio work",
-		description: "Atomically admit a wave against the current design. Use model_overrides to choose task-appropriate models per item without changing pinned assignments. Collect with subagent_wait. Only available in an open portfolio.",
+		description: "Atomically admit a wave against the current design. Choose a task-appropriate model for every item in model_overrides without changing pinned assignments. Collect with subagent_wait. Only available in an open portfolio.",
 		defaultActive: false,
 		parameters: Type.Object({
 			revision: Type.Integer({ minimum: 1 }),
 			item_ids: Type.Array(Type.String({ maxLength: 64 }), { minItems: 1, maxItems: 64 }),
-			model_overrides: Type.Optional(Type.Array(Type.Object({
+			model_overrides: Type.Array(Type.Object({
 				id: Type.String({ maxLength: 64 }),
 				model: Type.String({ minLength: 1, maxLength: 512, description: "Bare model ID on the session provider, or provider/id for a deliberate provider switch." }),
-			}, { additionalProperties: false }), { maxItems: 64 })),
+			}, { additionalProperties: false }), { minItems: 1, maxItems: 64 }),
 		}, { additionalProperties: false }),
 		async execute(_id, args, signal, _update, ctx) {
 			const current = portfolio;
@@ -1280,6 +1284,9 @@ export default function (pi: ExtensionAPI) {
 				models.set(id, model.trim());
 			}
 			const admitted = dispatch(current.state, revision, item_ids);
+			for (const id of item_ids) {
+				if (!models.has(id)) throw new Error(`Choose a model explicitly for portfolio item ${id}`);
+			}
 			const briefs = item_ids.map((id) => {
 				const item = admitted.design.items.find((candidate) => candidate.id === id)!;
 				if (!item.assignment) throw new Error(`Missing pinned assignment for ${id}; revise the design before dispatch`);
@@ -1481,7 +1488,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose subagent models per task, preferring the active provider. Use a lighter model for straightforward work, a stronger one when the task warrants it, and the session model when it fits or there is no better choice. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not select a model just because it is different.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available). Prefer the active provider. On OpenAI Codex, consider Luna for simple well-scoped work, Sol for routine implementation, and Astra for difficult coding or reasoning. Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}
@@ -1682,6 +1689,9 @@ export default function (pi: ExtensionAPI) {
 		}>(manifestPath);
 		if (!manifest) throw new Error(`failed to parse manifest: ${manifestPath}`);
 		if (!Array.isArray(manifest.agents)) throw new Error("manifest missing 'agents' array");
+		if (manifest.agents.some((agent) => typeof agent?.model !== "string" || !agent.model.trim())) {
+			throw new Error("Each manifest agent must specify a model explicitly");
+		}
 
 		const manifestDir = dirname(manifestPath);
 		const preamble = manifest.common?.preamble

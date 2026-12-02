@@ -30,12 +30,13 @@ Bad fit:
 
 ## The tools
 
-### `subagent_spawn(instruction, ...)`
+### `subagent_spawn(instruction, model, ...)`
 
 Dispatch one sub-agent. Returns the assigned agent id and current
 status (`queued` or `starting` — it has not begun work yet).
 
-Required: `instruction` (string) — the brief / task as a user prompt.
+Required: `instruction` (string), the self-contained task brief, and `model`
+(string), an explicit selection. There is no automatic model fallback.
 The brief should be self-contained: the sub-agent has no shared memory
 with you.
 
@@ -60,7 +61,9 @@ Optional:
   when it fits or there is no better choice. Use a bare ID on the active provider,
   or `provider/model` for a deliberate, authorized provider switch with a concrete
   benefit. Set `thinking` independently when needed. In a portfolio wave, use
-  `model_overrides: [{id, model}]` to make individual choices.
+  `model_overrides: [{id, model}]` with one explicit selection per item.
+  `pi --list-models` shows catalog availability and capabilities such as context
+  size and thinking support; it does not rank coding quality or cost.
 - `extra_args` — raw pi CLI flags. E.g. `["--no-tools"]` for a
   read-only sub-agent. Use sparingly.
 
@@ -98,11 +101,13 @@ need its result.
 ```text
 1. subagent_spawn({
      id: "A",
+     model: implementationModel,
      instruction: "Implement X using strategy 1: ...",
      worktree_root: "../wt-explorations"
    })
 2. subagent_spawn({
      id: "B",
+     model: implementationModel,
      instruction: "Implement X using strategy 2: ...",
      worktree_root: "../wt-explorations"
    })
@@ -117,6 +122,7 @@ need its result.
 1. For each of N areas you want to inspect:
      subagent_spawn({
        id: areaName,
+       model: investigationModel,
        instruction: "Investigate <area>: ...",
        extra_args: ["--no-tools", "--tools=read,grep,find,ls"]
      })
@@ -129,6 +135,7 @@ need its result.
 ```text
 1. subagent_spawn({
      id: "build-and-test",
+     model: buildModel,
      instruction: "Run the full bench suite and report results: ...",
      worktree_root: "../wt-bench"
    })
