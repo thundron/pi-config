@@ -61,7 +61,7 @@ try {
 	});
 	await command("start design.json");
 	const dispatch = async (revision, itemIds) => {
-		const result = await execute("portfolio_dispatch", { revision, item_ids: itemIds });
+		const result = await execute("portfolio_dispatch", { revision, item_ids: itemIds, model_overrides: itemIds.map((id) => ({ id, model })) });
 		for (const row of result.details.results) if (row.agent) workers.push(row.agent);
 		for (const row of result.details.results) assert.ok(row.agent, row.error);
 		return result.details.results.map((row) => row.agent);

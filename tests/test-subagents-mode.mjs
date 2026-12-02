@@ -205,6 +205,7 @@ console.log("\n=== real worktree path with spaces and an apostrophe ===");
 			instruction: "This child must not start",
 			id: "quoted-path",
 			worktree_root: worktreeRoot,
+			model: "session-model",
 		}, undefined, undefined, ctx);
 		assert.ok(!result.isError, result.content[0].text);
 		assert.equal(result.details.worktree, join(worktreeRoot, `${result.details.run_id}-quoted-path`));
@@ -286,7 +287,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		} };
 		const execute = (name, args) => deadlineTools.get(name).execute(name, args, undefined, undefined, ctx);
 		const submit = async (id, opts = {}) => {
-			const result = await execute("subagent_spawn", { id, instruction: "Test only", ...opts });
+			const result = await execute("subagent_spawn", { id, instruction: "Test only", model: "session-model", ...opts });
 			assert.ok(!result.isError, result.content[0].text);
 			return result;
 		};
@@ -295,6 +296,19 @@ console.log("\n=== child runtime limits are opt-in ===");
 			return children.at(-1);
 		};
 
+		for (const model of [undefined, "  "]) {
+			const invalid = await execute("subagent_spawn", { id: "missing-choice", instruction: "Test only", model });
+			assert.equal(invalid.isError, true);
+			assert.match(invalid.content[0].text, /Choose a model explicitly/);
+		}
+		const conflicting = await execute("subagent_spawn", { instruction: "Test only", model: "session-model", extra_args: ["--model", "different-model"] });
+		assert.equal(conflicting.isError, true);
+		assert.match(conflicting.content[0].text, /not extra_args/);
+		writeFileSync(join(home, "no-model.json"), JSON.stringify({ agents: [{ model: "session-model", brief: "unused.md" }, { brief: "unused.md" }] }));
+		await localCommands.get("subagents").handler("fire no-model.json", ctx);
+		assert.match(ctx.notifications.at(-1).message, /Each manifest agent must specify a model/);
+		rmSync(join(home, "no-model.json"));
+		assert.equal(children.length, 0);
 		const unlimited = await start("unlimited");
 		assert.ok(unlimited, "child launched");
 		assert.equal(unlimited.argv[unlimited.argv.indexOf("--provider") + 1], "session-provider");
@@ -385,7 +399,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 			{ id: "integrate", component: "product", writes: [], needs: ["source"], assignment: { deliverable: "Inspect the fixture", fixed: [], provisional: [], acceptance: ["Report the result without edits"] } },
 		] };
 		writeFileSync(join(home, "my design.json"), JSON.stringify(plan));
-		const wave = (id) => execute("portfolio_dispatch", { revision: 1, item_ids: [id] });
+		const wave = (id) => execute("portfolio_dispatch", { revision: 1, item_ids: [id], model_overrides: [{ id, model: "session-model" }] });
 		assert.equal(deadlineTools.get("portfolio_dispatch").defaultActive, false);
 		const legacyPlan = structuredClone(plan);
 		delete legacyPlan.items[0].assignment;
@@ -499,6 +513,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		writeFileSync(join(home, "multi design.json"), JSON.stringify(multiPlan));
 		await portfolioCommand("start multi design.json");
 		const select = (item_ids, model_overrides) => execute("portfolio_dispatch", { revision: 1, item_ids, model_overrides });
+		await assert.rejects(select(["source", "peer"], [{ id: "source", model: "worker-model" }]), /Choose a model explicitly for portfolio item peer/);
 		await assert.rejects(select(["source"], [{ id: "peer", model: "worker-model" }]), /outside the wave/);
 		await assert.rejects(select(["source"], [{ id: "source", model: "one" }, { id: "source", model: "two" }]), /Duplicate model override/);
 		await assert.rejects(select(["source"], [{ id: "source", model: " " }]), /Blank model override/);
@@ -536,7 +551,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const running = Array.from({ length: 16 }, (_, i) => `reloading-${i}`);
 		for (const id of running) await start(id);
 		const childCount = children.length;
-		const queued = await execute("subagent_spawn", { id: "queued", instruction: "Must not launch after reload" });
+		const queued = await execute("subagent_spawn", { id: "queued", instruction: "Must not launch after reload", model: "session-model" });
 		assert.equal(queued.details.status, "queued");
 		const settled = execute("subagent_wait", { agent_ids: [...running, "queued"] });
 		const shutdown = lifecycle.get("session_shutdown")({ reason: "reload" }, ctx);

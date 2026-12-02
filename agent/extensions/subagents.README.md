@@ -59,9 +59,9 @@ parent agent. Codex naming preserved where possible.
 | `cwd` | string | Working directory for the sub-agent. Defaults to parent's cwd. |
 | `worktree_root` | string | If set, auto-creates a git worktree at `<root>/<runId>-<id>` and runs the sub-agent there. |
 | `parent_ref` | string | Git ref to base the worktree on. Defaults to `HEAD`. |
-| `model` | string | Choose per task. If omitted, use the session model; catalog order does not pick an alternate. A bare ID stays on the active provider; `provider/id` can deliberately select another provider. |
+| `model` | string (required) | Choose per task. There is no automatic model fallback. A bare ID stays on the active provider; `provider/id` can deliberately select another provider. |
 | `thinking` | enum | Set the child's thinking level. |
-| `provider` | string | Explicit provider override. If omitted, prefer the active session provider. If supplied alone for a different provider, use its first available model; pass `model` too to choose precisely. |
+| `provider` | string | Explicit provider override paired with `model`. If omitted, a bare model ID uses the active session provider. |
 | `role` | string | Load a role and enforce its executable tool allowlist. Bundled roles: `explorer`, `awaiter`, `worker`. |
 | `timeout_ms` | integer | Optional child runtime limit, from 1 second to 24 hours. Omit for no runtime limit. |
 | `extra_args` | string[] | Additional pi CLI flags. Extension-loading flags are rejected. |
@@ -122,7 +122,7 @@ restored across session branch navigation, and requires an explicit user request
 before spawning. `/subagents mode proactive` deliberately restores proactive
 behavior.
 
-`/subagents fire` reads the existing pi-fleet manifest format and
+`/subagents fire` reads the existing pi-fleet manifest format (each agent must specify `model`) and
 dispatches each agent via `subagent_spawn`, so the existing
 `phase7.fleet.json` and similar files keep working.
 
