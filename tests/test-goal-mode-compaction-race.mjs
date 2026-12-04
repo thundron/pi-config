@@ -251,5 +251,70 @@ console.log("\n=== consecutive-error accounting ===");
 		JSON.stringify(s.branch.filter((e) => e.type === "custom")));
 }
 
+console.log("\n=== automatic stall, failed execution, and interrupt ===");
+{
+	const s = makeSession();
+	goalMode.default(s.pi);
+	const start = (prompt) => s.emit("before_agent_start", { messageType: "user", prompt, systemPromptOptions: { sections: {} } });
+	const settle = async (aborted = false) => {
+		await s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop", content: [] }] });
+		await s.emit("agent_settled", { aborted });
+	};
+	await start("user seed");
+	await settle();
+	for (let i = 0; i < 3; i++) {
+		await sleep(100);
+		await start(s.sent.at(-1));
+		await settle();
+	}
+	await sleep(100);
+	ok("three empty automatic attempts block instead of spinning", s.branch.at(-1)?.data?.status === "blocked" && s.sent.length === 3, JSON.stringify(s.sent));
+}
+{
+	const s = makeSession();
+	goalMode.default(s.pi);
+	for (let i = 0; i < 3; i++) {
+		await s.emit("input", { source: "interactive" });
+		await s.emit("before_agent_start", { messageType: "user", prompt: "try fixture", systemPromptOptions: { sections: {} } });
+		await s.emit("tool_execution_end", { toolName: "bash", isError: true, durationMs: 1 });
+		await s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+		await s.emit("agent_settled", { aborted: false });
+	}
+	ok("three executed Bash failures block independently of empty turns", /failed Bash/.test(s.branch.at(-1)?.data?.summary));
+}
+{
+	const s = makeSession();
+	goalMode.default(s.pi);
+	let disarmed = 0;
+	globalThis.__piPausePortfolioContinuation = () => { disarmed += 1; };
+	try {
+		await s.emit("before_agent_start", { messageType: "user", prompt: "try fixture", systemPromptOptions: { sections: {} } });
+		await s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+		await s.emit("agent_settled", { aborted: true });
+		await sleep(35);
+		ok("interrupt pauses goal and portfolio before another turn", s.branch.at(-1)?.data?.status === "paused" && disarmed === 1 && s.sent.length === 0);
+	} finally { delete globalThis.__piPausePortfolioContinuation; }
+}
+
+console.log("\n=== late worker accounting across a goal replacement ===");
+{
+	const s = makeSession();
+	goalMode.default(s.pi);
+	const bridge = globalThis.__piGoalUsageBridge;
+	const original = bridge.capture(s.ctx);
+	bridge.record(original, "worker", "one", 7);
+	bridge.record(original, "worker", "one", 7);
+	ok("worker tokens count once", s.pi.__goalModeInternals.reconstructGoal(s.ctx).tokensUsed === 7);
+	s.branch.push({ type: "custom", customType: "goal/set", id: "goal-b", data: { objective: "replacement", tokenBudget: 10, t: 3 } });
+	bridge.record(original, "worker", "late", 50);
+	ok("late accounting does not charge the replacement", s.pi.__goalModeInternals.reconstructGoal(s.ctx).tokensUsed === 0);
+	const current = bridge.capture(s.ctx);
+	bridge.record(current, "other-worker", "one", 10);
+	const view = s.pi.__goalModeInternals.reconstructGoal(s.ctx);
+	ok("worker usage alone exhausts the root goal budget", view.tokensUsed === 10 && view.status === "budget_limited");
+	await s.emit("session_shutdown", { reason: "reload" });
+	ok("reload detaches the old accounting listener", !bridge.record && !bridge.capture);
+}
+
 console.log(`\n=== summary: ${pass} passed, ${fail} failed ===`);
 process.exit(fail === 0 ? 0 : 1);

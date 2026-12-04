@@ -50,6 +50,9 @@ case "$mode" in
     exit 0
     ;;
   --quick)
+    run_step "goal stalls"             "$JS_RUNTIME" --experimental-strip-types tests/test-goal-stalls.mjs
+    run_step "goal objective"          "$JS_RUNTIME" --experimental-strip-types tests/test-goal-mode-objective.mjs
+    run_step "goal worker accounting"  "$JS_RUNTIME" --experimental-strip-types tests/test-goal-worker-usage.mjs
     run_step "portfolio assignments"  "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-assignment.mjs
     run_step "portfolio progress"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-progress.mjs
     run_step "portfolio diff"         "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-diff.mjs
@@ -97,6 +100,9 @@ case "$mode" in
     run_step "harness ($*)"           $PYTHON_RUNTIME tests/harness.py "$@"
     ;;
   all|"")
+    run_step "goal stalls"             "$JS_RUNTIME" --experimental-strip-types tests/test-goal-stalls.mjs
+    run_step "goal objective"          "$JS_RUNTIME" --experimental-strip-types tests/test-goal-mode-objective.mjs
+    run_step "goal worker accounting"  "$JS_RUNTIME" --experimental-strip-types tests/test-goal-worker-usage.mjs
     run_step "portfolio assignments"  "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-assignment.mjs
     run_step "portfolio progress"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-progress.mjs
     run_step "portfolio diff"         "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-diff.mjs

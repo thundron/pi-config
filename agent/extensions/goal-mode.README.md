@@ -39,7 +39,9 @@ signals to avoid guessing.
 
 ```text
 /goal                       — show current goal + usage
-/goal <objective text>      — set or replace the objective
+/goal <objective text>      — start a new goal and token ledger
+/goal edit <objective text> — revise in place; preserve status and usage
+/goal file <path>           — start from a bounded UTF-8 snapshot; no live reread
 /goal budget <tokens>       — set/clear the token budget ("none" / "0" / "off" clears)
                               accepts plain ints, "50000", "50k", "1.5m"
 /goal pause                 — pause auto-continuation
@@ -56,7 +58,7 @@ The extension registers two model-callable tools:
 
 ```ts
 get_goal({})
-update_goal({ status: "complete" | "blocked", summary?: string })
+update_goal({ status: "complete" | "blocked" | "paused", summary?: string })
 ```
 
 `get_goal` is read-only and returns the reconstructed branch-local goal view
@@ -68,13 +70,30 @@ when:
 
 - **complete** — current evidence proves every requirement is satisfied
 - **blocked** — the same blocker has repeated for ≥ 3 consecutive goal turns
+- **paused** — only at the user's explicit request; disarms portfolio continuation too
+
+The active objective is supplied as context. Continuations don't repeat it;
+use `get_goal` if it is missing, truncated, or stale. Edits and automatic status
+changes carry origin information in the branch history.
 
 ## Safety nets
 
 - **Print/RPC mode safe** — auto-continuation only runs when `ctx.hasUI` is true.
-- **Consecutive-error pause** — after 2 consecutive agent-end events with
-  `stopReason: "error" | "aborted"`, the goal auto-pauses with a warning so a
-  bad auth token / rate-limit / network outage doesn't burn the budget.
+- **Stall stop** — three settled automatic goal attempts with no tool activity
+  and no final text (or interrupted) block the goal. Three turns with an executed
+  Bash failure and no successful tool also block. These runtime streaks reset on
+  reload, branch changes or explicit resume. The continuation prompt separately
+  asks the model to distinguish progress, verified waits and repeated work.
+- **Interrupt pause** — an aborted run disarms continuation; outside known
+  internal compaction, it pauses an active goal. Pi reports an abort flag,
+  not the exact key or caller that requested it.
+- **Consecutive-error pause** — the separate transport/error safety net still
+  pauses after two consecutive errored agent ends.
+- **Worker accounting** — finalized assistant usage received live from workers
+  is attributed to the goal active at dispatch, even if the worker fails or a
+  different goal is now active. Usage received and persisted survives resume;
+  raw logs are not replayed after shutdown. The metric remains input + output
+  tokens, not cost, and in-flight work may exceed the accounting budget.
 - **User-input grace window** — incoming interactive/rpc input within 1s of a
   pending auto-continuation cancels it so we never stomp on a typing user.
 - **Branch-switch invalidation** — `session_tree` events bump the generation
@@ -113,6 +132,7 @@ state machine in milliseconds):
 
 | Env var | Default | Meaning |
 |---|---|---|
+| `PI_GOAL_MAX_TOKEN_BUDGET` | unset | Default and ceiling for a goal; clearing its budget restores this ceiling |
 | `PI_GOAL_CONTINUE_DELAY_MS` | `1500` | Idle delay before a continuation fires |
 | `PI_GOAL_BUSY_RETRY_MS` | `1500` | Re-poll interval while pi is busy/compacting |
 | `PI_GOAL_INPUT_GRACE_MS` | `1000` | Quiet period required after user input |
@@ -123,9 +143,8 @@ state machine in milliseconds):
 
 ## Installation
 
-Just drop `goal-mode.ts` into `~/.pi/agent/extensions/` (already present if
-you're reading this README in-place). pi picks it up via auto-discovery; no
-`pi install` step needed.
+Use `install.sh` or `install.ps1` to install `goal-mode.ts` and its shared
+helpers under `~/.pi/agent/extensions/`.
 
 Re-run `pi` (or `/reload` inside an existing session) to start using `/goal`.
 

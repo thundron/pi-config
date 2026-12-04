@@ -106,6 +106,8 @@ $links = @(
     @("$PiHome\extensions\guardian.ts", "agent/extensions/guardian.ts"),
     @("$PiHome\extensions\fleet-citizen.ts", "agent/extensions/fleet-citizen.ts"),
     @("$PiHome\extensions\goal-mode.ts", "agent/extensions/goal-mode.ts"),
+    @("$PiHome\extensions\lib\goal-stalls.ts", "agent/extensions/lib/goal-stalls.ts"),
+    @("$PiHome\extensions\lib\goal-worker-usage.ts", "agent/extensions/lib/goal-worker-usage.ts"),
     @("$PiHome\extensions\goal-mode.README.md", "agent/extensions/goal-mode.README.md"),
     @("$PiHome\extensions\subagents.ts", "agent/extensions/subagents.ts"),
     @("$PiHome\extensions\lib\multi-agent-mode.ts", "agent/extensions/lib/multi-agent-mode.ts"),

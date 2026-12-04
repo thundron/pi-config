@@ -99,6 +99,7 @@ import { MAX_PORTFOLIO_TURNS, portfolioFrontier, portfolioWakeKey } from "./lib/
 import { revisePortfolio } from "./lib/portfolio-revision.ts";
 import { readPortfolioProgress } from "./lib/portfolio-progress.ts";
 import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
+import { captureGoalWorkerUsage } from "./lib/goal-worker-usage.ts";
 
 // Use argv, not shell quoting (cmd.exe takes single quotes literally).
 const execFileAsync = promisify(execFileCb);
@@ -581,6 +582,9 @@ export default function (pi: ExtensionAPI) {
 	let portfolio: OpenPortfolio | undefined;
 	type Continuation = { remaining: number; seen: Set<string>; ctx: ExtensionContext };
 	let continuation: Continuation | undefined;
+	const portfolioControl = globalThis as { __piPausePortfolioContinuation?: () => void };
+	const disarmPortfolio = () => { continuation = undefined; };
+	portfolioControl.__piPausePortfolioContinuation = disarmPortfolio;
 	const savePortfolio = (current: OpenPortfolio) => {
 		pi.appendEntry("portfolio/checkpoint", checkpointPortfolio(current.state, current.cwd, current.evidence));
 	};
@@ -710,6 +714,7 @@ export default function (pi: ExtensionAPI) {
 		if (live.has(id)) {
 			throw new Error(`agent id "${id}" already in use in this run`);
 		}
+		const recordGoalUsage = captureGoalWorkerUsage(ctx, id);
 
 		// Resolve cwd / worktree.
 		const sessionCwd = launch?.cwd ?? ctx.cwd;
@@ -824,7 +829,7 @@ export default function (pi: ExtensionAPI) {
 
 				const eventsPath = join(ad, "events.jsonl");
 				const stderrPath = join(ad, "stderr.log");
-				attachStdoutWatcher(child, eventsPath, record);
+				attachStdoutWatcher(child, eventsPath, record, recordGoalUsage, stderrPath);
 				attachStderrWatcher(child, stderrPath);
 
 				let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -921,6 +926,8 @@ export default function (pi: ExtensionAPI) {
 		child: ChildProcess,
 		eventsPath: string,
 		record: AgentRecord,
+		recordGoalUsage: ((event: unknown) => void) | undefined,
+		stderrPath: string,
 	): void {
 		ensureDir(dirname(eventsPath));
 		let buffer = "";
@@ -934,8 +941,9 @@ export default function (pi: ExtensionAPI) {
 				if (!line.trim()) continue;
 				// Stamp + persist verbatim for legacy pi-fleet replay compatibility.
 				let stamped = line;
+				let obj;
 				try {
-					const obj = JSON.parse(line);
+					obj = JSON.parse(line);
 					obj[EVENT_TIMESTAMP_FIELD] = Date.now() / 1000;
 					stamped = JSON.stringify(obj);
 					handleChildEvent(obj, record);
@@ -943,6 +951,15 @@ export default function (pi: ExtensionAPI) {
 					/* malformed JSON — store raw line, ignore */
 				}
 				safeAppendLine(eventsPath, stamped);
+				// Account as messages arrive, including usage before a crash or kill.
+				if (!sessionShuttingDown) {
+					try {
+						recordGoalUsage?.(obj);
+					} catch (error) {
+						// Keep draining stdout even if the parent could not persist usage.
+						safeAppendLine(stderrPath, `goal usage recording failed: ${String(error)}`);
+					}
+				}
 			}
 			// DoS guard: if the buffer has grown past the cap with no newline,
 			// flush it as one synthetic line and reset. Prevents a misbehaving
@@ -1775,6 +1792,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (event, ctx) => {
 		sessionShuttingDown = true;
 		continuation = undefined;
+		if (portfolioControl.__piPausePortfolioContinuation === disarmPortfolio) delete portfolioControl.__piPausePortfolioContinuation;
 		// The worker message and the OS process need not finish at the same time.
 		for (const agent of live.values()) {
 			try { cancelAgent(agent); } catch { /* shutdown cancellation is best effort */ }

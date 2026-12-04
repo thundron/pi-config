@@ -173,6 +173,8 @@ link "$HOME/.pi/agent/system-prompt.txt"                  "agent/system-prompt.t
 link "$HOME/.pi/agent/extensions/guardian.ts"            "agent/extensions/guardian.ts"
 link "$HOME/.pi/agent/extensions/fleet-citizen.ts"        "agent/extensions/fleet-citizen.ts"
 link "$HOME/.pi/agent/extensions/goal-mode.ts"            "agent/extensions/goal-mode.ts"
+link "$HOME/.pi/agent/extensions/lib/goal-stalls.ts"      "agent/extensions/lib/goal-stalls.ts"
+link "$HOME/.pi/agent/extensions/lib/goal-worker-usage.ts" "agent/extensions/lib/goal-worker-usage.ts"
 link "$HOME/.pi/agent/extensions/goal-mode.README.md"     "agent/extensions/goal-mode.README.md"
 link "$HOME/.pi/agent/extensions/subagents.ts"            "agent/extensions/subagents.ts"
 link "$HOME/.pi/agent/extensions/lib/multi-agent-mode.ts"  "agent/extensions/lib/multi-agent-mode.ts"
