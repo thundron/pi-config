@@ -141,7 +141,6 @@ $links = @(
     @("$PiHome\extensions\lib\clock-line.ts", "agent/extensions/lib/clock-line.ts"),
     @("$PiHome\extensions\lib\session-archive.ts", "agent/extensions/lib/session-archive.ts"),
     @("$PiHome\extensions\session-archive.README.md", "agent/extensions/session-archive.README.md"),
-    @("$PiHome\skills\claude-code\SKILL.md", "agent/skills/claude-code/SKILL.md"),
     @("$PiHome\skills\subagents\SKILL.md", "agent/skills/subagents/SKILL.md"),
     @("$PiHome\skills\shape-contracts\SKILL.md", "agent/skills/shape-contracts/SKILL.md"),
     @("$PiHome\skills\shape-contracts\review.py", "benchmarks/shape-contracts/review.py"),
@@ -171,7 +170,8 @@ $retired = @(
     "extensions\rollout-budget.ts",
     "extensions\rollout-budget.README.md",
     "extensions\side-conversation.ts",
-    "extensions\terminal-title.ts"
+    "extensions\terminal-title.ts",
+    "skills\claude-code\SKILL.md"
 )
 foreach ($rel in $retired) {
     $live = Join-Path $PiHome $rel

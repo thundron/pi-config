@@ -1,6 +1,6 @@
 ---
 name: subagents
-description: Dispatch and reason over parallel pi sub-agents from inside an active pi session. Use when you have ≥2 independent units of work that can run in parallel (separate worktrees, separate briefs), when you want to fan out an exploration across multiple branches, or when a long-running task needs isolation from the current session. Replaces the legacy pi-fleet manifest workflow with model-driven dispatch via the `subagent_spawn` / `subagent_wait` / `subagent_list` / `subagent_close` tools. Patterned after OpenAI Codex's `/subagents` and Anthropic Claude Code's Subagents.
+description: Dispatch and reason over parallel pi sub-agents from inside an active pi session. Use when you have ≥2 independent units of work that can run in parallel (separate worktrees, separate briefs), when you want to fan out an exploration across multiple branches, or when a long-running task needs isolation from the current session. Replaces the legacy pi-fleet manifest workflow with model-driven dispatch via the `subagent_spawn` / `subagent_wait` / `subagent_list` / `subagent_close` tools. Patterned after OpenAI Codex's `/subagents` and Anthropic Claude Code's Subagents. Read this file once per session, not before every spawn.
 ---
 
 # subagents
@@ -64,8 +64,12 @@ Optional:
   `model_overrides: [{id, model}]` with one explicit selection per item.
   `pi --list-models` shows catalog availability and capabilities such as context
   size and thinking support; it does not rank coding quality or cost.
-- `extra_args` — raw pi CLI flags. E.g. `["--no-tools"]` for a
-  read-only sub-agent. Use sparingly.
+- `role` — optional agent role (`"explorer"` for read-only `read`/`grep`/`find`/`ls`,
+  `"awaiter"` for `read`/`bash`, or `"worker"` for full implementation tools).
+  Enforced by `guardian.ts` at session start; unknown roles fail closed.
+- `extra_args` — raw pi CLI flags. Use sparingly; extension-loading flags
+  (`-e` / `--extension` / `--no-extensions`) are rejected. Use `role: "explorer"`
+  rather than `--tools` to enforce read-only sub-agents.
 
 ### `subagent_wait(agent_ids, timeout_ms?)`
 
@@ -85,7 +89,7 @@ sub-agent).
 
 ### `subagent_list(status_filter?)`
 
-Read-only introspection. Returns the current set of sub-agents in this
+Read-only status. Returns the current set of sub-agents in this
 run with their status, model, and cwd.
 
 ### `subagent_close(agent_ids)`
@@ -123,8 +127,8 @@ need its result.
      subagent_spawn({
        id: areaName,
        model: investigationModel,
-       instruction: "Investigate <area>: ...",
-       extra_args: ["--no-tools", "--tools=read,grep,find,ls"]
+       role: "explorer",
+       instruction: "Investigate <area>: ..."
      })
 2. subagent_wait({ agent_ids: [] })   // wait for all
 3. Synthesize the N result texts into a single report.
@@ -180,19 +184,6 @@ Good brief:
 > 4. Do NOT modify any other crate.
 > 5. Report: in your final message, paste the diff and the test output."
 
-## Slash command surface (human)
-
-You usually drive the tools from your reasoning. The human can also
-inspect / steer the run with `/subagents`:
-
-```text
-/subagents                         show status
-/subagents ls                      list (alias)
-/subagents abort [id|all]          SIGTERM (prefix-match supported)
-/subagents fire <manifest.json>    dispatch from a legacy pi-fleet manifest
-/subagents cap <N>                 set concurrency cap (1..64)
-```
-
 ## Mandatory worktree lifecycle
 
 This is an enforced hygiene invariant, not an optional recommendation:
@@ -217,10 +208,14 @@ This is an enforced hygiene invariant, not an optional recommendation:
 
 ## What runs in the sub-agent
 
-Each sub-agent is a `pi -p --mode json` subprocess. It auto-discovers
-your global extensions (including `fleet-citizen.ts`, which writes
-guardrail state into the same per-agent dir). It does NOT inherit your
-session history. It uses your default model unless overridden.
+Each sub-agent is a `pi -p --mode json` subprocess launched with
+`--no-session --no-context-files --no-extensions --extension <guardian.ts> --no-mcp`.
+It does NOT auto-discover global extensions, does NOT auto-load project context
+files (such as `AGENTS.md`), and does NOT inherit your session history.
+`guardian.ts` enforces identity, role tool allowlists, execpolicy, and rituals,
+and writes guardrail state (`fleet-citizen.log`, `done-summary.txt`, `HALT.md`,
+`shutdown.json`) into the child's per-agent dir. `model` must be passed
+explicitly (there is no default model fallback).
 
 State is persisted to `~/.pi/fleet/runs/<runId>/agents/<id>/`:
 
@@ -234,9 +229,6 @@ State is persisted to `~/.pi/fleet/runs/<runId>/agents/<id>/`:
 | `pi.pid` | child pid |
 | `stderr.log` | child stderr |
 
-The legacy Python `pi-fleet status` CLI reads this same layout, so you
-can use it for ad-hoc inspection from outside the parent session.
-
 ## What is NOT supported
 
 - **Mid-flight `subagent_send_input`** — the rpc-mode fix isn't
@@ -247,13 +239,3 @@ can use it for ad-hoc inspection from outside the parent session.
   fresh `subagent_spawn` with the prior `instruction`.
 
 When the rpc-mode fix lands, both will be reinstated as proper tools.
-
-## Provenance
-
-Tool API + concurrency constants ported from
-`codex-rs/core/src/tools/handlers/multi_agents/` and `agent_jobs.rs`.
-Topology storage patterned after `codex-rs/agent-graph-store/`. State
-layout preserves backward compatibility with the legacy
-[`pi-fleet`][pi-fleet] Python orchestrator.
-
-[pi-fleet]: https://github.com/thundron/pi-fleet

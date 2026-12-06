@@ -33,6 +33,7 @@ const retired = [
 	"extensions/rollout-budget.README.md",
 	"extensions/side-conversation.ts",
 	"extensions/terminal-title.ts",
+	"skills/claude-code/SKILL.md",
 ];
 function install() {
 	const result = spawnSync("bash", [join(repo, "install.sh")], { env: { ...process.env, HOME: home }, encoding: "utf8" });
@@ -41,6 +42,7 @@ function install() {
 }
 try {
 	mkdirSync(extensions, { recursive: true });
+	mkdirSync(join(home, ".pi/agent/skills/claude-code"), { recursive: true });
 	for (const rel of retired) symlinkSync(join(repo, "agent", rel), join(home, ".pi/agent", rel));
 	install();
 	for (const rel of retired) assert.throws(() => lstatSync(join(home, ".pi/agent", rel)), { code: "ENOENT" });

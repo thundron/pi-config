@@ -1,6 +1,6 @@
 ---
 name: shape-contracts
-description: Plan and integrate interacting parts when interface details are still moving. Use for UI/API work, migrations, staged refactors, or dependent work across sessions or worktrees, even when working alone.
+description: Plan and integrate interacting parts when interface details are still moving. Use for UI/API work, migrations, staged refactors, or dependent work across sessions or worktrees, even when working alone. Read this file once per session.
 ---
 
 # Shape contracts

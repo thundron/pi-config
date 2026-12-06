@@ -108,7 +108,6 @@ Guardian still honors the legacy `PI_FLEET_*` env vars if you run that superviso
 | `~/.pi/agent/extensions/lib/clock-line.ts`           | → | `agent/extensions/lib/clock-line.ts`     |
 | `~/.pi/agent/extensions/lib/session-archive.ts`      | → | `agent/extensions/lib/session-archive.ts` |
 | `~/.pi/agent/extensions/session-archive.README.md`   | → | `agent/extensions/session-archive.README.md` |
-| `~/.pi/agent/skills/claude-code/SKILL.md`            | → | `agent/skills/claude-code/SKILL.md`      |
 | `~/.pi/agent/skills/subagents/SKILL.md`              | → | `agent/skills/subagents/SKILL.md`        |
 | `~/.pi/agent/skills/shape-contracts/SKILL.md`        | → | `agent/skills/shape-contracts/SKILL.md`  |
 
@@ -197,14 +196,6 @@ the user typing "continue". The model can mark itself complete or
 blocked via the registered `update_goal` tool, and a token budget
 protects against runaway cost. See the sidecar README for the full
 slash-command surface and design notes.
-
-### `agent/skills/claude-code/SKILL.md`
-
-Pi's claude-code skill with a trigger-rich `description` in the
-frontmatter so the harness loads it automatically on coding-task
-prompts (refactor / fix bug / review PR / multi-turn coding) rather
-than only when invoked via `/claude-code`. Body is unchanged from
-upstream.
 
 ### `agent/extensions/subagents.ts` (+ README)
 

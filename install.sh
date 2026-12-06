@@ -206,6 +206,8 @@ for retired in \
   unlink_retired "$HOME/.pi/agent/extensions/$retired.ts" "agent/extensions/$retired.ts"
   unlink_retired "$HOME/.pi/agent/extensions/$retired.README.md" "agent/extensions/$retired.README.md"
 done
+unlink_retired "$HOME/.pi/agent/skills/claude-code/SKILL.md" "agent/skills/claude-code/SKILL.md"
+rmdir "$HOME/.pi/agent/skills/claude-code" 2>/dev/null || true
 link "$HOME/.pi/agent/extensions/compaction.ts"           "agent/extensions/compaction.ts"
 link "$HOME/.pi/agent/extensions/compaction.README.md"    "agent/extensions/compaction.README.md"
 link "$HOME/.pi/agent/extensions/context-diet.ts"         "agent/extensions/context-diet.ts"
@@ -216,7 +218,6 @@ link "$HOME/.pi/agent/extensions/session-archive.ts"      "agent/extensions/sess
 link "$HOME/.pi/agent/extensions/lib/clock-line.ts"       "agent/extensions/lib/clock-line.ts"
 link "$HOME/.pi/agent/extensions/lib/session-archive.ts"  "agent/extensions/lib/session-archive.ts"
 link "$HOME/.pi/agent/extensions/session-archive.README.md" "agent/extensions/session-archive.README.md"
-link "$HOME/.pi/agent/skills/claude-code/SKILL.md"        "agent/skills/claude-code/SKILL.md"
 link "$HOME/.pi/agent/skills/subagents/SKILL.md"         "agent/skills/subagents/SKILL.md"
 link "$HOME/.pi/agent/skills/shape-contracts/SKILL.md"   "agent/skills/shape-contracts/SKILL.md"
 link "$HOME/.pi/agent/skills/shape-contracts/review.py"   "benchmarks/shape-contracts/review.py"
