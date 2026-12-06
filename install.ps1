@@ -21,11 +21,21 @@ function Test-SameLink([string]$Live, [string]$RepoFile) {
     if (-not (Test-Path -LiteralPath $Live) -or -not (Test-Path -LiteralPath $RepoFile)) { return $false }
     $item = Get-Item -LiteralPath $Live -Force
     $repoPath = (Resolve-Path -LiteralPath $RepoFile).Path.TrimEnd("\")
-    # PowerShell exposes the other names of both symbolic and hard links via
-    # Target. This avoids fsutil's drive-less output ("\Users\...").
     if ($item.LinkType -in @("SymbolicLink", "HardLink")) {
         foreach ($target in @($item.Target)) {
+            if ([string]::IsNullOrWhiteSpace($target)) { continue }
             if ([IO.Path]::GetFullPath($target).TrimEnd("\") -ieq $repoPath) { return $true }
+        }
+        # PowerShell 7 leaves FileInfo.Target empty for NTFS hard links; fall back
+        # to fsutil hardlink list on the same drive.
+        if ($item.LinkType -eq "HardLink" -and ([IO.Path]::GetPathRoot($Live) -ieq [IO.Path]::GetPathRoot($repoPath))) {
+            $repoTail = $repoPath.Substring(2)
+            $siblings = & fsutil hardlink list $Live 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                foreach ($line in @($siblings)) {
+                    if ($line.Trim().TrimEnd("\") -ieq $repoTail) { return $true }
+                }
+            }
         }
     }
     return $false
