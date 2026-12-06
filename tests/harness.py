@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Drives `pi --mode rpc` with slash-command scenarios per extension.
 # Three threads per child: writer (feeds prompts), dialog-responder (auto-replies to
-# confirm/select/input extension_ui_request so /test-approval etc. don't deadlock),
+# confirm/select/input extension_ui_request so interactive dialogs don't deadlock),
 # main (wait + parse). No skip-list — every registered command must be exercised.
 # Usage: python3 tests/harness.py [extension-name ...]
 
@@ -127,112 +127,6 @@ def s_subagents() -> ExtensionTest:
     )
 
 
-def s_codex_cli_extras() -> ExtensionTest:
-    def setup(cwd: str) -> None:
-        # /init checks AGENTS.md — pre-create it to deterministically hit the guard.
-        (Path(cwd) / "AGENTS.md").write_text("# pre-existing AGENTS.md (harness)\n")
-
-    return ExtensionTest(
-        name="codex-cli-extras",
-        scenarios=[
-            Scenario("diff non-repo", "/diff", expect_notify_contains="not inside a git repository", expect_notify_type="warning"),
-            Scenario("review custom text", "/review look at perf hotspots", expect_notify_contains="perf hotspots"),
-            # The successful review above submits an offline user turn. Exercise
-            # the default target too, but don't race its ctx.isIdle() outcome.
-            Scenario("review uncommitted", "/review", streaming="steer"),
-            Scenario("review missing branch", "/review base", streaming="steer", expect_notify_contains="Usage"),
-            Scenario("review base alias", "/review branch", streaming="steer", expect_notify_contains="Usage"),
-            Scenario("review missing commit", "/review commit", streaming="steer", expect_notify_contains="Usage"),
-            Scenario("feedback", "/feedback", streaming="steer", expect_notify_contains="feedback"),
-            Scenario("rollout no session", "/rollout", expect_notify_contains="Rollout"),
-            # AGENTS.md pre-created in setup → hits the "already exists" guard.
-            Scenario("init existing", "/init", expect_notify_contains="already exists", expect_notify_type="warning"),
-            # dialog-responder auto-confirms + picks "alpha" → final notify is "flow complete".
-            Scenario("test-approval", "/test-approval", sleep=2.5, expect_notify_contains="flow complete"),
-        ],
-        setup=setup,
-        dialog_responses={"select": {"value": "alpha"}},
-    )
-
-
-def s_side_conversation() -> ExtensionTest:
-    return ExtensionTest(
-        name="side-conversation",
-        scenarios=[
-            Scenario("side before conv", "/side hi", expect_notify_contains="unavailable until the conversation has started", expect_notify_type="warning"),
-            Scenario("btw alias before conv", "/btw hi", expect_notify_contains="unavailable until the conversation has started", expect_notify_type="warning"),
-            Scenario("return when no side", "/return", expect_notify_contains="Not inside a side conversation"),
-        ],
-    )
-
-
-def s_plan_mode() -> ExtensionTest:
-    return ExtensionTest(
-        name="plan-mode",
-        scenarios=[
-            Scenario("plan on", "/plan", expect_notify_contains="Plan mode ON"),
-            Scenario("plan idempotent", "/plan", expect_notify_contains="Already in plan mode"),
-            # /execute is the "execute" collaboration mode since the codex
-            # collaboration-modes port: it exits plan mode and restores tools.
-            Scenario("execute off", "/execute", expect_notify_contains="Collaboration mode set to execute"),
-            Scenario("execute idempotent", "/execute", expect_notify_contains="Tools restored to"),
-        ],
-    )
-
-
-def s_memories() -> ExtensionTest:
-    return ExtensionTest(
-        name="memories",
-        scenarios=[
-            Scenario("show empty", "/memories", expect_notify_contains="No memory file"),
-            Scenario("add", "/memories add test fact alpha", expect_notify_contains="Saved"),
-            Scenario("save alias", "/memories save test fact beta", expect_notify_contains="Saved"),
-            Scenario("show content", "/memories", expect_notify_contains="test fact alpha"),
-            Scenario("show alias", "/memories show", expect_notify_contains="test fact alpha"),
-            Scenario("view alias", "/memories view", expect_notify_contains="test fact alpha"),
-            Scenario("ls alias", "/memories ls", expect_notify_contains="test fact alpha"),
-            Scenario("where", "/memories where", expect_notify_contains="MEMORY.md"),
-            Scenario("path alias", "/memories path", expect_notify_contains="MEMORY.md"),
-            Scenario("invalid sub", "/memories beep", expect_notify_contains="Unknown subcommand", expect_notify_type="warning"),
-            Scenario("add empty", "/memories add", expect_notify_contains="Usage", expect_notify_type="warning"),
-            Scenario("save empty alias", "/memories save", expect_notify_contains="Usage", expect_notify_type="warning"),
-            Scenario("clear", "/memories clear", expect_notify_contains="Deleted"),
-            Scenario("wipe alias noop", "/memories wipe", expect_notify_contains="already absent"),
-            Scenario("rm alias noop", "/memories rm", expect_notify_contains="already absent"),
-        ],
-    )
-
-
-def s_personality() -> ExtensionTest:
-    return ExtensionTest(
-        name="personality",
-        scenarios=[
-            Scenario("show empty", "/personality", expect_notify_contains="(none)"),
-            Scenario("set friendly", "/personality friendly", expect_notify_contains="Friendly"),
-            Scenario("same idempotent", "/personality friendly", expect_notify_contains="Already on"),
-            Scenario("set pragmatic", "/personality pragmatic", expect_notify_contains="Pragmatic"),
-            Scenario("off", "/personality off", expect_notify_contains="cleared"),
-            Scenario("off noop", "/personality off", expect_notify_contains="No personality"),
-            Scenario("unknown", "/personality stoic", expect_notify_contains="Unknown", expect_notify_type="warning"),
-        ],
-    )
-
-
-def s_introspection() -> ExtensionTest:
-    return ExtensionTest(
-        name="introspection",
-        scenarios=[
-            Scenario("hooks default", "/hooks", expect_notify_contains="Lifecycle events"),
-            Scenario("hooks all", "/hooks all", expect_notify_contains="Lifecycle events"),
-            Scenario("hooks reset", "/hooks reset", expect_notify_contains="reset"),
-            Scenario("tools no filter", "/tools", expect_notify_contains="Tools"),
-            Scenario("tools filter", "/tools subagent", expect_notify_contains="subagent"),
-            Scenario("tools memory filter", "/tools memory", expect_notify_contains="memory"),
-            Scenario("debug-config", "/debug-config", expect_notify_contains="runtime"),
-        ],
-    )
-
-
 def s_compaction() -> ExtensionTest:
     return ExtensionTest(
         name="compaction",
@@ -268,41 +162,6 @@ def s_background_procs() -> ExtensionTest:
             Scenario("bg prune alias", "/bg prune", expect_notify_contains="Purged"),
             Scenario("bg no sub", "/bg", expect_notify_contains="Usage"),
             Scenario("bg unknown sub", "/bg notreal", expect_notify_contains="Usage"),
-        ],
-    )
-
-
-def s_terminal_title() -> ExtensionTest:
-    return ExtensionTest(
-        name="terminal-title",
-        scenarios=[
-            Scenario("show empty", "/title", expect_notify_contains="No custom title"),
-            Scenario("show alias", "/title show", expect_notify_contains="No custom title"),
-            Scenario("set", "/title pi · {cwd}", expect_notify_contains="Rendered"),
-            Scenario("show set", "/title", expect_notify_contains="Current title template"),
-            Scenario("off", "/title off", expect_notify_contains="cleared"),
-            Scenario("clear alias", "/title 2nd", expect_notify_contains="Rendered"),
-            Scenario("clear by clear", "/title clear", expect_notify_contains="cleared"),
-            Scenario("set again", "/title 3rd", expect_notify_contains="Rendered"),
-            Scenario("none alias", "/title none", expect_notify_contains="cleared"),
-        ],
-    )
-
-
-def s_pets() -> ExtensionTest:
-    return ExtensionTest(
-        name="pets",
-        scenarios=[
-            Scenario("pets list", "/pets", expect_notify_contains="(no pet)"),
-            Scenario("pets cat", "/pets cat", expect_notify_contains="Cat"),
-            Scenario("pets same", "/pets cat", expect_notify_contains="Already"),
-            Scenario("pets dog", "/pets dog", expect_notify_contains="Dog"),
-            Scenario("pets fish", "/pets fish", expect_notify_contains="Fish"),
-            Scenario("pets snake", "/pets snake", expect_notify_contains="Snake"),
-            Scenario("pets hamster", "/pets hamster", expect_notify_contains="Hamster"),
-            Scenario("pets off", "/pets off", expect_notify_contains="hidden"),
-            Scenario("pets off noop", "/pets off", expect_notify_contains="No pet"),
-            Scenario("pets invalid", "/pets dragon", expect_notify_contains="Unknown", expect_notify_type="warning"),
         ],
     )
 
@@ -391,15 +250,7 @@ def s_guardian() -> ExtensionTest:
 ALL: dict[str, ExtensionTest] = {
     "goal-mode": s_goal_mode(),
     "subagents": s_subagents(),
-    "codex-cli-extras": s_codex_cli_extras(),
-    "side-conversation": s_side_conversation(),
-    "plan-mode": s_plan_mode(),
-    "memories": s_memories(),
-    "personality": s_personality(),
-    "introspection": s_introspection(),
     "background-procs": s_background_procs(),
-    "terminal-title": s_terminal_title(),
-    "pets": s_pets(),
     "context-diet": s_context_diet(),
     "compaction": s_compaction(),
     "guardian": s_guardian(),
@@ -459,9 +310,6 @@ def run_extension_test(test: ExtensionTest) -> tuple[bool, List[str], int]:
             **clean_environ,
             "PI_NO_SPOOF": "1",
             "PI_OFFLINE": "1",
-            # Memory scenarios include clear/wipe/rm; never touch the user's
-            # persistent registry, even when PI_MEMORIES_DIR is already set.
-            "PI_MEMORIES_DIR": os.path.join(cwd, "memories"),
         }
 
         proc = subprocess.Popen(

@@ -869,7 +869,7 @@ export default function (pi: ExtensionAPI) {
 						...(launch ? { PI_PORTFOLIO_PROGRESS_FILE: join(ad, "portfolio-progress.json") } : {}),
 						...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
 						// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
-						// Python supervisor + the fleet-citizen.ts stub.
+						// Python supervisor.
 						PI_FLEET_RUN_ID: rid,
 						PI_FLEET_AGENT_ID: id,
 						PI_FLEET_STATE_DIR: runDir(rid),

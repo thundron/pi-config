@@ -165,8 +165,7 @@ dispatching more agents. The guardian applies role tool capabilities with
 active tools. Bundled policies are read-only `explorer`, `read` + `bash`
 `awaiter`, and implementation-capable `worker`.
 
-The guardian (with the `fleet-citizen.ts` compatibility name retained for old
-state readers) continues to write its own files (`fleet-citizen.log`, `done-summary.txt`,
+The guardian continues to write its own files (`fleet-citizen.log`, `done-summary.txt`,
 `HALT.md`, `shutdown.json`) into the same per-agent dir. Coupling is
 via environment variables set by the orchestrator at spawn time:
 

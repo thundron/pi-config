@@ -82,8 +82,7 @@ Optional fleet tooling (separate project, install only if you use it):
 # pip / pipx / etc — see https://github.com/thundron/pi-fleet
 ```
 
-The `fleet-citizen.ts` extension and `pi-fleet` skill tracked here are
-useful only once `pi-fleet` itself is installed.
+Guardian still honors the legacy `PI_FLEET_*` env vars if you run that supervisor; point `PI_FLEET_EXTENSION=~/.pi/agent/extensions/guardian.ts` when launching legacy `pi-fleet`.
 
 ## What's tracked, where it lives, and how it's synced
 
@@ -95,14 +94,12 @@ useful only once `pi-fleet` itself is installed.
 | `~/.local/bin/pi.cmd` (Windows)                      | → | `bin/pi.cmd`                             |
 | `~/.local/bin/pi-wrapper.cjs` (Windows)              | → | `bin/pi-wrapper.cjs`                     |
 | `~/.pi/agent/system-prompt.txt`                      | → | `agent/system-prompt.txt`                |
-| `~/.pi/agent/extensions/fleet-citizen.ts`            | → | `agent/extensions/fleet-citizen.ts`      |
 | `~/.pi/agent/extensions/goal-mode.ts`                | → | `agent/extensions/goal-mode.ts`          |
 | `~/.pi/agent/extensions/goal-mode.README.md`         | → | `agent/extensions/goal-mode.README.md`   |
 | `~/.pi/agent/extensions/subagents.ts`                | → | `agent/extensions/subagents.ts`          |
 | `~/.pi/agent/extensions/lib/multi-agent-mode.ts`     | → | `agent/extensions/lib/multi-agent-mode.ts` |
 | `~/.pi/agent/extensions/lib/subagent-safety.ts`      | → | `agent/extensions/lib/subagent-safety.ts` |
 | `~/.pi/agent/extensions/subagents.README.md`         | → | `agent/extensions/subagents.README.md`   |
-| `~/.pi/agent/extensions/codex-cli-extras.ts`         | → | `agent/extensions/codex-cli-extras.ts`   |
 | `~/.pi/agent/extensions/compaction.ts`               | → | `agent/extensions/compaction.ts`         |
 | `~/.pi/agent/extensions/compaction.README.md`        | → | `agent/extensions/compaction.README.md`  |
 | `~/.pi/agent/extensions/context-diet.ts`             | → | `agent/extensions/context-diet.ts`       |
@@ -156,7 +153,7 @@ The wrapper also steps aside automatically when you pass your own
 
 The custom prompt file used for the direct Anthropic provider. Override its path with `PI_PROMPT_FILE`.
 
-### `agent/extensions/guardian.ts` (+ `fleet-citizen.ts` back-compat stub)
+### `agent/extensions/guardian.ts`
 
 Loaded inside every pi sub-agent child (whether spawned by `subagents.ts`
 or by the legacy [pi-fleet][pi-fleet] Python supervisor) to enforce
@@ -180,11 +177,6 @@ identity, agent-role, execution policy, and ritual workflow. Renamed from
    equivalent). Auto-steers on hit, aborts after 3 hits.
 5. **rituals** — `/done`, `/halt`, `/guardian` (new name) + `/fleet`
    (legacy alias for muscle memory).
-
-`fleet-citizen.ts` is a one-line delegating stub kept in the repo because
-pi-fleet's Python supervisor hardcodes that path (`supervisor.py:265`).
-The `guardian()` factory itself owns a load-once sentinel so loading both
-files is harmless — the first registration wins.
 
 [pi-fleet]: https://github.com/thundron/pi-fleet
 
@@ -245,87 +237,6 @@ fan-out investigation, isolated long-running builds, and the
 self-contained-brief rule (sub-agents inherit none of your session
 state).
 
-### `agent/extensions/codex-cli-extras.ts`
-
-Grab-bag of small codex slash-command ports tracked in
-[`PORT-PLAN.md`](./PORT-PLAN.md). Currently:
-
-- `/diff` — `git diff` of tracked + untracked changes (ports
-  `codex-rs/tui/src/get_git_diff.rs`).
-- `/init` — generate `AGENTS.md` with project context (ports
-  `codex-rs/tui/prompt_for_init_command.md`); guards against
-  overwriting an existing file.
-- `/review` — review code changes (ports `codex-rs/core/src/review_prompts.rs`).
-  Usage: `/review` (uncommitted) / `/review base <branch>` / `/review commit <sha>` /
-  `/review <free-text>`. Computes merge-base + commit titles automatically.
-- `/rollout` — print the current session's JSONL rollout path.
-- `/feedback` — print feedback channels + attachable context.
-- `/test-approval` — exercise pi's `ctx.ui.confirm` + `ctx.ui.select` dialog APIs.
-
-### `agent/extensions/side-conversation.ts`
-
-Ports codex's `/side` + `/btw` ephemeral side-conversation pattern. A side
-conversation forks the current thread into a separate session where inherited
-history is treated as reference-only via a boundary prompt embedded verbatim
-from `codex-rs/tui/src/app/side.rs`. Commands:
-
-- `/side [text]` — fork the current state into an ephemeral side session,
-  inject the codex boundary prompt, and (optionally) your first question.
-- `/btw [text]` — codex alias for `/side`.
-- `/return` — switch back to the parent session. Replaces codex's `Ctrl+C
-  to return` shortcut (pi extensions can't sensibly rebind Ctrl+C).
-
-### `agent/extensions/plan-mode.ts`
-
-Ports codex's `/plan` collaboration mode. Embeds codex's
-`collaboration-mode-templates/templates/plan.md` verbatim and injects it as a
-synthetic context message before every LLM call while plan mode is active.
-When toggled on, restricts the active tool set to read-mostly (`read`, `bash`,
-`grep`, `find`, `ls`) and stashes the previous tool list. `/execute` exits and
-restores the previous tools. State persists across session resumes via
-`custom_message` entries on the branch.
-
-### `agent/extensions/memories.ts`
-
-Ports a focused subset of codex's `/memories` feature — a persistent
-cross-session registry at `~/.pi/memories/MEMORY.md`. Registers `memory_save`
-and `memory_recall` as model-callable tools, plus a `/memories` slash command
-with `add` / `where` / `clear` subcommands. When the registry is non-empty, a
-small context hint is prepended to every LLM call pointing the model at the
-tools (paraphrased from `codex-rs/memories/read/templates/memories/read_path.md`).
-v0 deliberately skips codex's rollout-extraction and consolidation pipelines
-— those are documented in the extension header as deferred.
-
-### `agent/extensions/personality.ts`
-
-Ports codex's `/personality` slash command and its two communication-style
-presets (`friendly`, `pragmatic`). Templates are embedded verbatim from
-`codex-rs/core/templates/personalities/gpt-5.2-codex_{friendly,pragmatic}.md`
-and injected into context on every LLM call when active. Usage:
-`/personality` (list + show current), `/personality friendly|pragmatic` (set),
-`/personality off` (clear). State persists across session resumes via
-`custom_message` entries on the branch.
-
-### `agent/extensions/introspection.ts`
-
-Grab-bag for codex introspection slash commands. Currently:
-
-- `/hooks` — list all 29 pi extension lifecycle events grouped by category,
-  with per-session fire counts (`×N` badges). `/hooks all` for full descriptions,
-  `/hooks reset` to zero the counts. Codex's static hook-declarations browser
-  doesn't map cleanly to pi's extension event model (pi extensions subscribe via
-  `pi.on(event, handler)` rather than TOML declarations), so this port surfaces
-  live activity instead — useful when debugging extensions or learning what's
-  fireable from a handler.
-- `/tools` — enumerate every registered tool grouped by source extension,
-  with `●` active / `○` inactive markers and an optional substring filter
-  (ports `codex-rs/tui/src/chatwidget.rs add_mcp_output`). `/mcp` is reserved
-  for pi's built-in MCP extension so it can load without a command conflict.
-- `/debug-config` — dump runtime state (model, thinking level, cwd, session
-  id+file), settings layers (global + project) with their top-level keys,
-  every loaded extension and its slash commands, and pi/codex-related env
-  vars (ports `codex-rs/tui/src/chatwidget.rs add_debug_config_output`).
-
 ### `agent/extensions/background-procs.ts`
 
 Ports codex's `/ps` + `/stop` background-terminal management. Pi has no
@@ -336,15 +247,6 @@ when the command shows backgrounding patterns (`&`, `nohup`, `setsid`,
 `disown`) and the output matches well-known PID announcements. Surfaces:
 `/ps` (live alive-check via `kill -0`), `/stop <id|all>` (SIGTERM), and
 `/bg cleanup` (purge dead from the registry).
-
-### `agent/extensions/terminal-title.ts`
-
-Ports codex's `/title` slash command. Uses `ctx.ui.setTitle()` to update the
-terminal window/tab title from a templated string that interpolates runtime
-placeholders: `{cwd}`, `{fullcwd}`, `{model}`, `{thinking}`, `{provider}`,
-`{branch}`, `{session}`. Re-renders on every event that changes a value
-(`turn_end`, `model_select`, `thinking_level_select`). Persists across
-session resumes via `custom_message` entries on the branch.
 
 ### `agent/extensions/compaction.ts` (+ README)
 
@@ -379,12 +281,6 @@ plus the state pi and extensions read from the branch. The model context is
 unchanged; resuming parses only what it can reach. `session_archive_search`
 and `/session-archive search|restore` read or merge back the archive. Unknown
 session formats are skipped, never rewritten. See the sidecar README.
-
-### `agent/extensions/pets.ts`
-
-Ports codex's `/pets` terminal pet. Animates an ASCII pet in the pi footer
-via `setInterval` + `ctx.ui.setStatus`. Available pets: dog, cat, fish,
-snake, hamster. Pure delight; persists across session resumes.
 
 ### `agent/settings.json`
 

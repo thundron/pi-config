@@ -15,7 +15,25 @@ if (process.platform === "win32") {
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const home = mkdtempSync(join(tmpdir(), "pi-install-migration-"));
 const extensions = join(home, ".pi/agent/extensions");
-const retired = ["compaction-diet.ts", "compaction-diet.README.md", "large-context-autocompact.ts", "large-context-autocompact.README.md"];
+const retired = [
+	"extensions/compaction-diet.ts",
+	"extensions/compaction-diet.README.md",
+	"extensions/large-context-autocompact.ts",
+	"extensions/large-context-autocompact.README.md",
+	"extensions/codex-cli-extras.ts",
+	"extensions/context-tools.ts",
+	"extensions/current-time.ts",
+	"extensions/fleet-citizen.ts",
+	"extensions/introspection.ts",
+	"extensions/memories.ts",
+	"extensions/personality.ts",
+	"extensions/pets.ts",
+	"extensions/plan-mode.ts",
+	"extensions/rollout-budget.ts",
+	"extensions/rollout-budget.README.md",
+	"extensions/side-conversation.ts",
+	"extensions/terminal-title.ts",
+];
 function install() {
 	const result = spawnSync("bash", [join(repo, "install.sh")], { env: { ...process.env, HOME: home }, encoding: "utf8" });
 	assert.equal(result.status, 0, result.stderr);
@@ -23,9 +41,9 @@ function install() {
 }
 try {
 	mkdirSync(extensions, { recursive: true });
-	for (const name of retired) symlinkSync(join(repo, "agent/extensions", name), join(extensions, name));
+	for (const rel of retired) symlinkSync(join(repo, "agent", rel), join(home, ".pi/agent", rel));
 	install();
-	for (const name of retired) assert.throws(() => lstatSync(join(extensions, name)), { code: "ENOENT" });
+	for (const rel of retired) assert.throws(() => lstatSync(join(home, ".pi/agent", rel)), { code: "ENOENT" });
 	assert.equal(readlinkSync(join(extensions, "compaction.ts")), resolve(repo, "agent/extensions/compaction.ts"));
 	assert.equal(existsSync(join(extensions, "compaction.ts")), true);
 	const skill = "agent/skills/shape-contracts/SKILL.md";

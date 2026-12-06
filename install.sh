@@ -110,7 +110,7 @@ unlink_retired() {
     rm -f "$live"
     printf '  retired:  %s\n' "$live"
   elif [ -e "$live" ] || [ -L "$live" ]; then
-    printf '  WARNING: retired extension %s is not owned by this checkout; disable or remove it manually.\n' "$live" >&2
+    printf '  WARNING: retired file %s is not owned by this checkout; disable or remove it manually.\n' "$live" >&2
   fi
 }
 
@@ -171,7 +171,6 @@ link "$HOME/.local/bin/pi"                                "bin/pi"
 link "$HOME/.local/bin/anthropic-prompt.ts"               "bin/anthropic-prompt.ts"
 link "$HOME/.pi/agent/system-prompt.txt"                  "agent/system-prompt.txt"
 link "$HOME/.pi/agent/extensions/guardian.ts"            "agent/extensions/guardian.ts"
-link "$HOME/.pi/agent/extensions/fleet-citizen.ts"        "agent/extensions/fleet-citizen.ts"
 link "$HOME/.pi/agent/extensions/goal-mode.ts"            "agent/extensions/goal-mode.ts"
 link "$HOME/.pi/agent/extensions/lib/goal-stalls.ts"      "agent/extensions/lib/goal-stalls.ts"
 link "$HOME/.pi/agent/extensions/lib/goal-worker-usage.ts" "agent/extensions/lib/goal-worker-usage.ts"
@@ -188,20 +187,22 @@ link "$HOME/.pi/agent/extensions/lib/portfolio-revision.ts" "agent/extensions/li
 link "$HOME/.pi/agent/extensions/lib/portfolio-progress.ts" "agent/extensions/lib/portfolio-progress.ts"
 link "$HOME/.pi/agent/extensions/lib/portfolio-diff.ts"     "agent/extensions/lib/portfolio-diff.ts"
 link "$HOME/.pi/agent/extensions/subagents.README.md"     "agent/extensions/subagents.README.md"
-link "$HOME/.pi/agent/extensions/codex-cli-extras.ts"     "agent/extensions/codex-cli-extras.ts"
-link "$HOME/.pi/agent/extensions/side-conversation.ts"    "agent/extensions/side-conversation.ts"
-link "$HOME/.pi/agent/extensions/plan-mode.ts"            "agent/extensions/plan-mode.ts"
-link "$HOME/.pi/agent/extensions/memories.ts"             "agent/extensions/memories.ts"
-link "$HOME/.pi/agent/extensions/personality.ts"          "agent/extensions/personality.ts"
-link "$HOME/.pi/agent/extensions/introspection.ts"        "agent/extensions/introspection.ts"
 link "$HOME/.pi/agent/extensions/background-procs.ts"     "agent/extensions/background-procs.ts"
-link "$HOME/.pi/agent/extensions/terminal-title.ts"       "agent/extensions/terminal-title.ts"
-link "$HOME/.pi/agent/extensions/pets.ts"                 "agent/extensions/pets.ts"
-link "$HOME/.pi/agent/extensions/context-tools.ts"        "agent/extensions/context-tools.ts"
-link "$HOME/.pi/agent/extensions/current-time.ts"         "agent/extensions/current-time.ts"
-link "$HOME/.pi/agent/extensions/rollout-budget.ts"       "agent/extensions/rollout-budget.ts"
-link "$HOME/.pi/agent/extensions/rollout-budget.README.md" "agent/extensions/rollout-budget.README.md"
-for retired in compaction-diet large-context-autocompact; do
+for retired in \
+  compaction-diet \
+  large-context-autocompact \
+  codex-cli-extras \
+  context-tools \
+  current-time \
+  fleet-citizen \
+  introspection \
+  memories \
+  personality \
+  pets \
+  plan-mode \
+  rollout-budget \
+  side-conversation \
+  terminal-title; do
   unlink_retired "$HOME/.pi/agent/extensions/$retired.ts" "agent/extensions/$retired.ts"
   unlink_retired "$HOME/.pi/agent/extensions/$retired.README.md" "agent/extensions/$retired.README.md"
 done

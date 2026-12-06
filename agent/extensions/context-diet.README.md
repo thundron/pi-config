@@ -9,7 +9,7 @@ messages array in-flight so tool-result content older than the last few turns
 — or any single result larger than a byte threshold — gets either
 **compressed** (head + middle-trim marker + tail) or **torn out** (single-line
 stub). The session file on disk is **never modified**: `/resume`, `/fork`,
-`/diff`-via-session-replay, and the compaction summarizer all see the
+session replay, and the compaction summarizer all see the
 original, full-fidelity tool output.
 
 Only the bytes that travel to the LLM provider on the next request are

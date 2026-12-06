@@ -35,10 +35,6 @@
  * Legacy env vars are honored for back-compat with pi-fleet's Python
  * supervisor; the `PI_GUARDIAN_*` vars take precedence when both are set.
  *
- * Back-compat symlink: `fleet-citizen.ts` still exists in this repo as a
- * one-line stub re-exporting this extension, so pi-fleet's hardcoded
- * `~/.pi/agent/extensions/fleet-citizen.ts` path keeps working.
- *
  * Author: pi self-replication exercise (originally Lorenzo Alberto Maria
  * Ambrosi as fleet-citizen.ts; restructured against codex shapes).
  * License: MIT

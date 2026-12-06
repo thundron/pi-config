@@ -104,7 +104,6 @@ $links = @(
     @("$BinDir\anthropic-prompt.ts", "bin/anthropic-prompt.ts"),
     @("$PiHome\system-prompt.txt", "agent/system-prompt.txt"),
     @("$PiHome\extensions\guardian.ts", "agent/extensions/guardian.ts"),
-    @("$PiHome\extensions\fleet-citizen.ts", "agent/extensions/fleet-citizen.ts"),
     @("$PiHome\extensions\goal-mode.ts", "agent/extensions/goal-mode.ts"),
     @("$PiHome\extensions\lib\goal-stalls.ts", "agent/extensions/lib/goal-stalls.ts"),
     @("$PiHome\extensions\lib\goal-worker-usage.ts", "agent/extensions/lib/goal-worker-usage.ts"),
@@ -121,19 +120,7 @@ $links = @(
     @("$PiHome\extensions\lib\portfolio-progress.ts", "agent/extensions/lib/portfolio-progress.ts"),
     @("$PiHome\extensions\lib\portfolio-diff.ts", "agent/extensions/lib/portfolio-diff.ts"),
     @("$PiHome\extensions\subagents.README.md", "agent/extensions/subagents.README.md"),
-    @("$PiHome\extensions\codex-cli-extras.ts", "agent/extensions/codex-cli-extras.ts"),
-    @("$PiHome\extensions\side-conversation.ts", "agent/extensions/side-conversation.ts"),
-    @("$PiHome\extensions\plan-mode.ts", "agent/extensions/plan-mode.ts"),
-    @("$PiHome\extensions\memories.ts", "agent/extensions/memories.ts"),
-    @("$PiHome\extensions\personality.ts", "agent/extensions/personality.ts"),
-    @("$PiHome\extensions\introspection.ts", "agent/extensions/introspection.ts"),
     @("$PiHome\extensions\background-procs.ts", "agent/extensions/background-procs.ts"),
-    @("$PiHome\extensions\terminal-title.ts", "agent/extensions/terminal-title.ts"),
-    @("$PiHome\extensions\pets.ts", "agent/extensions/pets.ts"),
-    @("$PiHome\extensions\context-tools.ts", "agent/extensions/context-tools.ts"),
-    @("$PiHome\extensions\current-time.ts", "agent/extensions/current-time.ts"),
-    @("$PiHome\extensions\rollout-budget.ts", "agent/extensions/rollout-budget.ts"),
-    @("$PiHome\extensions\rollout-budget.README.md", "agent/extensions/rollout-budget.README.md"),
     @("$PiHome\extensions\compaction.ts", "agent/extensions/compaction.ts"),
     @("$PiHome\extensions\compaction.README.md", "agent/extensions/compaction.README.md"),
     @("$PiHome\extensions\context-diet.ts", "agent/extensions/context-diet.ts"),
@@ -157,11 +144,30 @@ $links = @(
 Write-Host "[links]"
 # Retired files can be hard links, so the vanished repo target cannot identify
 # them. Preserve them under non-loadable backup names, including broken symlinks.
-foreach ($name in @("compaction-diet.ts", "compaction-diet.README.md", "large-context-autocompact.ts", "large-context-autocompact.README.md")) {
-    $live = Join-Path "$PiHome\extensions" $name
+$retired = @(
+    "extensions\compaction-diet.ts",
+    "extensions\compaction-diet.README.md",
+    "extensions\large-context-autocompact.ts",
+    "extensions\large-context-autocompact.README.md",
+    "extensions\codex-cli-extras.ts",
+    "extensions\context-tools.ts",
+    "extensions\current-time.ts",
+    "extensions\fleet-citizen.ts",
+    "extensions\introspection.ts",
+    "extensions\memories.ts",
+    "extensions\personality.ts",
+    "extensions\pets.ts",
+    "extensions\plan-mode.ts",
+    "extensions\rollout-budget.ts",
+    "extensions\rollout-budget.README.md",
+    "extensions\side-conversation.ts",
+    "extensions\terminal-title.ts"
+)
+foreach ($rel in $retired) {
+    $live = Join-Path $PiHome $rel
     $item = Get-Item -LiteralPath $live -Force -ErrorAction SilentlyContinue
     if ($null -eq $item -or $item.PSIsContainer) { continue }
-    $backup = "$live.pre-compaction.$([Guid]::NewGuid().ToString('N'))"
+    $backup = "$live.retired.$([Guid]::NewGuid().ToString('N'))"
     Move-Item -LiteralPath $live -Destination $backup
     Write-Host "  retired:  $live -> $backup"
 }

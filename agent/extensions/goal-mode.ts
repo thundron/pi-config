@@ -98,11 +98,6 @@ interface GoalStatusEntry {
 	summary?: string;
 }
 
-interface PlanOnEntry {
-	previousTools?: string[];
-	t: number;
-}
-
 /** Reconstructed view of the active goal for this branch. */
 interface GoalView {
 	goalId: string;
@@ -260,17 +255,6 @@ function assistantTurnTokens(msg: { usage?: { input?: number; output?: number } 
 	const u = msg.usage;
 	if (!u) return 0;
 	return (u.input ?? 0) + (u.output ?? 0);
-}
-
-function isPlanModeActive(ctx: ExtensionContext): boolean {
-	const branch = ctx.sessionManager.getBranch();
-	let on: PlanOnEntry | undefined;
-	for (const entry of branch) {
-		if (entry.type !== "custom_message") continue;
-		if (entry.customType === "plan/on") on = entry.details as PlanOnEntry;
-		else if (entry.customType === "plan/off") on = undefined;
-	}
-	return on !== undefined;
 }
 
 /** Fold only entries on this branch since its latest goal/set. Edits and budget
@@ -504,8 +488,6 @@ export default function (pi: ExtensionAPI) {
 	 * LLM doesn't burn the budget retrying. */
 	let consecutiveErrorEnds = 0;
 	const CONSECUTIVE_ERROR_PAUSE_THRESHOLD = 2;
-	/** Avoid spamming the same plan-mode suppression notice after every turn. */
-	let planModeSuppressionNotified = false;
 
 	/**
 	 * Pi's core may run auto-compaction after `agent_end` while the original
@@ -746,18 +728,6 @@ export default function (pi: ExtensionAPI) {
 		if (!schedule) return; // agent_settled will schedule once the run truly settles
 		if (!ctx.hasUI) return; // Print/RPC mode: never auto-continue.
 
-		if (isPlanModeActive(ctx) && (goal.status === "active" || goal.status === "budget_limited")) {
-			if (!planModeSuppressionNotified) {
-				ctx.ui.notify(
-					"Goal auto-continuation is paused while plan mode is active. Use /execute to resume goal continuation.",
-					"info",
-				);
-				planModeSuppressionNotified = true;
-			}
-			return;
-		}
-		planModeSuppressionNotified = false;
-
 		// Budget wrap-up: emit exactly once when status flipped to budget_limited.
 		if (goal.status === "budget_limited" && !budgetWrapUpSent) {
 			budgetWrapUpSent = true;
@@ -843,7 +813,7 @@ export default function (pi: ExtensionAPI) {
 			const live = reconstructGoal(ctx);
 			if (!live) return;
 			if (live.status !== "active" && live.status !== "budget_limited") return;
-			if (live.goalId !== goal?.goalId || live.revision !== goal.revision || isPlanModeActive(ctx)) return;
+			if (live.goalId !== goal?.goalId || live.revision !== goal.revision) return;
 			if (live.status === "active" && budgetExhausted(live)) { checkBudget(ctx); return; }
 			autoContinueCount += 1;
 			const userMessagesBefore = countUserMessages(ctx);

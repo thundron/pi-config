@@ -75,15 +75,7 @@ case "$mode" in
     run_step "goal runtime race"      $JS_RUNTIME tests/test-goal-mode-runtime-race.mjs
     run_step "goal-mode tools"        $JS_RUNTIME tests/test-goal-mode-tools.mjs
     run_step "goal compaction race"   $JS_RUNTIME tests/test-goal-mode-compaction-race.mjs
-    run_step "plan-mode prompt"       $JS_RUNTIME tests/test-plan-mode-prompt.mjs
-    run_step "collaboration mode"     $JS_RUNTIME tests/test-collaboration-mode.mjs
-    run_step "terminal-title"         $JS_RUNTIME tests/test-terminal-title.mjs
-    run_step "context-tools"          $JS_RUNTIME tests/test-context-tools.mjs
-    run_step "current-time"           $JS_RUNTIME tests/test-current-time.mjs
     run_step "clock line"             "$JS_RUNTIME" --experimental-strip-types tests/test-clock-line.mjs
-    run_step "introspection"          $JS_RUNTIME tests/test-introspection.mjs
-    run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
-    run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
     run_step "subagents mode"         $JS_RUNTIME tests/test-subagents-mode.mjs
     run_step "subagent event logs"    $JS_RUNTIME tests/test-subagents-event-log.mjs
     run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
@@ -91,11 +83,9 @@ case "$mode" in
     run_step "session archive MC/DC"  $JS_RUNTIME tests/test-mcdc-session-archive.mjs
     run_step "session archive"        $JS_RUNTIME tests/test-session-archive.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
-    run_step "memories tools"         $JS_RUNTIME tests/test-memories-tools.mjs
     run_step "context-diet unit"      $JS_RUNTIME tests/test-context-diet.mjs
     run_step "compaction unit"        $JS_RUNTIME tests/test-compaction.mjs
     run_step "installer migration"    $JS_RUNTIME tests/test-install-migration.mjs
-    run_step "harness safety"         "$PYTHON_RUNTIME" tests/test-harness-safety.py
     run_step "context-diet e2e"       $JS_RUNTIME tests/test-context-diet-e2e.mjs
     run_step "tool-pairing-guard"     $JS_RUNTIME tests/test-tool-pairing-guard.mjs
     ;;
@@ -129,15 +119,7 @@ case "$mode" in
     run_step "goal runtime race"      $JS_RUNTIME tests/test-goal-mode-runtime-race.mjs
     run_step "goal-mode tools"        $JS_RUNTIME tests/test-goal-mode-tools.mjs
     run_step "goal compaction race"   $JS_RUNTIME tests/test-goal-mode-compaction-race.mjs
-    run_step "plan-mode prompt"       $JS_RUNTIME tests/test-plan-mode-prompt.mjs
-    run_step "collaboration mode"     $JS_RUNTIME tests/test-collaboration-mode.mjs
-    run_step "terminal-title"         $JS_RUNTIME tests/test-terminal-title.mjs
-    run_step "context-tools"          $JS_RUNTIME tests/test-context-tools.mjs
-    run_step "current-time"           $JS_RUNTIME tests/test-current-time.mjs
     run_step "clock line"             "$JS_RUNTIME" --experimental-strip-types tests/test-clock-line.mjs
-    run_step "introspection"          $JS_RUNTIME tests/test-introspection.mjs
-    run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
-    run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
     run_step "subagents mode"         $JS_RUNTIME tests/test-subagents-mode.mjs
     run_step "subagent event logs"    $JS_RUNTIME tests/test-subagents-event-log.mjs
     run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
@@ -145,11 +127,9 @@ case "$mode" in
     run_step "session archive MC/DC"  $JS_RUNTIME tests/test-mcdc-session-archive.mjs
     run_step "session archive"        $JS_RUNTIME tests/test-session-archive.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
-    run_step "memories tools"         $JS_RUNTIME tests/test-memories-tools.mjs
     run_step "context-diet unit"      $JS_RUNTIME tests/test-context-diet.mjs
     run_step "compaction unit"        $JS_RUNTIME tests/test-compaction.mjs
     run_step "installer migration"    $JS_RUNTIME tests/test-install-migration.mjs
-    run_step "harness safety"         "$PYTHON_RUNTIME" tests/test-harness-safety.py
     run_step "context-diet e2e"       $JS_RUNTIME tests/test-context-diet-e2e.mjs
     run_step "tool-pairing-guard"     $JS_RUNTIME tests/test-tool-pairing-guard.mjs
     run_step "harness (all)"          $PYTHON_RUNTIME tests/harness.py
