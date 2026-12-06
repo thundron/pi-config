@@ -41,7 +41,7 @@
  *       agent.json          # frozen spawn options
  *       instruction.md      # the brief, frozen
  *       pi.pid              # child process pid
- *       events.jsonl        # raw JSONL stream from child stdout
+ *       events.jsonl        # raw JSONL stream from child stdout (.zst once settled)
  *       stderr.log          # child stderr
  *       state.json          # live status snapshot (read by /fleet)
  *       result.md           # final assistant text once child exits
@@ -57,6 +57,8 @@
 import { spawn as spawnProc, type ChildProcess } from "node:child_process";
 import {
 	appendFileSync,
+	createReadStream,
+	createWriteStream,
 	existsSync,
 	mkdirSync,
 	readFileSync,
@@ -64,11 +66,13 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { lstat, readdir, realpath, rename, rm, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { pipeline } from "node:stream/promises";
+import { constants as zlibConstants, createZstdCompress, createZstdDecompress } from "node:zlib";
 import { execFile as execFileCb } from "node:child_process";
 import type {
 	ExtensionAPI,
@@ -85,10 +89,15 @@ import {
 	type MultiAgentMode,
 } from "./lib/multi-agent-mode.ts";
 import {
+	MAX_STREAMING_EVENT_BYTES,
+	MAX_SUBAGENT_TIMEOUT_MS,
 	buildSubagentChildArgv,
+	createEventLogFilter,
+	isEventLogSettled,
 	normalizeSubagentTimeoutMs,
 	resolveChildModel,
 	shouldTimeoutAgent,
+	type EventLogAction,
 } from "./lib/subagent-safety.ts";
 
 import { assertClosable, createPortfolio, dispatch, recordMilestone, retryBlocked, type Portfolio } from "./lib/portfolio.ts";
@@ -265,6 +274,9 @@ const GUARDIAN_EXTENSION_PATH = join(
 );
 /** Marker stamped on every events.jsonl line so legacy pi-fleet replay still works. */
 const EVENT_TIMESTAMP_FIELD = "_pi_fleet_t";
+/** Settled logs are mostly repeated JSON; level 19 measured 11-14x on real runs. */
+const EVENT_LOG_ZSTD_LEVEL = 19;
+const EVENT_LOG_TEMP_RE = /^events\.jsonl\.zst\.[0-9a-f-]+\.tmp$/;
 
 // ─── Time / id helpers ──────────────────────────────────────────────────────
 
@@ -325,6 +337,49 @@ function safeReadJson<T>(path: string): T | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function errorCode(error: unknown): unknown {
+	return (error as { code?: unknown }).code;
+}
+
+/**
+ * Replace a settled events.jsonl with events.jsonl.zst. The plain log is
+ * removed only after the compressed copy decompresses to the same bytes.
+ * Returns false when the plain log is gone, e.g. another parent compressed it.
+ */
+async function compressEventLog(path: string): Promise<boolean> {
+	const packedPath = `${path}.zst`;
+	const tempPath = `${packedPath}.${randomUUID()}.tmp`;
+	const plain = createHash("sha256");
+	const unpacked = createHash("sha256");
+	try {
+		await pipeline(
+			createReadStream(path),
+			async function* (chunks: AsyncIterable<Buffer>) {
+				for await (const chunk of chunks) {
+					plain.update(chunk);
+					yield chunk;
+				}
+			},
+			createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: EVENT_LOG_ZSTD_LEVEL } }),
+			createWriteStream(tempPath, { flags: "wx" }),
+		);
+		await pipeline(createReadStream(tempPath), createZstdDecompress(), async (chunks: AsyncIterable<Buffer>) => {
+			for await (const chunk of chunks) unpacked.update(chunk);
+		});
+		if (unpacked.digest("hex") !== plain.digest("hex")) throw new Error(`${packedPath} does not round-trip`);
+		await rename(tempPath, packedPath);
+	} catch (error) {
+		await rm(tempPath, { force: true });
+		// Another compressor of this log finished first. On Windows that shows as
+		// EPERM: its .zst cannot be replaced, nor its deleted log opened.
+		if (errorCode(error) === "ENOENT" || (errorCode(error) === "EPERM" && existsSync(packedPath))) return false;
+		throw error;
+	}
+	// force: a concurrent compressor of the same log may have removed it first.
+	await rm(path, { force: true });
+	return true;
 }
 
 // ─── Worktree helpers ───────────────────────────────────────────────────────
@@ -831,6 +886,12 @@ export default function (pi: ExtensionAPI) {
 				const stderrPath = join(ad, "stderr.log");
 				attachStdoutWatcher(child, eventsPath, record, recordGoalUsage, stderrPath);
 				attachStderrWatcher(child, stderrPath);
+				// "close" follows exit and the end of stdout, so the log is final.
+				child.once("close", () => {
+					compressEventLog(eventsPath).catch((error) => {
+						safeAppendLine(stderrPath, `events compression failed: ${String(error)}`);
+					});
+				});
 
 				let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 				let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
@@ -930,6 +991,7 @@ export default function (pi: ExtensionAPI) {
 		stderrPath: string,
 	): void {
 		ensureDir(dirname(eventsPath));
+		const admit = createEventLogFilter();
 		let buffer = "";
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => {
@@ -942,15 +1004,28 @@ export default function (pi: ExtensionAPI) {
 				// Stamp + persist verbatim for legacy pi-fleet replay compatibility.
 				let stamped = line;
 				let obj;
+				let action: EventLogAction = "write";
 				try {
 					obj = JSON.parse(line);
+					action = admit(obj, line);
 					obj[EVENT_TIMESTAMP_FIELD] = Date.now() / 1000;
 					stamped = JSON.stringify(obj);
 					handleChildEvent(obj, record);
 				} catch {
 					/* malformed JSON — store raw line, ignore */
 				}
-				safeAppendLine(eventsPath, stamped);
+				if (action === "write") safeAppendLine(eventsPath, stamped);
+				if (action === "truncate") {
+					safeAppendLine(
+						eventsPath,
+						JSON.stringify({
+							type: "_pi_fleet_events_truncated",
+							dropped: ["message_update", "tool_execution_update"],
+							afterBytes: MAX_STREAMING_EVENT_BYTES,
+							[EVENT_TIMESTAMP_FIELD]: Date.now() / 1000,
+						}),
+					);
+				}
 				// Account as messages arrive, including usage before a crash or kill.
 				if (!sessionShuttingDown) {
 					try {
@@ -1048,7 +1123,7 @@ export default function (pi: ExtensionAPI) {
 								`Spawned subagent ${rec.id} (status: ${rec.status})\n` +
 								`  cwd:     ${rec.cwd}\n` +
 								(rec.worktree ? `  worktree: ${rec.worktree}\n` : "") +
-								`  events:  ${join(agentDir(rec.runId, rec.id), "events.jsonl")}`,
+								`  events:  ${join(agentDir(rec.runId, rec.id), "events.jsonl")} (events.jsonl.zst after exit: zstd -dc or rg -z)`,
 						},
 					],
 					details: {
@@ -1748,11 +1823,73 @@ export default function (pi: ExtensionAPI) {
 
 	// ─── Lifecycle ─────────────────────────────────────────────────────────
 
+	/**
+	 * Compress the settled logs that earlier sessions left behind. One log at a
+	 * time, stopping at shutdown. Returns how many could not be compressed.
+	 */
+	async function compressSettledEventLogs(): Promise<number> {
+		let runs: string[];
+		try {
+			runs = await readdir(RUNS_DIR);
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") return 0;
+			throw error;
+		}
+		let failures = 0;
+		for (const run of runs) {
+			const agentsDir = join(RUNS_DIR, run, "agents");
+			let agents: string[];
+			try {
+				agents = await readdir(agentsDir);
+			} catch (error) {
+				// A run that never spawned an agent, or a stray file, has no logs.
+				if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue;
+				throw error;
+			}
+			for (const agent of agents) {
+				if (sessionShuttingDown) return failures;
+				const ad = join(agentsDir, agent);
+				try {
+					for (const name of await readdir(ad)) {
+						if (!EVENT_LOG_TEMP_RE.test(name)) continue;
+						// No compression takes a day: an older temp file is from a parent that died.
+						const temp = join(ad, name);
+						if (nowMs() - (await stat(temp)).mtimeMs >= MAX_SUBAGENT_TIMEOUT_MS) await rm(temp, { force: true });
+					}
+					const eventsPath = join(ad, "events.jsonl");
+					const { mtimeMs } = await stat(eventsPath);
+					if (isEventLogSettled(safeReadJson(join(ad, "state.json")), mtimeMs, nowMs())) {
+						await compressEventLog(eventsPath);
+					}
+				} catch (error) {
+					// Already compressed, or removed while we looked.
+					if (errorCode(error) === "ENOENT") continue;
+					failures += 1;
+					safeAppendLine(join(ad, "stderr.log"), `events compression failed: ${String(error)}`);
+				}
+			}
+		}
+		return failures;
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		// Resume the plan, never the processes. A restored active item is
 		// interrupted, not a lease on a possibly reused OS process ID.
 		recomputeMode(ctx);
 		refreshFooter(ctx);
+		// Only an interactive parent sweeps, so short print-mode runs never start one.
+		if (ctx.hasUI) {
+			compressSettledEventLogs().then(
+				(failures) => {
+					if (failures > 0 && !sessionShuttingDown) {
+						ctx.ui.notify(`${failures} sub-agent event log(s) could not be compressed; see their stderr.log`, "warning");
+					}
+				},
+				(error) => {
+					if (!sessionShuttingDown) ctx.ui.notify(`Sub-agent event log sweep failed: ${String(error)}`, "warning");
+				},
+			);
+		}
 		const entry = [...ctx.sessionManager.getBranch()].reverse().find((candidate) =>
 			candidate.type === "custom" && (candidate.customType === "portfolio/checkpoint" || candidate.customType === "portfolio/outcome"),
 		);

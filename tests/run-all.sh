@@ -84,6 +84,7 @@ case "$mode" in
     run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
     run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
     run_step "subagents mode"         $JS_RUNTIME tests/test-subagents-mode.mjs
+    run_step "subagent event logs"    $JS_RUNTIME tests/test-subagents-event-log.mjs
     run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
     run_step "subagent safety MC/DC"  $JS_RUNTIME tests/test-mcdc-subagent-safety.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
@@ -134,6 +135,7 @@ case "$mode" in
     run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
     run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
     run_step "subagents mode"         $JS_RUNTIME tests/test-subagents-mode.mjs
+    run_step "subagent event logs"    $JS_RUNTIME tests/test-subagents-event-log.mjs
     run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
     run_step "subagent safety MC/DC"  $JS_RUNTIME tests/test-mcdc-subagent-safety.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs

@@ -30,8 +30,12 @@ const safety = await import(
 );
 const {
 	DEFAULT_SUBAGENT_TOOLS,
+	EVENT_LOG_QUIET_MS,
+	MAX_SUBAGENT_TIMEOUT_MS,
 	assertSafeExtraArgs,
 	buildSubagentChildArgv,
+	createEventLogFilter,
+	isEventLogSettled,
 	normalizeSubagentTimeoutMs,
 	resolveChildModel,
 	resolveRoleTools,
@@ -111,4 +115,34 @@ assert(configured.includes("--provider"));
 assert.equal(configured.at(-1), "implement");
 assert.equal(configured.filter((arg) => arg === "--extension").length, 1);
 
-console.log("✓ sub-agent launch isolation and role capability MC/DC");
+const update = (toolCallId, output) => ({ type: "tool_execution_update", toolCallId, partialResult: output });
+const line = (event) => JSON.stringify(event);
+const admit = createEventLogFilter(400);
+assert.equal(admit(null, "null"), "write");
+assert.equal(admit({ type: "message_end" }, "end"), "write");
+assert.equal(admit(update("a", "x"), line(update("a", "x"))), "write");
+assert.equal(admit(update("a", "x"), line(update("a", "x"))), "skip", "a repeated snapshot is dropped");
+assert.equal(admit(update("a", "xy"), line(update("a", "xy"))), "write", "a grown snapshot is kept");
+assert.equal(admit(update("b", "xy"), line(update("b", "xy"))), "write", "snapshots are compared per tool call");
+assert.equal(admit({ type: "tool_execution_end", toolCallId: "a" }, "end-a"), "write");
+assert.equal(admit(update("a", "xy"), line(update("a", "xy"))), "write", "an ended call forgets its last snapshot");
+assert.equal(admit({ type: "tool_execution_end", toolCallId: 7 }, "end-7"), "write");
+assert.equal(admit(update(undefined, "x"), "untracked"), "write", "an update without a call ID is not deduplicated");
+assert.equal(admit(update(undefined, "x"), "untracked"), "write");
+assert.equal(admit({ type: "message_update", toolCallId: "a" }, line(update("a", "xy"))), "write");
+assert.equal(admit({ type: "message_update" }, "x".repeat(100)), "truncate", "the line that crosses the cap becomes a marker");
+assert.equal(admit({ type: "message_update" }, "x"), "skip", "streaming past the cap is dropped");
+assert.equal(admit({ type: "agent_end" }, "final"), "write", "final events survive the cap");
+assert.equal(createEventLogFilter()({ type: "message_update" }, "x"), "write");
+
+const now = 10 * MAX_SUBAGENT_TIMEOUT_MS;
+const quiet = now - EVENT_LOG_QUIET_MS;
+assert.equal(isEventLogSettled({ status: "done", endedAt: 1 }, quiet, now), true);
+assert.equal(isEventLogSettled({ status: "done", endedAt: 1 }, quiet + 1, now), false, "a just-finished log may still be flushing");
+assert.equal(isEventLogSettled({ status: "done" }, quiet, now), false, "terminal status without an end time is not trusted");
+assert.equal(isEventLogSettled({ status: 1, endedAt: 1 }, quiet, now), false);
+assert.equal(isEventLogSettled({ status: "streaming", endedAt: 1 }, quiet, now), false);
+assert.equal(isEventLogSettled(undefined, quiet, now), false);
+assert.equal(isEventLogSettled({ status: "streaming" }, now - MAX_SUBAGENT_TIMEOUT_MS, now), true, "an orphaned log settles after the longest deadline");
+
+console.log("✓ sub-agent launch isolation, role capability, and event log MC/DC");

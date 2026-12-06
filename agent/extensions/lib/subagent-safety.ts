@@ -144,3 +144,50 @@ export function buildSubagentChildArgv(options: ChildArgvOptions): string[] {
 	argv.push(...options.extraArgs, options.instruction);
 	return argv;
 }
+
+const TERMINAL_AGENT_STATUSES = new Set(["done", "aborted", "error"]);
+
+/** Streaming events past this many bytes per child are not logged. */
+export const MAX_STREAMING_EVENT_BYTES = 64 * 1024 * 1024;
+/** How long a finished child's log must stay unchanged before compression. */
+export const EVENT_LOG_QUIET_MS = 60_000;
+
+export type EventLogAction = "write" | "skip" | "truncate";
+
+/**
+ * Bound one child's events.jsonl. Only streaming progress is dropped:
+ * message_end and tool_execution_end carry the final content. A hung tool
+ * that re-sent the same output several times a second once wrote 5 GB.
+ * "truncate" means: log a marker instead of this line, then drop the rest.
+ */
+export function createEventLogFilter(
+	maxStreamingBytes = MAX_STREAMING_EVENT_BYTES,
+): (event: unknown, line: string) => EventLogAction {
+	const lastUpdates = new Map<string, string>();
+	let streamingBytes = 0;
+	return (event, line) => {
+		const { type, toolCallId } = (event ?? {}) as { type?: unknown; toolCallId?: unknown };
+		const callId = typeof toolCallId === "string" ? toolCallId : "";
+		if (type === "tool_execution_end" && callId) lastUpdates.delete(callId);
+		if (type !== "message_update" && type !== "tool_execution_update") return "write";
+		if (type === "tool_execution_update" && callId) {
+			if (lastUpdates.get(callId) === line) return "skip";
+			lastUpdates.set(callId, line);
+		}
+		if (streamingBytes > maxStreamingBytes) return "skip";
+		streamingBytes += line.length;
+		return streamingBytes > maxStreamingBytes ? "truncate" : "write";
+	};
+}
+
+/**
+ * Whether nothing can still append to an agent's events.jsonl. Recorded PIDs
+ * are deliberately ignored: one may since belong to an unrelated process. A
+ * non-terminal state means its parent died mid-run, so the log must then stay
+ * unchanged for longer than any worker deadline.
+ */
+export function isEventLogSettled(state: unknown, lastWriteMs: number, nowMs: number): boolean {
+	const { status, endedAt } = (state ?? {}) as { status?: unknown; endedAt?: unknown };
+	const ended = typeof endedAt === "number" && typeof status === "string" && TERMINAL_AGENT_STATUSES.has(status);
+	return nowMs - lastWriteMs >= (ended ? EVENT_LOG_QUIET_MS : MAX_SUBAGENT_TIMEOUT_MS);
+}

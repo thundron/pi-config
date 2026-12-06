@@ -227,7 +227,7 @@ State is persisted to `~/.pi/fleet/runs/<runId>/agents/<id>/`:
 | File | What |
 | --- | --- |
 | `instruction.md` | the brief you passed |
-| `events.jsonl` | the child's full event stream |
+| `events.jsonl` | the child's event stream; `events.jsonl.zst` once the child exits (read with `zstd -dc` or `rg -z`) |
 | `state.json` | live status |
 | `result.md` | the final assistant message text |
 | `agent.json` | frozen spawn options |

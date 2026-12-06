@@ -139,10 +139,24 @@ the Python `pi-fleet status` CLI still works against runs created here):
     ├── instruction.md           # brief, frozen
     ├── pi.pid                   # child pid
     ├── events.jsonl             # child's stdout stream, stamped with _pi_fleet_t for replay
+    │                            # (events.jsonl.zst once the child exits)
     ├── stderr.log               # child stderr
     ├── state.json               # live snapshot read by /subagents
     └── result.md                # last assistant message text after agent_end
 ```
+
+`events.jsonl` is bounded: a `tool_execution_update` identical to the previous
+one for the same tool call is not logged, and once a child has logged 64 MiB of
+streaming events (`message_update`, `tool_execution_update`) the rest are
+replaced by one `_pi_fleet_events_truncated` marker. Final events
+(`message_end`, `tool_execution_end`, `agent_end`) are always logged. When the
+child's stdout closes, the log is compressed to `events.jsonl.zst` (zstd,
+verified by decompressing before the plain file is removed); read it with
+`zstd -dc` or `rg -z`. On startup an interactive parent also compresses logs
+that earlier sessions left behind, once their state is terminal and the file
+has been quiet for a minute, or after a day for a run whose parent died.
+Recorded PIDs are never trusted for this. `pi-fleet replay` reads only plain
+`events.jsonl`.
 
 Each child starts with extension discovery disabled and loads only
 `guardian.ts`. This prevents a child from loading `subagents.ts` and recursively

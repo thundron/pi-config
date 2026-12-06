@@ -91,7 +91,7 @@ This is a ratchet, not a claim that the legacy repository already has 100% MC/DC
 - **Now:** `agent/extensions/lib/multi-agent-mode.ts` and `agent/extensions/lib/subagent-safety.ts` are enforced slices. Run `bash tests/check-mcdc-pilot.sh` plus `bash tests/check-mcdc-subagent-safety.sh`, or their `.ps1` equivalents on native Windows.
 - **New safety logic:** new policy, permission, lifecycle, path-selection, installer, wrapper, and subprocess-control helpers must enter an enforced 100% slice with the change.
 - **Modified legacy logic:** do not reduce coverage. Prefer extracting the changed decision into a small pure helper, then bring that helper to 100% rather than excluding it.
-- **Completed safety slices:** recursive-spawn prevention, executable role capabilities, and opt-in worker deadline validation.
+- **Completed safety slices:** recursive-spawn prevention, executable role capabilities, opt-in worker deadline validation, and bounded sub-agent event logs.
 - **Expansion order:** guardian execution policy; wrapper executable discovery; installer link/copy decisions; remaining extension lifecycle code.
 - **No metric gaming:** do not add ignore directives, weaken assertions, change production behavior only to simplify instrumentation, or split expressions solely to make the denominator disappear.
 

@@ -32,6 +32,9 @@ if (!process.env.PI_SUBAGENTS_MODE_TEST_BOOTSTRAPPED) {
 }
 
 const EXT_PATH = resolve(__dirname, "..", "agent", "extensions", "subagents.ts");
+// session_start sweeps the fleet for settled logs; keep it off the real one.
+const isolatedFleet = mkdtempSync(join(tmpdir(), "pi subagents fleet-"));
+process.env.PI_FLEET_HOME = isolatedFleet;
 
 let pass = 0, fail = 0;
 function ok(label, cond, hint = "") {
@@ -610,5 +613,6 @@ console.log("\n=== child runtime limits are opt-in ===");
 	}
 }
 
+rmSync(isolatedFleet, { recursive: true, force: true });
 console.log(`\n=== summary: ${pass} passed, ${fail} failed ===`);
 process.exit(fail === 0 ? 0 : 1);
