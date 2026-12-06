@@ -32,12 +32,14 @@ const {
 	DEFAULT_SUBAGENT_TOOLS,
 	EVENT_LOG_QUIET_MS,
 	MAX_SUBAGENT_TIMEOUT_MS,
+	SUBAGENT_THINKING_LEVELS,
 	assertSafeExtraArgs,
 	buildSubagentChildArgv,
 	createEventLogFilter,
 	isEventLogSettled,
 	normalizeSubagentTimeoutMs,
 	resolveChildModel,
+	resolveChildThinking,
 	resolveRoleTools,
 	shouldTimeoutAgent,
 } = safety;
@@ -57,6 +59,16 @@ assert.deepEqual(resolveRoleTools(true, "malformed", { tools: "read" }), []);
 assert.deepEqual(resolveRoleTools(true, "numeric", { tools: [1] }), []);
 assert.deepEqual(resolveRoleTools(true, "blank", { tools: [" "] }), []);
 assert.deepEqual(resolveRoleTools(true, "explorer", { tools: ["read", "read", "grep"] }), ["read", "grep"]);
+
+assert.ok(SUBAGENT_THINKING_LEVELS.includes("max"));
+assert.equal(resolveChildThinking("max", { thinking: "low" }), "max");
+assert.equal(resolveChildThinking(" high ", undefined), "high");
+assert.throws(() => resolveChildThinking("turbo", { thinking: "low" }), /Invalid thinking level/);
+assert.equal(resolveChildThinking("   ", { thinking: "low" }), "low");
+assert.equal(resolveChildThinking(undefined, { thinking: "medium" }), "medium");
+assert.equal(resolveChildThinking(42, { thinking: "bogus" }), undefined);
+assert.equal(resolveChildThinking(undefined, { thinking: 7 }), undefined);
+assert.equal(resolveChildThinking(undefined, undefined), undefined);
 
 assert.equal(normalizeSubagentTimeoutMs(undefined), undefined);
 assert.throws(() => normalizeSubagentTimeoutMs(Number.NaN), /timeout_ms/);

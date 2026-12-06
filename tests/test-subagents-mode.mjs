@@ -118,6 +118,7 @@ console.log("\n=== default proactive mode and attribution ===");
 	ok("existing system sections remain intact", event.systemPromptOptions.sections.existing_section === "keep me");
 	ok("hook adds no synthetic message", results.every((result) => result === undefined), JSON.stringify(results));
 	ok("real user prompt remains unchanged", event.prompt === "real user instruction", event.prompt);
+	ok("Codex routing guidance steers coding to gpt-6.2-sol medium/low and keeps Luna off core code", text.includes("gpt-6.2-sol") && text.includes("medium") && text.includes("low") && text.includes("non-code/mechanical") && text.includes("gpt-6.2-astra"), text);
 }
 
 console.log("\n=== deliberate explicit mode changes current session ===");
@@ -243,8 +244,12 @@ console.log("\n=== child runtime limits are opt-in ===");
 		process.env.HOME = process.env.USERPROFILE = home;
 		process.env.PI_FLEET_HOME = join(home, "fleet");
 		const extensions = join(home, ".pi", "agent", "extensions");
+		const rolesDir = join(home, ".pi", "agent", "roles");
 		mkdirSync(extensions, { recursive: true });
+		mkdirSync(rolesDir, { recursive: true });
 		writeFileSync(join(extensions, "guardian.ts"), "");
+		writeFileSync(join(rolesDir, "explorer.json"), JSON.stringify({ tools: ["read"], thinking: "low" }));
+		writeFileSync(join(rolesDir, "worker.json"), JSON.stringify({ tools: ["read", "edit"], thinking: "medium" }));
 		childProcess.spawn = (_command, argv, options) => {
 			const child = new EventEmitter();
 			child.id = options.env.PI_GUARDIAN_AGENT_ID;
@@ -601,6 +606,65 @@ console.log("\n=== child runtime limits are opt-in ===");
 		await finish(resumed);
 		await portfolioCommand("abandon");
 		ok("reload restores the graph without old processes, and explicit retry uses a new lease", true);
+
+		console.log("\n=== role thinking defaults, portfolio thinking overrides, and telemetry ===");
+		const thinkingArg = (argv) => {
+			const idx = argv.indexOf("--thinking");
+			return idx >= 0 ? argv[idx + 1] : undefined;
+		};
+		await execute("subagent_spawn", { id: "role-exp", role: "explorer", model: "gpt-6.2-sol", instruction: "Inspect" });
+		await execute("subagent_spawn", { id: "role-wrk", role: "worker", model: "gpt-6.2-sol", instruction: "Edit" });
+		await execute("subagent_spawn", { id: "role-ovr", role: "worker", model: "gpt-6.2-sol", thinking: "low", instruction: "Routine" });
+		await execute("subagent_spawn", { id: "max-lvl", model: "gpt-6.2-sol", thinking: "max", instruction: "Deep" });
+		const expChild = children.findLast((c) => c.id === "role-exp");
+		const wrkChild = children.findLast((c) => c.id === "role-wrk");
+		const ovrChild = children.findLast((c) => c.id === "role-ovr");
+		const maxChild = children.findLast((c) => c.id === "max-lvl");
+		assert.equal(thinkingArg(expChild.argv), "low", "explorer role defaults to low thinking");
+		assert.equal(thinkingArg(wrkChild.argv), "medium", "worker role defaults to medium thinking");
+		assert.equal(thinkingArg(ovrChild.argv), "low", "explicit thinking overrides role default");
+		assert.equal(thinkingArg(maxChild.argv), "max", "max thinking level passes through");
+
+		// Simulate turns, tool calls, and cost on ovrChild and verify wait/list summaries.
+		ovrChild.stdout.emit("data", JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.1234 } } } }) + "\n");
+		ovrChild.stdout.emit("data", JSON.stringify({ type: "tool_execution_end", toolCallId: "t1" }) + "\n");
+		ovrChild.stdout.emit("data", JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.1256 } } } }) + "\n");
+		const listed = await execute("subagent_list", {});
+		assert.match(listed.content[0].text, /gpt-6\.2-sol:low \d+s 2t\/1tools \$0\.2490/, listed.content[0].text);
+		for (const id of ["role-exp", "role-wrk", "role-ovr", "max-lvl"]) {
+			const c = children.findLast((cand) => cand.id === id);
+			c.stdout.emit("data", JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] }] }) + "\n");
+			c.emit("exit", 0);
+		}
+		const waited = await execute("subagent_wait", { agent_ids: ["role-ovr"] });
+		assert.match(waited.content[0].text, /gpt-6\.2-sol:low \d+s 2t\/1tools \$0\.2490/, waited.content[0].text);
+		assert.equal(waited.details.agents[0].model, "gpt-6.2-sol");
+		assert.equal(waited.details.agents[0].thinking, "low");
+		assert.equal(waited.details.agents[0].turns, 2);
+		assert.equal(waited.details.agents[0].toolCalls, 1);
+		assert.ok(Math.abs(waited.details.agents[0].costUsd - 0.249) < 1e-9);
+
+		// Portfolio wave: explicit thinking override on worker, role default on explorer.
+		await portfolioCommand("start my design.json");
+		const pSource = await execute("portfolio_dispatch", {
+			revision: 1,
+			item_ids: ["source"],
+			model_overrides: [{ id: "source", model: "gpt-6.2-sol", thinking: "low" }],
+		});
+		const pSourceId = pSource.details.results[0].agent;
+		assert.equal(thinkingArg(children.findLast((c) => c.id === pSourceId).argv), "low", "portfolio thinking override reaches child argv");
+		await finish(pSourceId);
+		await portfolioCommand("verify source ok");
+		const pInt = await execute("portfolio_dispatch", {
+			revision: 1,
+			item_ids: ["integrate"],
+			model_overrides: [{ id: "integrate", model: "gpt-6.2-sol" }],
+		});
+		const pIntId = pInt.details.results[0].agent;
+		assert.equal(thinkingArg(children.findLast((c) => c.id === pIntId).argv), "low", "portfolio read-only item inherits explorer low thinking");
+		await finish(pIntId);
+		await portfolioCommand("abandon");
+		ok("role thinking defaults, portfolio thinking overrides, and wait/list telemetry work end-to-end", true);
 	} finally {
 		mock.timers.reset();
 		childProcess.spawn = originalSpawn;

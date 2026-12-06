@@ -23,11 +23,17 @@ const expectedTools = {
 	"explorer.json": ["read", "grep", "find", "ls"],
 	"worker.json": ["read", "bash", "edit", "write", "grep", "find", "ls"],
 };
+const expectedThinking = {
+	"awaiter.json": "low",
+	"explorer.json": "low",
+	"worker.json": "medium",
+};
 for (const file of files) {
 	const data = JSON.parse(readFileSync(resolve(ROLES_DIR, file), "utf8"));
 	ok(`${file} has developer_instructions`, typeof data.developer_instructions === "string" && data.developer_instructions.length > 80);
 	ok(`${file} has source/provenance`, typeof data._source === "string" && data._source.includes("codex"));
 	ok(`${file} has executable tool policy`, JSON.stringify(data.tools) === JSON.stringify(expectedTools[file]), JSON.stringify(data.tools));
+	ok(`${file} has default thinking level`, data.thinking === expectedThinking[file], String(data.thinking));
 }
 
 console.log(`\n=== summary: ${pass} passed, ${fail} failed ===`);

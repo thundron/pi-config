@@ -1,5 +1,20 @@
+export const SUBAGENT_THINKING_LEVELS = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+] as const;
+
+export type SubagentThinkingLevel = (typeof SUBAGENT_THINKING_LEVELS)[number];
+
+const SUBAGENT_THINKING_SET: ReadonlySet<string> = new Set(SUBAGENT_THINKING_LEVELS);
+
 export interface AgentRoleCapabilities {
 	tools?: unknown;
+	thinking?: unknown;
 }
 
 export const MIN_SUBAGENT_TIMEOUT_MS = 1000;
@@ -55,6 +70,29 @@ export function resolveRoleTools(
 		return [];
 	}
 	return [...new Set(role.tools)];
+}
+
+/**
+ * Resolve child thinking level: explicit caller selection wins, then a valid
+ * default from the role definition; otherwise omit so Pi uses settings.json.
+ */
+export function resolveChildThinking(
+	requested: unknown,
+	role: AgentRoleCapabilities | undefined,
+): SubagentThinkingLevel | undefined {
+	if (typeof requested === "string") {
+		const trimmed = requested.trim();
+		if (trimmed.length > 0) {
+			if (!SUBAGENT_THINKING_SET.has(trimmed)) {
+				throw new Error(`Invalid thinking level: ${trimmed}`);
+			}
+			return trimmed as SubagentThinkingLevel;
+		}
+	}
+	if (typeof role?.thinking === "string" && SUBAGENT_THINKING_SET.has(role.thinking)) {
+		return role.thinking as SubagentThinkingLevel;
+	}
+	return undefined;
 }
 
 export function normalizeSubagentTimeoutMs(value: number | undefined): number | undefined {

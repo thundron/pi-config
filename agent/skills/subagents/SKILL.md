@@ -53,20 +53,31 @@ Optional:
   Defaults to `false`. Use only when the user explicitly needs a long-lived
   worktree, and remove it as soon as that need ends.
 - `parent_ref` — git ref the worktree branches from. Defaults to `HEAD`.
-- Choose `model` per task, not per wave. Prefer the active provider and check
-  available models and their capabilities rather than guessing from catalog order.
-  For example, on OpenAI Codex consider Luna for clear, simple work, Sol for
-  ordinary implementation, and Astra for difficult coding or reasoning when
-  available. These are examples, not mandatory routes. Reuse the session model
-  when it fits or there is no better choice. Use a bare ID on the active provider,
-  or `provider/model` for a deliberate, authorized provider switch with a concrete
-  benefit. Set `thinking` independently when needed. In a portfolio wave, use
-  `model_overrides: [{id, model}]` with one explicit selection per item.
-  `pi --list-models` shows catalog availability and capabilities such as context
-  size and thinking support; it does not rank coding quality or cost.
-- `role` — optional agent role (`"explorer"` for read-only `read`/`grep`/`find`/`ls`,
-  `"awaiter"` for `read`/`bash`, or `"worker"` for full implementation tools).
-  Enforced by `guardian.ts` at session start; unknown roles fail closed.
+- Choose `model` and `thinking` per task, not per wave. Prefer the active
+  provider and newest generation (e.g. `gpt-6.2-*` over older `6.1`/`6` variants),
+  and check available models rather than guessing from catalog order.
+  On OpenAI Codex, use `gpt-6.2-sol` with `thinking: "medium"` as the default
+  coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy
+  modules), and `gpt-6.2-sol` with `thinking: "low"` for well-specified routine
+  modules and `explorer` lookups. Reserve Luna strictly for non-code/mechanical
+  tasks (`awaiter`, log triage, tiny glue) — do not use Luna for core
+  implementation even at `high` thinking. Reserve `gpt-6.2-astra` for genuinely
+  hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not
+  standard implementation modules. Reuse the session model when it fits or there
+  is no better choice. Use a bare ID on the active provider, or `provider/model`
+  for a deliberate, authorized provider switch with a concrete benefit.
+  In a portfolio wave, use `model_overrides: [{id, model, thinking?}]` with one
+  explicit model per item. `pi --list-models` shows catalog availability and
+  capabilities such as context size and thinking support; it does not rank coding
+  quality or cost.
+- `thinking` — optional child thinking level (`off | minimal | low | medium | high | xhigh | max`).
+  When omitted, uses the role's default thinking (`awaiter`/`explorer`: `low`,
+  `worker`: `medium`), otherwise `settings.json`'s `defaultThinkingLevel`.
+- `role` — optional agent role (`"explorer"` read-only `read`/`grep`/`find`/`ls`,
+  default thinking `low`; `"awaiter"` `read`/`bash`, default thinking `low`;
+  `"worker"` full implementation tools, default thinking `medium`).
+  Tool allowlists are enforced by `guardian.ts` at session start; unknown roles
+  fail closed.
 - `extra_args` — raw pi CLI flags. Use sparingly; extension-loading flags
   (`-e` / `--extension` / `--no-extensions`) are rejected. Use `role: "explorer"`
   rather than `--tools` to enforce read-only sub-agents.
@@ -75,8 +86,8 @@ Optional:
 
 Block until the named sub-agents reach a terminal status
 (`done` / `aborted` / `error`). Returns each one's final status, stop
-reason, and **result text** (the last assistant message from each
-sub-agent).
+reason, model/thinking + wall time/turns/cost summary, and **result text**
+(the last assistant message from each sub-agent).
 
 - Pass `agent_ids: []` to wait for all agents tracked in this run.
 - `timeout_ms` is optional; on timeout, you get a partial snapshot,

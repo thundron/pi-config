@@ -47,7 +47,7 @@ parent agent. Codex naming preserved where possible.
 | --- | --- | --- |
 | `subagent_spawn` | `multi_agents/spawn.rs` | Spawn one sub-agent, return immediately with its id + status. Optionally creates a git worktree per sub-agent. |
 | `subagent_wait` | `multi_agents/wait.rs` | Block until named (or all) sub-agents reach a terminal status. Returns the result text of each. |
-| `subagent_list` | (introspection) | List sub-agents in the current run with status, model, cwd. |
+| `subagent_list` | (status) | List sub-agents in the current run with status, model/thinking, runtime metrics, and cwd. |
 | `subagent_close` | `multi_agents/close_agent.rs` | SIGTERM the named (or `['all']`) sub-agents. |
 
 ### `subagent_spawn` parameters
@@ -60,9 +60,9 @@ parent agent. Codex naming preserved where possible.
 | `worktree_root` | string | If set, auto-creates a git worktree at `<root>/<runId>-<id>` and runs the sub-agent there. |
 | `parent_ref` | string | Git ref to base the worktree on. Defaults to `HEAD`. |
 | `model` | string (required) | Choose per task. There is no automatic model fallback. A bare ID stays on the active provider; `provider/id` can deliberately select another provider. |
-| `thinking` | enum | Set the child's thinking level. |
+| `thinking` | enum | Set the child's thinking level (`off \| minimal \| low \| medium \| high \| xhigh \| max`). When omitted, falls back to the role's default thinking (`awaiter`/`explorer`: `low`, `worker`: `medium`) or `settings.json`. |
 | `provider` | string | Explicit provider override paired with `model`. If omitted, a bare model ID uses the active session provider. |
-| `role` | string | Load a role and enforce its executable tool allowlist. Bundled roles: `explorer`, `awaiter`, `worker`. |
+| `role` | string | Load a role, apply its default thinking (when `thinking` is omitted), and enforce its executable tool allowlist. Bundled roles: `explorer` (`low`), `awaiter` (`low`), `worker` (`medium`). |
 | `timeout_ms` | integer | Optional child runtime limit, from 1 second to 24 hours. Omit for no runtime limit. |
 | `extra_args` | string[] | Additional pi CLI flags. Extension-loading flags are rejected. |
 

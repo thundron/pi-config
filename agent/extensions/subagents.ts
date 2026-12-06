@@ -91,13 +91,16 @@ import {
 import {
 	MAX_STREAMING_EVENT_BYTES,
 	MAX_SUBAGENT_TIMEOUT_MS,
+	SUBAGENT_THINKING_LEVELS,
 	buildSubagentChildArgv,
 	createEventLogFilter,
 	isEventLogSettled,
 	normalizeSubagentTimeoutMs,
 	resolveChildModel,
+	resolveChildThinking,
 	shouldTimeoutAgent,
 	type EventLogAction,
+	type SubagentThinkingLevel,
 } from "./lib/subagent-safety.ts";
 
 import { assertClosable, createPortfolio, dispatch, recordMilestone, retryBlocked, type Portfolio } from "./lib/portfolio.ts";
@@ -199,7 +202,7 @@ interface SpawnArgs {
 	/** Model to use (overrides parent's default). */
 	model?: string;
 	/** Thinking level. */
-	thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+	thinking?: SubagentThinkingLevel;
 	/** Provider override. */
 	provider?: string;
 	/**
@@ -236,6 +239,9 @@ interface AgentRecord {
 	pid?: number;
 	startedAt: number;
 	endedAt?: number;
+	turns?: number;
+	toolCalls?: number;
+	costUsd?: number;
 	resultText?: string;
 	errorMessage?: string;
 	stopReason?: string;
@@ -337,6 +343,33 @@ function safeReadJson<T>(path: string): T | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function loadRoleSpec(role: string | undefined): { thinking?: unknown } | undefined {
+	if (!role || !/^[a-zA-Z0-9_-]+$/.test(role)) return undefined;
+	const piHome = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	const parsed = safeReadJson<unknown>(join(piHome, "roles", `${role}.json`));
+	return parsed && typeof parsed === "object" ? (parsed as { thinking?: unknown }) : undefined;
+}
+
+function formatModelTag(rec: Pick<AgentRecord, "model" | "thinking">): string {
+	const model = rec.model ?? "(default)";
+	return rec.thinking ? `${model}:${rec.thinking}` : model;
+}
+
+function formatMetricsSummary(rec: AgentRecord, now = nowMs()): string {
+	const parts: string[] = [formatModelTag(rec)];
+	const elapsedSec = Math.max(0, Math.round(((rec.endedAt ?? now) - rec.startedAt) / 1000));
+	parts.push(`${elapsedSec}s`);
+	if (rec.turns || rec.toolCalls) {
+		const t = rec.turns ?? 0;
+		const tools = rec.toolCalls ?? 0;
+		parts.push(tools > 0 ? `${t}t/${tools}tools` : `${t}t`);
+	}
+	if (typeof rec.costUsd === "number" && Number.isFinite(rec.costUsd) && rec.costUsd > 0) {
+		parts.push(`$${rec.costUsd.toFixed(4)}`);
+	}
+	return parts.join(" ");
 }
 
 function errorCode(error: unknown): unknown {
@@ -571,8 +604,9 @@ const SpawnParams = Type.Object({
 	),
 	model: Type.String({ minLength: 1, maxLength: 512, description: "Required: choose a task-appropriate model. A bare ID uses the session provider; provider/id can select another provider deliberately." }),
 	thinking: Type.Optional(
-		StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
-			description: "Override parent's thinking level.",
+		StringEnum(SUBAGENT_THINKING_LEVELS, {
+			description:
+				"Child thinking level. When omitted, uses the role's default thinking if defined (awaiter/explorer: low, worker: medium), otherwise settings.json defaultThinkingLevel.",
 		}),
 	),
 	provider: Type.Optional(Type.String({ description: "Override the active session provider. Omit to prefer that provider." })),
@@ -764,6 +798,7 @@ export default function (pi: ExtensionAPI) {
 			if (/^--(?:model|models|provider)(?:=|$)/.test(arg)) throw new Error("Choose the worker model through model and provider, not extra_args");
 		}
 		const { model, provider } = resolveChildModel({ ...args, model: args.model.trim() }, ctx.model, ctx.modelRegistry);
+		const thinking = resolveChildThinking(args.thinking, loadRoleSpec(args.role));
 		const rid = ensureRun(ctx);
 		const id = args.id?.trim() || `agent-${nextAutoId++}`;
 		if (live.has(id)) {
@@ -799,7 +834,7 @@ export default function (pi: ExtensionAPI) {
 			worktree,
 			retainWorktree: args.retain_worktree ?? false,
 			model,
-			thinking: args.thinking,
+			thinking,
 			provider,
 			role: args.role,
 			timeoutMs,
@@ -1063,11 +1098,30 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Inspect a single child event. We care about agent_end (terminal),
-	 * which carries the full message list — last assistant message is the result.
+	 * Inspect a single child event. Tracks live turn/tool/cost telemetry on
+	 * message_end/tool_execution_end and extracts final status/result on agent_end.
 	 */
-	function handleChildEvent(ev: { type?: string; messages?: unknown[] }, rec: AgentRecord): void {
+	function handleChildEvent(
+		ev: {
+			type?: string;
+			messages?: unknown[];
+			message?: { role?: string; usage?: { cost?: { total?: unknown } } };
+		},
+		rec: AgentRecord,
+	): void {
 		if (rec.status === "aborted") return;
+		if (ev.type === "message_end" && ev.message?.role === "assistant") {
+			rec.turns = (rec.turns ?? 0) + 1;
+			const totalCost = ev.message.usage?.cost?.total;
+			if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
+				rec.costUsd = (rec.costUsd ?? 0) + totalCost;
+			}
+			return;
+		}
+		if (ev.type === "tool_execution_end") {
+			rec.toolCalls = (rec.toolCalls ?? 0) + 1;
+			return;
+		}
 		if (ev.type !== "agent_end" || !Array.isArray(ev.messages)) return;
 		const messages = ev.messages as Array<{
 			role?: string;
@@ -1075,6 +1129,10 @@ export default function (pi: ExtensionAPI) {
 			errorMessage?: string;
 			content?: Array<{ type?: string; text?: string }>;
 		}>;
+		if (rec.turns === undefined) {
+			const assistantTurns = messages.filter((m) => m.role === "assistant").length;
+			if (assistantTurns > 0) rec.turns = assistantTurns;
+		}
 		const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 		if (!lastAssistant) {
 			rec.status = "error";
@@ -1207,11 +1265,12 @@ export default function (pi: ExtensionAPI) {
 				if (before !== current.state) savePortfolio(current);
 			}
 			const records = targets.map((a) => a.record);
+			const now = nowMs();
 			const lines = [
 				`subagent_wait → ${winner}`,
 				"",
 				...records.map((r) =>
-					`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ${r.stopReason ?? ""}${
+					`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ${(r.stopReason ?? "").padEnd(8)} ${formatMetricsSummary(r, now)}${
 						r.errorMessage ? `  err: ${r.errorMessage.slice(0, 80)}` : ""
 					}${r.deliveredCommit ? `  delivery=${r.deliveredCommit}` : ""}${r.worktreeCleanedAt ? "  worktree=cleaned" : ""}${
 						r.worktreeCleanupError ? `  WORKTREE_CLEANUP_REQUIRED: ${r.worktreeCleanupError}` : ""
@@ -1234,6 +1293,12 @@ export default function (pi: ExtensionAPI) {
 						id: r.id,
 						status: r.status,
 						stopReason: r.stopReason,
+						model: r.model,
+						thinking: r.thinking,
+						elapsedMs: Math.max(0, (r.endedAt ?? now) - r.startedAt),
+						turns: r.turns,
+						toolCalls: r.toolCalls,
+						costUsd: r.costUsd,
 						errorMessage: r.errorMessage,
 						resultText: r.resultText,
 						baseCommit: r.baseCommit,
@@ -1260,13 +1325,14 @@ export default function (pi: ExtensionAPI) {
 			const all = Array.from(live.values()).map((a) => a.record);
 			const filtered = (filter ? all.filter((r) => r.status === filter) : all)
 				.map((record) => ({ ...record, progress: progressFor(record) }));
+			const now = nowMs();
 			const lines =
 				filtered.length === 0
 					? ["No sub-agents."]
 					: filtered.map(
 							(r) =>
 								`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ` +
-								`${(r.model ?? "(default)").padEnd(24)} ${r.cwd}${r.progress ? ` [worker reports ${r.progress.state}]` : ""}`,
+								`${formatMetricsSummary(r, now).padEnd(32)} ${r.cwd}${r.progress ? ` [worker reports ${r.progress.state}]` : ""}`,
 					);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
@@ -1350,7 +1416,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: portfolioTool,
 		label: "dispatch portfolio work",
-		description: "Atomically admit a wave against the current design. Choose a task-appropriate model for every item in model_overrides without changing pinned assignments. Collect with subagent_wait. Only available in an open portfolio.",
+		description: "Atomically admit a wave against the current design. Choose a task-appropriate model (and optional thinking level) for every item in model_overrides without changing pinned assignments. Collect with subagent_wait. Only available in an open portfolio.",
 		defaultActive: false,
 		parameters: Type.Object({
 			revision: Type.Integer({ minimum: 1 }),
@@ -1358,6 +1424,9 @@ export default function (pi: ExtensionAPI) {
 			model_overrides: Type.Array(Type.Object({
 				id: Type.String({ maxLength: 64 }),
 				model: Type.String({ minLength: 1, maxLength: 512, description: "Bare model ID on the session provider, or provider/id for a deliberate provider switch." }),
+				thinking: Type.Optional(StringEnum(SUBAGENT_THINKING_LEVELS, {
+					description: "Optional thinking level for this item. Omit to use the item's role default (explorer: low, worker: medium).",
+				})),
 			}, { additionalProperties: false }), { minItems: 1, maxItems: 64 }),
 		}, { additionalProperties: false }),
 		async execute(_id, args, signal, _update, ctx) {
@@ -1366,14 +1435,16 @@ export default function (pi: ExtensionAPI) {
 			if (!pi.getActiveTools().includes("subagent_spawn")) throw new Error("Dispatch requires subagent_spawn to be enabled");
 			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
 			const { revision, item_ids, model_overrides = [] } = args as {
-				revision: number; item_ids: string[]; model_overrides?: { id: string; model: string }[];
+				revision: number; item_ids: string[]; model_overrides?: { id: string; model: string; thinking?: SubagentThinkingLevel }[];
 			};
 			const models = new Map<string, string>();
-			for (const { id, model } of model_overrides) {
+			const thinkings = new Map<string, SubagentThinkingLevel | undefined>();
+			for (const { id, model, thinking } of model_overrides) {
 				if (!item_ids.includes(id)) throw new Error(`Model override is outside the wave: ${id}`);
 				if (models.has(id)) throw new Error(`Duplicate model override for ${id}`);
 				if (!model.trim()) throw new Error(`Blank model override for ${id}`);
 				models.set(id, model.trim());
+				thinkings.set(id, thinking);
 			}
 			const admitted = dispatch(current.state, revision, item_ids);
 			for (const id of item_ids) {
@@ -1419,6 +1490,7 @@ export default function (pi: ExtensionAPI) {
 					const record = await spawnAgent(ctx, {
 						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
 						model: models.get(id),
+						thinking: thinkings.get(id),
 						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
 						instruction: `${instruction}\nPinned Git base: ${parentRef}`,
 					}, { cwd: current.cwd, signal, base: parentRef, claims: item.writes });
@@ -1580,7 +1652,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available). Prefer the active provider. On OpenAI Codex, consider Luna for simple well-scoped work, Sol for routine implementation, and Astra for difficult coding or reasoning. Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available). Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}

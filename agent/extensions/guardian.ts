@@ -123,6 +123,8 @@ interface AgentRoleSpec {
 	developer_instructions?: string;
 	/** Exact tool names the role may use. Missing/malformed lists fail closed. */
 	tools?: unknown;
+	/** Optional default thinking level applied by subagents.ts when caller omits thinking. */
+	thinking?: string;
 	/** Free-form; kept for forward-compat with codex's richer schema. */
 	[k: string]: unknown;
 }
