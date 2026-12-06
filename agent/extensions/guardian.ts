@@ -67,6 +67,12 @@ import {
 	PORTFOLIO_PROGRESS_STATES,
 	writePortfolioProgress,
 } from "./lib/portfolio-progress.ts";
+import {
+	localTimeZone,
+	makeClockMessage,
+	makeClockTurnEndDraft,
+	shouldAppendTurnEndClock,
+} from "./lib/clock-line.ts";
 import { resolveRoleTools } from "./lib/subagent-safety.ts";
 
 const execAsync = promisify(exec);
@@ -634,10 +640,15 @@ export default function guardian(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("before_agent_start", async (event, _ctx) => {
+	// Persist a hidden clock line at run start (user prompts, goal-mode
+	// auto-continues, subagent startup) and after tool results on turn_end.
+	// Persisting keeps earlier prefixes immutable so prompt caches, Anthropic
+	// threads, Codex WebSocket deltas, and prefix-bound reasoning stay intact.
+	pi.on("before_agent_start", async (event, ctx) => {
 		event.systemPromptOptions.sections.pi_config_feedback =
 			"If a pi-config tool, extension, or skill causes a concrete failure, surprise, workaround, or useful improvement during this task (including findings reported by a subagent), surface it briefly in your visible final response (to the user or dispatching parent). Name the component, what happened, and the impact or evidence. Do not leave actionable feedback only in internal reasoning. Skip this when there is nothing useful to report; do not send telemetry or open issues automatically.";
-		if (!IN_SUBAGENT) return undefined;
+		const message = makeClockMessage(new Date(), localTimeZone(), ctx?.getContextUsage?.());
+		if (!IN_SUBAGENT) return { message };
 		const cwd = process.cwd();
 		const info = await gitInfoAsync(cwd, { skipDirty: true });
 		const lines: string[] = [];
@@ -669,7 +680,7 @@ export default function guardian(pi: ExtensionAPI): void {
 			lines.push("</agent_role_instructions>");
 		}
 
-		return { systemPrompt: event.systemPrompt + "\n" + lines.join("\n") };
+		return { systemPrompt: event.systemPrompt + "\n" + lines.join("\n"), message };
 	});
 
 	// ─── 3: execpolicy enforcement on tool_call ───────────────────────────
@@ -748,24 +759,30 @@ export default function guardian(pi: ExtensionAPI): void {
 		}
 	});
 
-	// ─── per-turn state snapshot (pi-fleet dashboard back-compat) ─────────
+	// ─── per-turn state snapshot + post-tool clock line ───────────────────
 
-	pi.on("turn_end", async (_event, _ctx) => {
-		if (!IN_SUBAGENT) return;
-		const cwd = process.cwd();
-		const info = await gitInfoAsync(cwd, { skipDirty: true });
-		if (info.head) {
-			try {
-				// File name + shape preserved for the pi-fleet Python CLI.
-				const stateFile = join(AGENT_DIR, "fleet-citizen-state.json");
-				writeFileSync(
-					stateFile,
-					JSON.stringify({ branch: info.branch, head: info.head, t: Date.now() }, null, 2),
-				);
-			} catch (e) {
-				logGuardian(`failed to write fleet-citizen-state.json: ${String(e)}`);
+	pi.on("turn_end", async (event, ctx) => {
+		if (IN_SUBAGENT) {
+			const cwd = process.cwd();
+			const info = await gitInfoAsync(cwd, { skipDirty: true });
+			if (info.head) {
+				try {
+					// File name + shape preserved for the pi-fleet Python CLI.
+					const stateFile = join(AGENT_DIR, "fleet-citizen-state.json");
+					writeFileSync(
+						stateFile,
+						JSON.stringify({ branch: info.branch, head: info.head, t: Date.now() }, null, 2),
+					);
+				} catch (e) {
+					logGuardian(`failed to write fleet-citizen-state.json: ${String(e)}`);
+				}
 			}
 		}
+		if (!shouldAppendTurnEndClock(event)) return undefined;
+		const existing = Array.isArray(event.entries) ? event.entries : [];
+		return {
+			entries: [...existing, makeClockTurnEndDraft(new Date(), localTimeZone(), ctx?.getContextUsage?.())],
+		};
 	});
 
 	// ─── 5: rituals (/done, /halt, /guardian) ─────────────────────────────

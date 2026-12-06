@@ -212,6 +212,7 @@ link "$HOME/.pi/agent/extensions/context-diet.README.md"  "agent/extensions/cont
 link "$HOME/.pi/agent/extensions/tool-pairing-guard.ts"   "agent/extensions/tool-pairing-guard.ts"
 link "$HOME/.pi/agent/extensions/tool-pairing-guard.README.md" "agent/extensions/tool-pairing-guard.README.md"
 link "$HOME/.pi/agent/extensions/session-archive.ts"      "agent/extensions/session-archive.ts"
+link "$HOME/.pi/agent/extensions/lib/clock-line.ts"       "agent/extensions/lib/clock-line.ts"
 link "$HOME/.pi/agent/extensions/lib/session-archive.ts"  "agent/extensions/lib/session-archive.ts"
 link "$HOME/.pi/agent/extensions/session-archive.README.md" "agent/extensions/session-archive.README.md"
 link "$HOME/.pi/agent/skills/claude-code/SKILL.md"        "agent/skills/claude-code/SKILL.md"

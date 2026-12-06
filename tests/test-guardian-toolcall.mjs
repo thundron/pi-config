@@ -97,23 +97,59 @@ async function checkFeedbackHook(hook, expectChildPrompt) {
 		systemPromptOptions: { sections },
 		get systemPrompt() { return Object.values(sections).join("\n"); },
 	};
-	const result = await hook(event, {});
+	const ctx = { getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }) };
+	const result = await hook(event, ctx);
 	if (!sections.pi_config_feedback?.includes("visible final response") || sections.existing !== "keep me") {
 		throw new Error("guardian must add visible feedback guidance without replacing existing sections");
 	}
-	if (expectChildPrompt && !result?.systemPrompt.includes(sections.pi_config_feedback)) {
+	if (expectChildPrompt && !result?.systemPrompt?.includes(sections.pi_config_feedback)) {
 		throw new Error("guardian must retain feedback guidance in the child prompt");
 	}
-	if (!expectChildPrompt && result !== undefined) throw new Error("ordinary prompt must not be replaced");
+	if (!expectChildPrompt && result?.systemPrompt !== undefined) {
+		throw new Error("ordinary prompt must not be replaced");
+	}
+	const clock = result?.message;
+	if (!clock || clock.customType !== "guardian/clock" || clock.display !== false || typeof clock.content !== "string") {
+		throw new Error(`before_agent_start must return a hidden guardian/clock message: ${JSON.stringify(clock)}`);
+	}
+	if (!clock.content.startsWith("<clock>") || !clock.content.includes("context 25% used, 750 left") || !/UTC/.test(clock.content)) {
+		throw new Error(`unexpected clock line: ${clock.content}`);
+	}
 }
 await checkFeedbackHook(handlers.before_agent_start, false);
 
 {
+	if (handlers.context) {
+		throw new Error("guardian must not register an ephemeral context hook (breaks caches, threads, WS deltas, and prefix-bound reasoning)");
+	}
+	if (!handlers.turn_end) {
+		throw new Error("guardian must register a turn_end handler for post-tool clock lines");
+	}
+	const usageCtx = { getContextUsage: () => ({ tokens: 250, contextWindow: 1000, percent: 25 }) };
+	const existingEntry = { type: "custom", customType: "other/marker", data: 1 };
+	const afterTools = await handlers.turn_end(
+		{ outcome: "completed", toolResults: [{ role: "toolResult" }], entries: [existingEntry] },
+		usageCtx,
+	);
+	if (!afterTools || afterTools.continue !== undefined || afterTools.entries?.length !== 2 || afterTools.entries[0] !== existingEntry) {
+		throw new Error(`turn_end must preserve existing entries and append one clock draft without forcing continue: ${JSON.stringify(afterTools)}`);
+	}
+	const draft = afterTools.entries[1];
+	if (draft.type !== "custom_message" || draft.customType !== "guardian/clock" || draft.display !== false || !draft.content.startsWith("<clock>")) {
+		throw new Error(`unexpected turn_end clock draft: ${JSON.stringify(draft)}`);
+	}
+	if ((await handlers.turn_end({ outcome: "completed", toolResults: [], entries: [] }, usageCtx)) !== undefined) {
+		throw new Error("turn_end must not append a clock entry when there are no tool results");
+	}
+	if ((await handlers.turn_end({ outcome: "error", toolResults: [{ role: "toolResult" }], entries: [] }, usageCtx)) !== undefined) {
+		throw new Error("turn_end must not append a clock entry on errored turns");
+	}
+
 	// A /reload shuts the extensions down, then loads guardian again in this process.
 	await handlers.session_shutdown({ reason: "reload" }, {});
 	const reloaded = {};
 	mod.default({ ...mockPi, on: (ev, cb) => { reloaded[ev] = cb; } });
-	if (!reloaded.before_agent_start || !reloaded.tool_call) {
+	if (!reloaded.before_agent_start || !reloaded.turn_end || !reloaded.tool_call) {
 		throw new Error("guardian must register its hooks again after a reload");
 	}
 }

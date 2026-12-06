@@ -141,6 +141,7 @@ $links = @(
     @("$PiHome\extensions\tool-pairing-guard.ts", "agent/extensions/tool-pairing-guard.ts"),
     @("$PiHome\extensions\tool-pairing-guard.README.md", "agent/extensions/tool-pairing-guard.README.md"),
     @("$PiHome\extensions\session-archive.ts", "agent/extensions/session-archive.ts"),
+    @("$PiHome\extensions\lib\clock-line.ts", "agent/extensions/lib/clock-line.ts"),
     @("$PiHome\extensions\lib\session-archive.ts", "agent/extensions/lib/session-archive.ts"),
     @("$PiHome\extensions\session-archive.README.md", "agent/extensions/session-archive.README.md"),
     @("$PiHome\skills\claude-code\SKILL.md", "agent/skills/claude-code/SKILL.md"),

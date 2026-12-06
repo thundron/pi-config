@@ -80,6 +80,7 @@ case "$mode" in
     run_step "terminal-title"         $JS_RUNTIME tests/test-terminal-title.mjs
     run_step "context-tools"          $JS_RUNTIME tests/test-context-tools.mjs
     run_step "current-time"           $JS_RUNTIME tests/test-current-time.mjs
+    run_step "clock line"             "$JS_RUNTIME" --experimental-strip-types tests/test-clock-line.mjs
     run_step "introspection"          $JS_RUNTIME tests/test-introspection.mjs
     run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
     run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs
@@ -133,6 +134,7 @@ case "$mode" in
     run_step "terminal-title"         $JS_RUNTIME tests/test-terminal-title.mjs
     run_step "context-tools"          $JS_RUNTIME tests/test-context-tools.mjs
     run_step "current-time"           $JS_RUNTIME tests/test-current-time.mjs
+    run_step "clock line"             "$JS_RUNTIME" --experimental-strip-types tests/test-clock-line.mjs
     run_step "introspection"          $JS_RUNTIME tests/test-introspection.mjs
     run_step "rollout-budget"         $JS_RUNTIME tests/test-rollout-budget.mjs
     run_step "rollout trace"          $JS_RUNTIME tests/test-rollout-trace.mjs

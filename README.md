@@ -108,6 +108,7 @@ useful only once `pi-fleet` itself is installed.
 | `~/.pi/agent/extensions/context-diet.ts`             | → | `agent/extensions/context-diet.ts`       |
 | `~/.pi/agent/extensions/context-diet.README.md`      | → | `agent/extensions/context-diet.README.md` |
 | `~/.pi/agent/extensions/session-archive.ts`          | → | `agent/extensions/session-archive.ts`    |
+| `~/.pi/agent/extensions/lib/clock-line.ts`           | → | `agent/extensions/lib/clock-line.ts`     |
 | `~/.pi/agent/extensions/lib/session-archive.ts`      | → | `agent/extensions/lib/session-archive.ts` |
 | `~/.pi/agent/extensions/session-archive.README.md`   | → | `agent/extensions/session-archive.README.md` |
 | `~/.pi/agent/skills/claude-code/SKILL.md`            | → | `agent/skills/claude-code/SKILL.md`      |
@@ -186,6 +187,13 @@ The `guardian()` factory itself owns a load-once sentinel so loading both
 files is harmless — the first registration wins.
 
 [pi-fleet]: https://github.com/thundron/pi-fleet
+
+Guardian also persists a hidden `<clock>` `custom_message` (local time, UTC, context used and left)
+at run start (`before_agent_start`) and after tool results (`turn_end`). Because each clock line is
+persisted in chronological order rather than rewritten on every request, earlier prefixes stay
+immutable (preserving prompt caches, Anthropic threads, Codex WebSocket deltas, and prefix-bound
+thinking/reasoning). It lives here because every sub-agent loads guardian, replacing ad-hoc `date`
+and context-remaining checks.
 
 ### `agent/extensions/goal-mode.ts` (+ README)
 
