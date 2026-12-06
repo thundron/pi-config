@@ -87,6 +87,8 @@ case "$mode" in
     run_step "subagent event logs"    $JS_RUNTIME tests/test-subagents-event-log.mjs
     run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
     run_step "subagent safety MC/DC"  $JS_RUNTIME tests/test-mcdc-subagent-safety.mjs
+    run_step "session archive MC/DC"  $JS_RUNTIME tests/test-mcdc-session-archive.mjs
+    run_step "session archive"        $JS_RUNTIME tests/test-session-archive.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
     run_step "memories tools"         $JS_RUNTIME tests/test-memories-tools.mjs
     run_step "context-diet unit"      $JS_RUNTIME tests/test-context-diet.mjs
@@ -138,6 +140,8 @@ case "$mode" in
     run_step "subagent event logs"    $JS_RUNTIME tests/test-subagents-event-log.mjs
     run_step "multi-agent mode MC/DC" $JS_RUNTIME tests/test-mcdc-multi-agent-mode.mjs
     run_step "subagent safety MC/DC"  $JS_RUNTIME tests/test-mcdc-subagent-safety.mjs
+    run_step "session archive MC/DC"  $JS_RUNTIME tests/test-mcdc-session-archive.mjs
+    run_step "session archive"        $JS_RUNTIME tests/test-session-archive.mjs
     run_step "agent roles"            $JS_RUNTIME tests/test-agent-roles.mjs
     run_step "memories tools"         $JS_RUNTIME tests/test-memories-tools.mjs
     run_step "context-diet unit"      $JS_RUNTIME tests/test-context-diet.mjs

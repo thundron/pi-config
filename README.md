@@ -107,6 +107,9 @@ useful only once `pi-fleet` itself is installed.
 | `~/.pi/agent/extensions/compaction.README.md`        | → | `agent/extensions/compaction.README.md`  |
 | `~/.pi/agent/extensions/context-diet.ts`             | → | `agent/extensions/context-diet.ts`       |
 | `~/.pi/agent/extensions/context-diet.README.md`      | → | `agent/extensions/context-diet.README.md` |
+| `~/.pi/agent/extensions/session-archive.ts`          | → | `agent/extensions/session-archive.ts`    |
+| `~/.pi/agent/extensions/lib/session-archive.ts`      | → | `agent/extensions/lib/session-archive.ts` |
+| `~/.pi/agent/extensions/session-archive.README.md`   | → | `agent/extensions/session-archive.README.md` |
 | `~/.pi/agent/skills/claude-code/SKILL.md`            | → | `agent/skills/claude-code/SKILL.md`      |
 | `~/.pi/agent/skills/subagents/SKILL.md`              | → | `agent/skills/subagents/SKILL.md`        |
 | `~/.pi/agent/skills/shape-contracts/SKILL.md`        | → | `agent/skills/shape-contracts/SKILL.md`  |
@@ -358,6 +361,16 @@ file on disk is never modified — `/resume`, `/fork`, and the built-in
 the live per-turn working set continuously. Footer surfaces running savings
 (`📉 -45KB (12 trims)`). Tunables via `/context-diet ...` subcommands or
 `PI_CONTEXT_DIET_*` env vars. See the sidecar README for the full surface.
+
+### `agent/extensions/session-archive.ts` (+ README)
+
+Keeps session files small without losing history. On each compaction it moves
+the entries before the compaction's first kept entry into zstd chunks beside
+the session file and atomically replaces the live file with the kept entries
+plus the state pi and extensions read from the branch. The model context is
+unchanged; resuming parses only what it can reach. `session_archive_search`
+and `/session-archive search|restore` read or merge back the archive. Unknown
+session formats are skipped, never rewritten. See the sidecar README.
 
 ### `agent/extensions/pets.ts`
 

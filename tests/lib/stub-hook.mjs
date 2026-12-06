@@ -77,6 +77,7 @@ const STUB_SOURCE = [
 	"export const ExtensionAPI = stub;",
 	"export const ExtensionCommandContext = stub;",
 	"export const ExtensionContext = stub;",
+	"export const SessionManager = stub;",
 ].join("\n");
 
 // Async variant (for module.register)
