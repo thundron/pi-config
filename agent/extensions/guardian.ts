@@ -878,6 +878,9 @@ export default function guardian(pi: ExtensionAPI): void {
 	// ─── final report dump on shutdown ────────────────────────────────────
 
 	pi.on("session_shutdown", async (event, _ctx) => {
+		// A /reload builds a new runner in this process and calls guardian() again;
+		// without this it would see the sentinel and register nothing.
+		delete g[LOAD_SENTINEL_KEY];
 		if (!IN_SUBAGENT) return;
 		logGuardian(`session_shutdown reason=${event.reason}`);
 		try {

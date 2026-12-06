@@ -108,6 +108,16 @@ async function checkFeedbackHook(hook, expectChildPrompt) {
 }
 await checkFeedbackHook(handlers.before_agent_start, false);
 
+{
+	// A /reload shuts the extensions down, then loads guardian again in this process.
+	await handlers.session_shutdown({ reason: "reload" }, {});
+	const reloaded = {};
+	mod.default({ ...mockPi, on: (ev, cb) => { reloaded[ev] = cb; } });
+	if (!reloaded.before_agent_start || !reloaded.tool_call) {
+		throw new Error("guardian must register its hooks again after a reload");
+	}
+}
+
 if (!handlers.tool_call) {
 	console.error("guardian.ts did not register a tool_call handler");
 	process.exit(1);
