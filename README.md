@@ -191,8 +191,9 @@ guardian-enforced subagents directly from the CLI without loading `/skill:subage
   — runs adaptive D-optimal CAT probes against `benchmarks/routing/` and persists
   calibrated arm posteriors locally to `~/.pi/agent/router-arms.local.json`.
 
-The core Bayesian IRT engine lives under `router/` with zero Pi dependencies (so it
-can also be published independently to Hugging Face or extracted into its own repo).
+The core Bayesian IRT engine and public training pipeline live in the standalone
+[CDEngine](https://github.com/thundron/CDEngine) repository (`packs/coding-agent-v1/`).
+`pi-config` integrates the released WASM + JSON artifacts through its thin Pi adapter.
 
 `pi --list-models` also appends a compact routing summary on `stderr` sourced
 from `agent/model-routing.json` (keeping `stdout` pipe-clean).

@@ -1,9 +1,6 @@
 *.bak
 *~
 .DS_Store
-router/.cache/
-router/.zig-cache/
-router/zig-out/
 __pycache__/
 *.pyc
 
