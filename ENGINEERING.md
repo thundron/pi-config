@@ -51,10 +51,6 @@ current work, not to create extra gates. Converge on one
 contract and test the real parts together; apply the coverage policy below to
 consequential decisions. This is guidance, not a required artifact or runtime gate.
 
-For larger projects with multiple owned areas, `/portfolio start <design.json>` adds
-opt-in admission, snapshot-bound acceptance, and checkpoint recovery on top of
-shape contracts (see [`examples/portfolio/README.md`](examples/portfolio/README.md)).
-
 ## Strict MC/DC standard
 
 Branch coverage is necessary but insufficient. For each changed safety-relevant decision:
@@ -87,7 +83,7 @@ Supercov does not currently measure PowerShell or shell decisions. Changes to `i
 
 This is a ratchet, not a claim that the legacy repository already has 100% MC/DC.
 
-- **Now:** `agent/extensions/lib/multi-agent-mode.ts`, `agent/extensions/lib/subagent-safety.ts`, `agent/extensions/lib/session-archive.ts`, `bin/pi-wrapper-policy.cjs`, `bin/pi-subagent-policy.cjs`, and `bin/pi-router-policy.cjs` are enforced slices. Run `bash tests/check-mcdc-pilot.sh`, `bash tests/check-mcdc-subagent-safety.sh`, `bash tests/check-mcdc-session-archive.sh`, `bash tests/check-mcdc-pi-wrapper-policy.sh`, `bash tests/check-mcdc-pi-subagent-policy.sh`, and `bash tests/check-mcdc-pi-router-policy.sh`, or their `.ps1` equivalents on native Windows.
+- **Now:** `agent/extensions/lib/multi-agent-mode.ts`, `agent/extensions/lib/subagent-safety.ts`, `agent/extensions/lib/session-archive.ts`, `bin/pi-wrapper-policy.cjs`, `bin/pi-subagent-policy.cjs`, and `bin/pi-router-policy.cjs` are enforced slices. Run `bash tests/check-mcdc.sh` (all slices, or pass a slice name) or `powershell -ExecutionPolicy Bypass -File tests/check-mcdc.ps1` on native Windows.
 - **New safety logic:** new policy, permission, lifecycle, path-selection, installer, wrapper, and subprocess-control helpers must enter an enforced 100% slice with the change.
 - **Modified legacy logic:** do not reduce coverage. Prefer extracting the changed decision into a small pure helper, then bring that helper to 100% rather than excluding it.
 - **Completed safety slices:** recursive-spawn prevention, executable role capabilities, opt-in worker deadline validation, bounded sub-agent event logs, session archive planning, wrapper stdin/managed-CLI policy, `pi subagent` CLI parsing/routing policy, and Bayesian IRT router safety/abstention/cascade/drift policy.

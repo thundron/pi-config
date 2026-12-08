@@ -68,7 +68,7 @@ import {
 } from "node:fs";
 import { lstat, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { constants as zlibConstants, createZstdCompress, createZstdDecompress } from "node:zlib";
@@ -102,14 +102,6 @@ import {
 	type SubagentThinkingLevel,
 } from "./lib/subagent-safety.ts";
 
-import { assertClosable, createPortfolio, dispatch, recordMilestone, retryBlocked, type Portfolio } from "./lib/portfolio.ts";
-import { loadPortfolioDesign } from "./lib/portfolio-input.ts";
-import { portfolioCommit, runPortfolioAcceptance, type AcceptanceEvidence } from "./lib/portfolio-acceptance.ts";
-import { checkpointPortfolio, restorePortfolioCheckpoint } from "./lib/portfolio-recovery.ts";
-import { MAX_PORTFOLIO_TURNS, portfolioFrontier, portfolioWakeKey } from "./lib/portfolio-continuation.ts";
-import { revisePortfolio } from "./lib/portfolio-revision.ts";
-import { readPortfolioProgress } from "./lib/portfolio-progress.ts";
-import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
 import { captureGoalWorkerUsage } from "./lib/goal-worker-usage.ts";
 import {
 	buildSubagentPassiveRouteContext,
@@ -337,8 +329,6 @@ interface AgentRecord {
 	resultText?: string;
 	errorMessage?: string;
 	stopReason?: string;
-	baseCommit?: string;
-	deliveredCommit?: string;
 	routeDecision?: string;
 	routeMode?: string;
 	routeReason?: string;
@@ -820,21 +810,6 @@ export default function (pi: ExtensionAPI) {
 	let nextAutoId = 1;
 
 	const live = new Map<string, LiveAgent>();
-	type OpenPortfolio = { state: Portfolio; agents: Map<string, string>; cwd: string; evidence?: AcceptanceEvidence };
-	let portfolio: OpenPortfolio | undefined;
-	type Continuation = { remaining: number; seen: Set<string>; ctx: ExtensionContext };
-	let continuation: Continuation | undefined;
-	const portfolioControl = globalThis as { __piPausePortfolioContinuation?: () => void };
-	const disarmPortfolio = () => { continuation = undefined; };
-	portfolioControl.__piPausePortfolioContinuation = disarmPortfolio;
-	const savePortfolio = (current: OpenPortfolio) => {
-		pi.appendEntry("portfolio/checkpoint", checkpointPortfolio(current.state, current.cwd, current.evidence));
-	};
-	let portfolioSequence = 0;
-	const portfolioGeneration = randomUUID().slice(0, 12);
-	let startingUnmanaged = 0;
-	const portfolioTool = "portfolio_dispatch";
-	const portfolioStatusKey = "portfolio";
 	const semaphore = new Semaphore(DEFAULT_MAX_CONCURRENCY);
 	let currentCap = DEFAULT_MAX_CONCURRENCY;
 	let sessionShuttingDown = false;
@@ -880,34 +855,6 @@ export default function (pi: ExtensionAPI) {
 				});
 			});
 		});
-	}
-
-	function wakePortfolio(): void {
-		const armed = continuation;
-		const current = portfolio;
-		if (sessionShuttingDown || !armed || !current || armed.remaining === 0) return;
-		const { ctx } = armed;
-		const compaction = (globalThis as { __piCompactionIntent?: { count: number } }).__piCompactionIntent;
-		if (compaction?.count || !ctx.isIdle() || ctx.hasPendingMessages()) return;
-		const enabled = pi.getActiveTools();
-		if (!enabled.includes(portfolioTool) || !enabled.includes("subagent_wait") || !enabled.includes("subagent_spawn")) return;
-		const settled = new Map<string, string>();
-		for (const [agent, item] of current.agents) {
-			if (live.get(agent)?.settled) settled.set(item, agent);
-		}
-		const frontier = portfolioFrontier(current.state, settled);
-		const key = portfolioWakeKey(frontier);
-		if (!key || armed.seen.has(key)) return;
-		armed.seen.add(key);
-		armed.remaining -= 1;
-		try {
-			pi.sendMessage({ customType: "portfolio/continue", display: false,
-				content: `Portfolio revision ${current.state.design.revision}: ${key}\nAct on the listed frontier: collect settled workers, dispatch independent ready work, or integrate collected results. No new scope. Report concrete blockers and do not claim closure without acceptance.`,
-			}, { triggerTurn: true, deliverAs: "followUp" });
-		} catch (error) {
-			continuation = undefined;
-			ctx.ui.notify(`Portfolio continuation paused: ${error instanceof Error ? error.message : String(error)}`, "warning");
-		}
 	}
 
 	const recomputeMode = (ctx: ExtensionContext): void => {
@@ -984,7 +931,6 @@ export default function (pi: ExtensionAPI) {
 	const spawnAgent = async (
 		ctx: ExtensionContext,
 		args: SpawnArgs,
-		launch?: { cwd: string; signal?: AbortSignal; base: string; claims: readonly string[] },
 	): Promise<AgentRecord> => {
 		// Validate before creating run state or a worktree.
 		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
@@ -1007,7 +953,7 @@ export default function (pi: ExtensionAPI) {
 		for (const arg of args.extra_args ?? []) {
 			if (/^--(?:model|models|provider)(?:=|$)/.test(arg)) throw new Error("Choose the worker model through model and provider, not extra_args");
 		}
-		const sessionCwd = launch?.cwd ?? ctx.cwd;
+		const sessionCwd = ctx.cwd;
 		const previewCwd = args.cwd ? (isAbsolute(args.cwd) ? args.cwd : resolve(sessionCwd, args.cwd)) : sessionCwd;
 
 		let model: string | undefined;
@@ -1105,7 +1051,6 @@ export default function (pi: ExtensionAPI) {
 			maxErrorStreak: args.max_error_streak,
 			timedOut: false,
 			startedAt: nowMs(),
-			baseCommit: launch?.base,
 			routeDecision: autoMeta?.routeResult.decision,
 			routeMode: autoMeta?.routeResult.mode,
 			routeReason: autoMeta?.routeResult.reason,
@@ -1130,7 +1075,7 @@ export default function (pi: ExtensionAPI) {
 		(async () => {
 			await semaphore.acquire();
 			try {
-				if (sessionShuttingDown || record.status === "aborted" || launch?.signal?.aborted) {
+				if (sessionShuttingDown || record.status === "aborted") {
 					record.status = "aborted";
 					record.endedAt = nowMs();
 					persistAgent(record);
@@ -1165,12 +1110,10 @@ export default function (pi: ExtensionAPI) {
 					// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
 					const {
 						PI_GUARDIAN_LOADED: _drop,
-						PI_PORTFOLIO_PROGRESS_FILE: _progress,
 						PI_WRAPPER_HOPS: _hops,
 						...inheritedEnv
 					} = process.env;
 					void _drop;
-					void _progress;
 					void _hops;
 					const invocation = childPiInvocation(argv);
 					const child = spawnProc(invocation.command, invocation.args, {
@@ -1186,7 +1129,6 @@ export default function (pi: ExtensionAPI) {
 							PI_GUARDIAN_AGENT_ID: id,
 							PI_GUARDIAN_RUN_DIR: runDir(rid),
 							PI_GUARDIAN_AGENT_DIR: ad,
-							...(launch ? { PI_PORTFOLIO_PROGRESS_FILE: join(ad, "portfolio-progress.json") } : {}),
 							...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
 							// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
 							// Python supervisor.
@@ -1615,13 +1557,6 @@ export default function (pi: ExtensionAPI) {
 						});
 					}
 				}
-				if (launch && currentStatus === "done" && exitCode === 0) {
-					const head = await portfolioCommit(record.cwd);
-					const branch = (await git(["symbolic-ref", "--quiet", "HEAD"], record.cwd)).stdout.trim();
-					if (branch !== `refs/heads/fleet-mode/${rid}/${id}`) throw new Error("Portfolio worker did not deliver on its assigned fleet branch");
-					await verifyPortfolioDiff(record.cwd, launch.base, head, launch.claims);
-					record.deliveredCommit = head;
-				}
 				record.endedAt = nowMs();
 				persistAgent(record);
 				await cleanupEphemeralWorktree(record);
@@ -1640,7 +1575,6 @@ export default function (pi: ExtensionAPI) {
 				semaphore.release();
 				liveAgent.settled = true;
 				completeFn(record);
-				wakePortfolio();
 			}
 		})();
 
@@ -1820,14 +1754,7 @@ export default function (pi: ExtensionAPI) {
 		prepareArguments: (args: unknown) => normalizeSpawnArgs(args) as never,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			try {
-				if (portfolio) throw new Error("Use portfolio_dispatch while orchestration is open");
-				startingUnmanaged += 1;
-				let rec: AgentRecord;
-				try {
-					rec = await spawnAgent(ctx, params as SpawnArgs);
-				} finally {
-					startingUnmanaged -= 1;
-				}
+				const rec = await spawnAgent(ctx, params as SpawnArgs);
 				return {
 					content: [
 						{
@@ -1905,25 +1832,6 @@ export default function (pi: ExtensionAPI) {
 				timeoutPromise,
 			]);
 
-			const current = portfolio;
-			if (current && !sessionShuttingDown) {
-				const revision = current.state.design.revision;
-				const before = current.state;
-				for (const target of targets) {
-					if (!target.settled) continue;
-					const { record } = target;
-					const item = current.agents.get(record.id);
-					if (!item || current.state.milestones.get(item)?.state !== "active") continue;
-					const report = progressFor(record);
-					const failure = record.worktreeCleanupError ?? record.errorMessage
-						?? (report?.state === "blocked" ? `worker reported blocked: ${report.message}` : undefined);
-					current.state = recordMilestone(current.state, revision, item, {
-						state: record.status === "done" && record.deliveredCommit && !failure ? "collected" : "blocked",
-						evidence: `subagent ${record.id}: ${failure ?? record.deliveredCommit ?? `${record.status} (exit code ${target.exitCode ?? "unknown"})`}`,
-					});
-				}
-				if (before !== current.state) savePortfolio(current);
-			}
 			const records = targets.map((a) => a.record);
 			const now = nowMs();
 			const lines = [
@@ -1932,7 +1840,7 @@ export default function (pi: ExtensionAPI) {
 				...records.map((r) =>
 					`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ${(r.stopReason ?? "").padEnd(8)} ${formatMetricsSummary(r, now)}${
 						r.errorMessage ? `  err: ${r.errorMessage.slice(0, 80)}` : ""
-					}${r.deliveredCommit ? `  delivery=${r.deliveredCommit}` : ""}${r.worktreeCleanedAt ? "  worktree=cleaned" : ""}${
+					}${r.worktreeCleanedAt ? "  worktree=cleaned" : ""}${
 						r.worktreeCleanupError ? `  WORKTREE_CLEANUP_REQUIRED: ${r.worktreeCleanupError}` : ""
 					}`,
 				),
@@ -1961,9 +1869,6 @@ export default function (pi: ExtensionAPI) {
 						costUsd: r.costUsd,
 						errorMessage: r.errorMessage,
 						resultText: r.resultText,
-						baseCommit: r.baseCommit,
-						deliveredCommit: r.deliveredCommit,
-						progress: progressFor(r),
 						worktreeCleanedAt: r.worktreeCleanedAt,
 						worktreeCleanupError: r.worktreeCleanupError,
 					})),
@@ -1983,8 +1888,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			const filter = (params as { status_filter?: AgentStatus }).status_filter;
 			const all = Array.from(live.values()).map((a) => a.record);
-			const filtered = (filter ? all.filter((r) => r.status === filter) : all)
-				.map((record) => ({ ...record, progress: progressFor(record) }));
+			const filtered = filter ? all.filter((r) => r.status === filter) : all;
 			const now = nowMs();
 			const lines =
 				filtered.length === 0
@@ -1992,7 +1896,7 @@ export default function (pi: ExtensionAPI) {
 					: filtered.map(
 							(r) =>
 								`  ${r.id.padEnd(12)} ${r.status.padEnd(10)} ` +
-								`${formatMetricsSummary(r, now).padEnd(32)} ${r.cwd}${r.progress ? ` [worker reports ${r.progress.state}]` : ""}`,
+								`${formatMetricsSummary(r, now).padEnd(32)} ${r.cwd}`,
 					);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
@@ -2048,300 +1952,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// ─── Opt-in portfolio orchestration ──────────────────────────────────────
-
-	const progressFor = (record: AgentRecord) => portfolio?.agents.has(record.id)
-		? readPortfolioProgress(join(agentDir(record.runId, record.id), "portfolio-progress.json")) : undefined;
-
-	const portfolioStatus = (withReportText = false) => {
-		if (!portfolio) return "No portfolio open.";
-		const { design, milestones } = portfolio.state;
-		const agentsByItem = new Map([...portfolio.agents].map(([agent, item]) => [item, agent]));
-		return [`Portfolio revision ${design.revision} open (capacity ${design.capacity})`,
-			portfolio.evidence ? `Acceptance recorded at ${portfolio.evidence.commit}; close checks for staleness.` : "Acceptance not recorded.",
-			continuation ? `Continuation: ${continuation.remaining} turns left.` : "Continuation: off.",
-			...design.items.map(({ id, component, needs }) => {
-				const milestone = milestones.get(id);
-				const pending = needs.filter((need) => milestones.get(need)?.state !== "verified");
-				const agent = agentsByItem.get(id);
-				const record = agent ? live.get(agent) : undefined;
-				const progress = record ? progressFor(record.record) : undefined;
-				const report = progress ? `; worker reports ${progress.state}${withReportText ? `: ${progress.message.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}` : ""}` : "";
-				const worker = record ? ` [${agent}: ${record.record.status}${record.settled ? ", settled" : ""}${report}]` : "";
-				return `${id} (${component}): ${milestone?.state ?? (pending.length ? `waiting for ${pending.join(", ")}` : "ready")}${worker}`;
-			}),
-		].join("\n");
-	};
-
-	pi.registerTool({
-		name: portfolioTool,
-		label: "dispatch portfolio work",
-		description: "Atomically admit a wave against the current design. Choose a task-appropriate model (and optional thinking level) for every item in model_overrides without changing pinned assignments. Collect with subagent_wait. Only available in an open portfolio.",
-		defaultActive: false,
-		parameters: Type.Object({
-			revision: Type.Integer({ minimum: 1 }),
-			item_ids: Type.Array(Type.String({ maxLength: 64 }), { minItems: 1, maxItems: 64 }),
-			model_overrides: Type.Array(Type.Object({
-				id: Type.String({ maxLength: 64 }),
-				model: Type.String({
-					minLength: 1,
-					maxLength: 512,
-					description:
-						"Bare model ID on session provider, provider/id, or \"auto\" (calibrated Bayesian IRT task router). " +
-						"Codex: gpt-6.2-sol (medium core, low routine/explorer), gpt-6-luna (awaiter/non-code), gpt-6.2-astra (hardest). " +
-						"Anthropic: claude-opus-5-5 (medium core), claude-sonnet-5-5 (low/medium routine/explorer), claude-haiku-5-5 (low awaiter), claude-fable-5-2 (hardest).",
-				}),
-				thinking: Type.Optional(StringEnum(SUBAGENT_THINKING_LEVELS, {
-					description: "Optional thinking level for this item. Omit to use the item's role default (explorer: low, worker: medium).",
-				})),
-				verify_cmd: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
-				budget_usd: Type.Optional(Type.Number({ minimum: 0.001, maximum: 1000 })),
-				max_turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
-				max_error_streak: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-				fallback_on_abstain: Type.Optional(Type.Boolean()),
-			}, { additionalProperties: false }), { minItems: 1, maxItems: 64 }),
-		}, { additionalProperties: false }),
-		async execute(_id, args, signal, _update, ctx) {
-			const current = portfolio;
-			if (!current || sessionShuttingDown) throw new Error("No active portfolio");
-			if (!pi.getActiveTools().includes("subagent_spawn")) throw new Error("Dispatch requires subagent_spawn to be enabled");
-			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
-			type PortfolioModelOverride = {
-				id: string;
-				model: string;
-				thinking?: SubagentThinkingLevel;
-				verify_cmd?: string;
-				budget_usd?: number;
-				max_turns?: number;
-				max_error_streak?: number;
-				fallback_on_abstain?: boolean;
-			};
-			const { revision, item_ids, model_overrides = [] } = args as {
-				revision: number; item_ids: string[]; model_overrides?: PortfolioModelOverride[];
-			};
-			const overrides = new Map<string, PortfolioModelOverride>();
-			for (const entry of model_overrides) {
-				if (!item_ids.includes(entry.id)) throw new Error(`Model override is outside the wave: ${entry.id}`);
-				if (overrides.has(entry.id)) throw new Error(`Duplicate model override for ${entry.id}`);
-				if (!entry.model.trim()) throw new Error(`Blank model override for ${entry.id}`);
-				overrides.set(entry.id, { ...entry, model: entry.model.trim() });
-			}
-			const admitted = dispatch(current.state, revision, item_ids);
-			for (const id of item_ids) {
-				if (!overrides.has(id)) throw new Error(`Choose a model explicitly for portfolio item ${id}`);
-			}
-			const briefs = item_ids.map((id) => {
-				const item = admitted.design.items.find((candidate) => candidate.id === id)!;
-				if (!item.assignment) throw new Error(`Missing pinned assignment for ${id}; revise the design before dispatch`);
-				const { deliverable, fixed, provisional, acceptance } = item.assignment;
-				const lines = [
-					`Portfolio revision ${revision}; item ${id}; component ${item.component}.`,
-					`Deliverable: ${deliverable}`,
-					`Write claims: ${item.writes.join(", ") || "none (read-only)"}.`,
-					...fixed.map((value) => `Fixed: ${value}`),
-					...provisional.map((value) => `Provisional: ${value}`),
-					...acceptance.map((value) => `Acceptance: ${value}`),
-					"Use portfolio_report for meaningful progress and blockers. A report does not settle your worker. Commit within the stated claims on your assigned branch.",
-				];
-				const instruction = lines.join("\n");
-				if (instruction.length > 12_000) throw new Error(`Pinned assignment for ${id} is too long to launch`);
-				return { item, instruction };
-			});
-			const sequence = ++portfolioSequence;
-			savePortfolio({ ...current, state: admitted, evidence: undefined });
-			current.state = admitted;
-			current.evidence = undefined;
-			let parentRef: string | undefined;
-			let preflightError: string | undefined;
-			try {
-				// This wave shares one committed baseline. Verify and commit prerequisite
-				// work before admitting dependent items in the next wave.
-				parentRef = (await git(["rev-parse", "--verify", "HEAD"], current.cwd)).stdout.trim();
-			} catch (error) {
-				preflightError = error instanceof Error ? error.message : String(error);
-			}
-			const results: { item: string; agent?: string; error?: string }[] = [];
-			for (const { item, instruction } of briefs) {
-				const id = item.id;
-				try {
-					if (!parentRef) throw new Error(preflightError ?? "Could not resolve worker baseline");
-					if (sessionShuttingDown || signal?.aborted) throw new Error("Dispatch cancelled before launch");
-					const agentId = `portfolio-${portfolioGeneration}-${sequence}-${id}`;
-					const ov = overrides.get(id)!;
-					const record = await spawnAgent(ctx, {
-						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
-						model: ov.model,
-						thinking: ov.thinking,
-						verify_cmd: ov.verify_cmd,
-						budget_usd: ov.budget_usd,
-						max_turns: ov.max_turns,
-						max_error_streak: ov.max_error_streak,
-						fallback_on_abstain: ov.fallback_on_abstain,
-						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
-						instruction: `${instruction}\nPinned Git base: ${parentRef}`,
-					}, { cwd: current.cwd, signal, base: parentRef, claims: item.writes });
-					current.agents.set(record.id, id);
-					results.push({ item: id, agent: record.id });
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					current.state = recordMilestone(current.state, revision, id, { state: "blocked", evidence: message || "Launch failed" });
-					results.push({ item: id, error: message });
-				}
-			}
-			if (!sessionShuttingDown) savePortfolio(current);
-			return { content: [{ type: "text", text: JSON.stringify(results) }], details: { results } };
-		},
-	});
-
-	pi.registerCommand("portfolio", {
-		description: "Opt-in orchestration: start <design.json>, status, advance <turns>, pause, revise <path> [--changed id,id], verify <item> <evidence>, retry <item> reconciled, accept, close, abandon",
-		async handler(raw, ctx) {
-			const [action, ...args] = raw.trim().split(/\s+/);
-			try {
-				if (!action || action === "status") {
-					ctx.ui.notify(portfolioStatus(true), "info");
-					return;
-				}
-				if (action === "start") {
-					if (portfolio || startingUnmanaged || [...live.values()].some((agent) => !agent.settled)) {
-						throw new Error("Close the existing portfolio and settle ordinary subagents before starting");
-					}
-					const path = raw.trim().slice(action.length).trim();
-					if (!path) throw new Error("Usage: /portfolio start <design.json>");
-					const state = createPortfolio(loadPortfolioDesign(resolve(ctx.cwd, path)));
-					if (!state.design.items.length) throw new Error("Portfolio must contain work items");
-					if (state.design.capacity > currentCap) throw new Error(`Portfolio capacity exceeds the session cap (${currentCap})`);
-					const activeTools = pi.getActiveTools();
-					if (!activeTools.includes("subagent_spawn") || !activeTools.includes("subagent_wait")) {
-						throw new Error("Enable subagent_spawn and subagent_wait before opening a portfolio");
-					}
-					pi.setActiveTools([...new Set([...activeTools, portfolioTool])]);
-					if (!pi.getActiveTools().includes(portfolioTool)) {
-						throw new Error("Portfolio dispatch is excluded by this session's tool configuration");
-					}
-					const opened = { state, agents: new Map<string, string>(), cwd: ctx.cwd };
-					try { savePortfolio(opened); } catch (error) {
-						pi.setActiveTools(activeTools);
-						throw error;
-					}
-					portfolio = opened;
-					if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${state.design.revision} open`);
-					ctx.ui.notify(portfolioStatus(), "info");
-					return;
-				}
-				if (!portfolio) throw new Error("No portfolio open");
-				const current = portfolio;
-				const { state } = current;
-				const revision = state.design.revision;
-				switch (action) {
-					case "advance": {
-						const turns = Number(args[0]);
-						if (args.length !== 1 || !Number.isInteger(turns) || turns < 1 || turns > MAX_PORTFOLIO_TURNS) {
-							throw new Error(`Usage: /portfolio advance <1-${MAX_PORTFOLIO_TURNS}>`);
-						}
-						continuation = { remaining: turns, seen: new Set(), ctx };
-						ctx.ui.notify(`Portfolio continuation armed for at most ${turns} turns.`, "info");
-						wakePortfolio();
-						return;
-					}
-					case "pause":
-						continuation = undefined;
-						ctx.ui.notify("Portfolio continuation paused; existing workers are unchanged.", "info");
-						return;
-					case "revise": {
-						const tail = raw.trim().slice(action.length).trim();
-						const [path, explicitlyChanged, ...extra] = tail.split(/\s+--changed\s+/);
-						if (!path || extra.length) throw new Error("Usage: /portfolio revise <design.json> [--changed id,id]");
-						const design = loadPortfolioDesign(resolve(current.cwd, path));
-						if (!design.items.length) throw new Error("Portfolio must contain work items");
-						if (design.capacity > currentCap) throw new Error(`Portfolio capacity exceeds the session cap (${currentCap})`);
-						const revised = revisePortfolio(state, design, explicitlyChanged?.split(",").map((id) => id.trim()) ?? []);
-						savePortfolio({ ...current, state: revised, evidence: undefined });
-						current.state = revised;
-						current.evidence = undefined;
-						current.agents.clear();
-						continuation = undefined;
-						if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${revised.design.revision} open`);
-						ctx.ui.notify(portfolioStatus(), "info");
-						return;
-					}
-					case "verify": {
-						const verified = recordMilestone(state, revision, args[0], { state: "verified", evidence: args.slice(1).join(" ") });
-						savePortfolio({ ...current, state: verified, evidence: undefined });
-						current.state = verified;
-						current.evidence = undefined;
-						ctx.ui.notify(portfolioStatus(), "info");
-						wakePortfolio();
-						return;
-					}
-					case "retry": {
-						if (args.length !== 2 || args[1] !== "reconciled") {
-							throw new Error("Inspect the old worker, branch, and worktree before /portfolio retry <item> reconciled");
-						}
-						const stateAfterRetry = retryBlocked(state, revision, args[0]);
-						savePortfolio({ ...current, state: stateAfterRetry, evidence: undefined });
-						current.state = stateAfterRetry;
-						current.evidence = undefined;
-						for (const [agent, item] of current.agents) if (item === args[0]) current.agents.delete(agent);
-						ctx.ui.notify(portfolioStatus(), "info");
-						wakePortfolio();
-						return;
-					}
-					case "accept": {
-						assertClosable(state, revision);
-						const check = state.design.acceptance;
-						if (!check) throw new Error("This design must declare an acceptance script");
-						if (current.evidence) {
-							savePortfolio({ ...current, evidence: undefined });
-							current.evidence = undefined;
-						}
-						const evidence = await runPortfolioAcceptance(current.cwd, revision, check);
-						if (sessionShuttingDown || portfolio !== current || current.state !== state) return;
-						savePortfolio({ ...current, evidence });
-						current.evidence = evidence;
-						ctx.ui.notify(`Acceptance passed: ${evidence.check} at ${evidence.commit}`, "info");
-						return;
-					}
-					case "close": {
-						assertClosable(state, revision);
-						const evidence = current.evidence;
-						if (!evidence || evidence.revision !== revision || evidence.check !== state.design.acceptance) {
-							throw new Error("Run /portfolio accept before closing");
-						}
-						const commit = await portfolioCommit(current.cwd);
-						if (sessionShuttingDown || portfolio !== current || current.state !== state || current.evidence !== evidence) return;
-						if (commit !== evidence.commit) throw new Error("Acceptance is stale; run /portfolio accept again");
-						break;
-					}
-					case "abandon":
-						if ([...state.milestones.values()].some((item) => item.state === "active")) {
-							throw new Error("Cancel or collect active work before abandoning");
-						}
-						break;
-					default:
-						throw new Error("Usage: /portfolio start|status|advance|pause|revise|verify|retry|accept|close|abandon");
-				}
-				pi.appendEntry("portfolio/outcome", { revision, outcome: action, milestones: [...state.milestones], evidence: current.evidence });
-				pi.setActiveTools(pi.getActiveTools().filter((name) => name !== portfolioTool));
-				portfolio = undefined;
-				continuation = undefined;
-				if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, undefined);
-				ctx.ui.notify(`Portfolio revision ${revision} ${action === "close" ? "verified and closed" : "abandoned without verification"}.`, "info");
-			} catch (error) {
-				if (!sessionShuttingDown) ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
-			}
-		},
-	});
-
-	// ─── Slash command: /fleet ─────────────────────────────────────────────
+	// ─── Slash command: /subagents ─────────────────────────────────────────
 
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
 		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nPrefer passing model "auto" (ideally with verify_cmd and runaway caps like budget_usd / max_turns / max_error_streak) to invoke the calibrated Bayesian IRT task router with automatic provider auth + content-policy failover and verified cascades — or choose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available; never spend Opus/Astra on read-only explorer recon). Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants; claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. On Anthropic, use claude-opus-5-5 with thinking "medium" for core/complex implementation and review, claude-sonnet-5-5 with thinking "low" for explorer lookups and well-specified routine modules (or "medium" for standard work), claude-haiku-5-5 with thinking "low" for non-code/mechanical tasks (awaiter, polling, log triage), and reserve claude-fable-5-2 ("medium"/"high") for the hardest open-ended frontier problems. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
-		if (portfolio) {
-			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
-		}
 	});
 
 	pi.registerCommand("subagents", {
@@ -2502,14 +2118,8 @@ export default function (pi: ExtensionAPI) {
 				}
 				const manifestPath = isAbsolute(tail) ? tail : resolve(ctx.cwd, tail);
 				try {
-					if (portfolio) throw new Error("Use portfolio_dispatch while orchestration is open");
-					startingUnmanaged += 1;
-					try {
-						const n = await fireManifest(ctx, manifestPath);
-						if (!sessionShuttingDown) ctx.ui.notify(`Fired ${n} sub-agent(s) from ${manifestPath}`, "info");
-					} finally {
-						startingUnmanaged -= 1;
-					}
+					const n = await fireManifest(ctx, manifestPath);
+					if (!sessionShuttingDown) ctx.ui.notify(`Fired ${n} sub-agent(s) from ${manifestPath}`, "info");
 				} catch (err) {
 					if (!sessionShuttingDown) ctx.ui.notify(
 						`Manifest fire failed: ${err instanceof Error ? err.message : err}`,
@@ -2526,10 +2136,6 @@ export default function (pi: ExtensionAPI) {
 						`Invalid concurrency cap. Use an integer in [1, ${MAX_MAX_CONCURRENCY}].`,
 						"warning",
 					);
-					return;
-				}
-				if (portfolio && n < portfolio.state.design.capacity) {
-					ctx.ui.notify("Cap cannot go below the open portfolio's capacity", "warning");
 					return;
 				}
 				currentCap = n;
@@ -2710,28 +2316,6 @@ export default function (pi: ExtensionAPI) {
 				},
 			);
 		}
-		const entry = [...ctx.sessionManager.getBranch()].reverse().find((candidate) =>
-			candidate.type === "custom" && (candidate.customType === "portfolio/checkpoint" || candidate.customType === "portfolio/outcome"),
-		);
-		if (entry?.type !== "custom" || entry.customType !== "portfolio/checkpoint") return;
-		try {
-			const restored = restorePortfolioCheckpoint(entry.data);
-			if (resolve(restored.cwd) !== resolve(ctx.cwd)) throw new Error("Checkpoint belongs to another checkout");
-			if (restored.state.design.capacity > currentCap) throw new Error("Checkpoint exceeds the session capacity");
-			const activeTools = pi.getActiveTools();
-			if (!activeTools.includes("subagent_spawn") || !activeTools.includes("subagent_wait")) {
-				throw new Error("Enable subagent_spawn and subagent_wait to restore this portfolio");
-			}
-			pi.setActiveTools([...new Set([...activeTools, portfolioTool])]);
-			if (!pi.getActiveTools().includes(portfolioTool)) throw new Error("Portfolio dispatch is excluded by this session's tool configuration");
-			portfolio = { ...restored, agents: new Map() };
-			if (ctx.hasUI) {
-				ctx.ui.setStatus(portfolioStatusKey, `Portfolio r${restored.state.design.revision} restored`);
-				ctx.ui.notify("Portfolio restored. Interrupted workers are blocked; no worker process was resumed.", "info");
-			}
-		} catch (error) {
-			if (ctx.hasUI) ctx.ui.notify(`Portfolio not restored: ${error instanceof Error ? error.message : String(error)}`, "warning");
-		}
 	});
 
 	pi.on("turn_end", async () => {
@@ -2776,32 +2360,11 @@ export default function (pi: ExtensionAPI) {
 		refreshFooter(ctx);
 	});
 
-	pi.on("agent_settled", async (event, ctx) => {
-		if (event.aborted) continuation = undefined;
-		if (!continuation) return;
-		continuation.ctx = ctx;
-		wakePortfolio();
-	});
-
-	pi.on("session_shutdown", async (event, ctx) => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		sessionShuttingDown = true;
-		continuation = undefined;
-		if (portfolioControl.__piPausePortfolioContinuation === disarmPortfolio) delete portfolioControl.__piPausePortfolioContinuation;
 		// The worker message and the OS process need not finish at the same time.
 		for (const agent of live.values()) {
 			try { cancelAgent(agent); } catch { /* shutdown cancellation is best effort */ }
-		}
-		if (portfolio) {
-			const { design, milestones } = portfolio.state;
-			pi.setActiveTools(pi.getActiveTools().filter((name) => name !== portfolioTool));
-			pi.appendEntry("portfolio/interrupted", {
-				revision: design.revision,
-				reason: event.reason,
-				agents: [...portfolio.agents],
-				unverified: design.items.filter(({ id }) => milestones.get(id)?.state !== "verified").map(({ id }) => id),
-			});
-			portfolio = undefined;
-			if (ctx.hasUI) ctx.ui.setStatus(portfolioStatusKey, undefined);
 		}
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 	});

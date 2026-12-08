@@ -75,8 +75,7 @@ Optional:
   Reuse the session model when it fits or there is no better choice. Use a bare
   ID on the active provider, or `provider/model` for a deliberate, authorized
   provider switch with a concrete benefit.
-  In a portfolio wave, use `model_overrides: [{id, model, thinking?}]` with one
-  explicit model per item. `pi --list-models` shows catalog availability and
+  `pi --list-models` shows catalog availability and
   capabilities such as context size and thinking support; it does not rank coding
   quality or cost.
 - `thinking` — optional child thinking level (`off | minimal | low | medium | high | xhigh | max`).

@@ -256,7 +256,6 @@ console.log("\n=== child runtime limits are opt-in ===");
 			child.id = options.env.PI_GUARDIAN_AGENT_ID;
 			child.argv = argv;
 			child.cwd = options.cwd;
-			child.progressPath = options.env.PI_PORTFOLIO_PROGRESS_FILE;
 			child.stdout = new EventEmitter();
 			child.stdout.setEncoding = () => {};
 			child.signals = [];
@@ -275,22 +274,18 @@ console.log("\n=== child runtime limits are opt-in ===");
 		const lifecycle = new Map();
 		const localCommands = new Map();
 		let activeTools = ["subagent_spawn", "subagent_wait"];
-		const portfolioEntries = [];
-		const wakeMessages = [];
-		let idle = true;
-		let pendingMessages = false;
 		const mockApi = {
 			on: (event, handler) => lifecycle.set(event, handler),
 			registerCommand: (name, command) => localCommands.set(name, command),
 			registerTool: (tool) => deadlineTools.set(tool.name, tool),
 			getActiveTools: () => activeTools,
 			setActiveTools: (tools) => { activeTools = tools; },
-			appendEntry: (customType, data) => portfolioEntries.push({ type: "custom", customType, data }),
-			sendMessage: (message, options) => wakeMessages.push({ message, options }),
+			appendEntry: () => {},
+			sendMessage: () => {},
 		};
 		deadlineModule.default(mockApi);
 		let stale = false;
-		const ctx = { ...ctxFor(), cwd: home, isIdle: () => idle, hasPendingMessages: () => pendingMessages, get hasUI() {
+		const ctx = { ...ctxFor(), cwd: home, get hasUI() {
 			assert.ok(!stale, "old context accessed after reload");
 			return true;
 		} };
@@ -401,160 +396,6 @@ console.log("\n=== child runtime limits are opt-in ===");
 		await setCap(1);
 		ok("rolling wait returns on the first settled worker, not a wave barrier", true);
 
-		console.log("\n=== opt-in portfolio launches and reconciles work ===");
-		const portfolioCommand = (input) => localCommands.get("portfolio").handler(input, ctx);
-		const plan = { revision: 1, capacity: 1, acceptance: "accept.mjs", components: [{ id: "product" }], items: [
-			{ id: "source", component: "product", writes: ["source.txt"], needs: [], assignment: { deliverable: "Create source.txt", fixed: ["Only write source.txt"], provisional: [], acceptance: ["Commit source.txt"] } },
-			{ id: "integrate", component: "product", writes: [], needs: ["source"], assignment: { deliverable: "Inspect the fixture", fixed: [], provisional: [], acceptance: ["Report the result without edits"] } },
-		] };
-		writeFileSync(join(home, "my design.json"), JSON.stringify(plan));
-		const wave = (id) => execute("portfolio_dispatch", { revision: 1, item_ids: [id], model_overrides: [{ id, model: "session-model" }] });
-		assert.equal(deadlineTools.get("portfolio_dispatch").defaultActive, false);
-		const legacyPlan = structuredClone(plan);
-		delete legacyPlan.items[0].assignment;
-		writeFileSync(join(home, "legacy design.json"), JSON.stringify(legacyPlan));
-		await portfolioCommand("start legacy design.json");
-		await assert.rejects(wave("source"), /Missing pinned assignment/);
-		await portfolioCommand("abandon"); // Would fail if the rejected wave held a lease.
-		assert.match(ctx.notifications.at(-1).message, /abandoned without verification/);
-		rmSync(join(home, "legacy design.json"));
-		await portfolioCommand("start my design.json");
-		assert.ok(activeTools.includes("portfolio_dispatch"));
-		await assert.rejects(wave("integrate"), /Unverified prerequisite: source/);
-		assert.ok((await execute("subagent_spawn", { id: "bypass", instruction: "Test only" })).isError);
-		await portfolioCommand("close");
-		assert.match(ctx.notifications.at(-1).message, /Unverified item/);
-		const failed = await wave("source");
-		assert.match(failed.details.results[0].error, /git rev-parse/);
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
-		await portfolioCommand("abandon");
-		assert.ok(!activeTools.includes("portfolio_dispatch"));
-
-		const git = (...args) => {
-			const result = spawnSync("git", args, { cwd: home, encoding: "utf8", timeout: 10_000 });
-			assert.equal(result.status, 0, result.stderr);
-		};
-		git("init", "-q");
-		writeFileSync(join(home, ".gitignore"), "/fleet/\n/.pi/\n");
-		writeFileSync(join(home, "accept.mjs"), "console.log('fixture passes');\n");
-		git("add", ".gitignore", "accept.mjs", "my design.json");
-		const commit = (name) => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", name, "--allow-empty");
-		commit("fixture");
-		await portfolioCommand("start my design.json");
-		pendingMessages = true;
-		await portfolioCommand("advance 2");
-		assert.equal(wakeMessages.length, 0, "pending user input takes precedence");
-		pendingMessages = false;
-		await lifecycle.get("agent_settled")({ aborted: false }, ctx);
-		assert.equal(wakeMessages.length, 1);
-		assert.equal(wakeMessages[0].message.customType, "portfolio/continue");
-		assert.deepEqual(wakeMessages[0].options, { triggerTurn: true, deliverAs: "followUp" });
-		await lifecycle.get("agent_settled")({ aborted: false }, ctx);
-		assert.equal(wakeMessages.length, 1, "unchanged frontier must not loop");
-		for (const item of ["source", "integrate"]) {
-			const result = await wave(item);
-			const agent = result.details.results[0].agent;
-			assert.ok(agent, JSON.stringify(result.details));
-			const child = children.find((candidate) => candidate.id === agent);
-			assert.match(child.argv.at(-1), /Deliverable: /);
-			assert.match(child.argv.at(-1), /Pinned Git base: [a-f0-9]{40,64}/);
-			await portfolioCommand(`verify ${item} premature`);
-			assert.match(ctx.notifications.at(-1).message, /Invalid milestone/);
-			await finish(agent);
-			if (item === "source") {
-				assert.equal(wakeMessages.length, 2, "late worker settlement must wake an idle parent");
-				assert.ok(wakeMessages[1].message.content.includes(agent));
-			}
-			await portfolioCommand(`verify ${item} local fixture passed`);
-			assert.match(ctx.notifications.at(-1).message, new RegExp(`${item} \\(product\\): verified`));
-		}
-		assert.equal(wakeMessages.length, 2, "new progress cannot exceed the armed budget");
-		await portfolioCommand("advance 2");
-		assert.equal(wakeMessages.length, 2, "no new work means no wake");
-		await lifecycle.get("agent_settled")({ aborted: true }, ctx);
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /Continuation: off/);
-		await portfolioCommand("close");
-		assert.match(ctx.notifications.at(-1).message, /Run \/portfolio accept/);
-		await portfolioCommand("accept");
-		assert.match(ctx.notifications.at(-1).message, /Acceptance passed/);
-		await lifecycle.get("session_shutdown")({ reason: "reload" }, ctx);
-		deadlineModule.default(mockApi);
-		const reloadContext = { ...ctx, sessionManager: { ...ctx.sessionManager, getBranch: () => portfolioEntries } };
-		await lifecycle.get("session_start")({ reason: "reload" }, reloadContext);
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /Acceptance recorded at/);
-		commit("different snapshot");
-		await portfolioCommand("close");
-		assert.match(ctx.notifications.at(-1).message, /Acceptance is stale/);
-		await portfolioCommand("accept");
-		assert.match(ctx.notifications.at(-1).message, /Acceptance passed/);
-		await portfolioCommand("close");
-		assert.match(ctx.notifications.at(-1).message, /verified and closed/);
-		assert.ok(!activeTools.includes("portfolio_dispatch"));
-		ok("launch failure blocks only its lease; actual worktrees collect and require explicit verification", true);
-		ok("bounded continuation yields to input, wakes for real progress, and honors interruption", true);
-
-		await portfolioCommand("start my design.json");
-		const cancellable = (await wave("source")).details.results[0].agent;
-		assert.ok(cancellable);
-		await execute("subagent_close", { agent_ids: [cancellable] });
-		const cancelled = await execute("subagent_wait", { agent_ids: [cancellable] });
-		assert.equal(cancelled.details.agents[0].status, "aborted");
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
-		const revision2 = { ...plan, revision: 2 };
-		writeFileSync(join(home, "revision two.json"), JSON.stringify(revision2));
-		await portfolioCommand("revise revision two.json --changed source");
-		assert.match(ctx.notifications.at(-1).message, /revision 2 open/);
-		assert.match(ctx.notifications.at(-1).message, /source \(product\): ready/);
-		await assert.rejects(wave("source"), /Stale design revision/);
-		await portfolioCommand("abandon");
-		ok("cancelled workers stay blocked until an explicit retry or revised design", true);
-
-		await setCap(2);
-		const multiPlan = { ...plan, capacity: 2, items: [
-			...plan.items,
-			{ ...plan.items[0], id: "peer", writes: ["peer.txt"] },
-			{ ...plan.items[0], id: "overlap" },
-		] };
-		writeFileSync(join(home, "multi design.json"), JSON.stringify(multiPlan));
-		await portfolioCommand("start multi design.json");
-		const select = (item_ids, model_overrides) => execute("portfolio_dispatch", { revision: 1, item_ids, model_overrides });
-		await assert.rejects(select(["source", "peer"], [{ id: "source", model: "worker-model" }]), /Choose a model explicitly for portfolio item peer/);
-		await assert.rejects(select(["source"], [{ id: "peer", model: "worker-model" }]), /outside the wave/);
-		await assert.rejects(select(["source"], [{ id: "source", model: "one" }, { id: "source", model: "two" }]), /Duplicate model override/);
-		await assert.rejects(select(["source"], [{ id: "source", model: " " }]), /Blank model override/);
-		const a = (await select(["source"], [{ id: "source", model: "worker-model" }])).details.results[0].agent;
-		const reporting = children.find((candidate) => candidate.id === a);
-		assert.equal(reporting.argv[reporting.argv.indexOf("--provider") + 1], "session-provider");
-		assert.equal(reporting.argv[reporting.argv.indexOf("--model") + 1], "worker-model");
-		assert.match(reporting.argv.at(-1), /Deliverable: Create source\.txt/);
-		writeFileSync(reporting.progressPath, JSON.stringify({ state: "blocked", message: "fixture probe failed" }));
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /source .*active.*worker reports blocked: fixture probe failed/);
-		await assert.rejects(wave("overlap"), /Conflicting write claim/);
-		await assert.rejects(wave("integrate"), /Unverified prerequisite: source/);
-		const b = (await select(["peer"], [{ id: "peer", model: "other-provider/specialist" }])).details.results[0].agent;
-		const peer = children.find((candidate) => candidate.id === b);
-		assert.equal(peer.argv[peer.argv.indexOf("--provider") + 1], "other-provider");
-		assert.equal(peer.argv[peer.argv.indexOf("--model") + 1], "specialist");
-		commitDelivery(peer, "peer.txt");
-		await finish(b);
-		await portfolioCommand("verify peer fixture confirmed");
-		assert.match(ctx.notifications.at(-1).message, /peer \(product\): verified/);
-		commitDelivery(reporting, "off-scope.txt");
-		reporting.emit("exit", 0);
-		const rejected = await execute("subagent_wait", { agent_ids: [a] });
-		assert.equal(rejected.details.agents[0].status, "error");
-		assert.match(rejected.details.agents[0].errorMessage, /off-scope\.txt/);
-		assert.equal(rejected.details.agents[0].deliveredCommit, undefined);
-		await portfolioCommand("verify source invalid delivery");
-		assert.match(ctx.notifications.at(-1).message, /Invalid milestone/);
-		await portfolioCommand("abandon");
-		ok("live blocker retains claims, unrelated lane verifies, and off-scope commit cannot be collected", true);
-
 		console.log("\n=== reload with running and queued children ===");
 		await setCap(16);
 		const running = Array.from({ length: 16 }, (_, i) => `reloading-${i}`);
@@ -574,41 +415,8 @@ console.log("\n=== child runtime limits are opt-in ===");
 
 		stale = false;
 		deadlineModule.default(mockApi);
-		await portfolioCommand("start my design.json");
-		const reported = (await wave("source")).details.results[0].agent;
-		assert.ok(reported);
-		const reportingChild = children.findLast((child) => child.id === reported);
-		reportingChild.stdout.emit("data", JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", content: [] }] }) + "\n");
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /active.*done/);
-		const pendingWait = execute("subagent_wait", { agent_ids: [reported] });
-		const interrupted = lifecycle.get("session_shutdown")({ reason: "reload" }, ctx);
-		stale = true;
-		await interrupted;
-		assert.deepEqual(reportingChild.signals, ["SIGTERM"], "agent_end is not process exit");
-		assert.equal((await pendingWait).details.agents[0].status, "aborted");
-		assert.ok(!activeTools.includes("portfolio_dispatch"));
-		assert.equal(portfolioEntries.at(-1).customType, "portfolio/interrupted");
-		assert.deepEqual(portfolioEntries.at(-1).data.unverified, ["source", "integrate"]);
-		assert.deepEqual(portfolioEntries.at(-1).data.agents, [[reported, "source"]]);
-		stale = false;
-		deadlineModule.default(mockApi);
-		const countBeforeRestore = children.length;
-		await lifecycle.get("session_start")({ reason: "reload" }, { ...ctx, sessionManager: { ...ctx.sessionManager, getBranch: () => portfolioEntries } });
-		await portfolioCommand("status");
-		assert.match(ctx.notifications.at(-1).message, /source \(product\): blocked/);
-		assert.equal(children.length, countBeforeRestore, "reload must not launch workers");
-		assert.ok(activeTools.includes("portfolio_dispatch"));
-		await portfolioCommand("retry source reconciled");
-		assert.match(ctx.notifications.at(-1).message, /source \(product\): ready/);
-		const resumed = (await wave("source")).details.results[0].agent;
-		assert.ok(resumed);
-		assert.notEqual(resumed, reported);
-		await finish(resumed);
-		await portfolioCommand("abandon");
-		ok("reload restores the graph without old processes, and explicit retry uses a new lease", true);
 
-		console.log("\n=== role thinking defaults, portfolio thinking overrides, and telemetry ===");
+		console.log("\n=== role thinking defaults and wait/list telemetry ===");
 		const thinkingArg = (argv) => {
 			const idx = argv.indexOf("--thinking");
 			return idx >= 0 ? argv[idx + 1] : undefined;
@@ -644,28 +452,7 @@ console.log("\n=== child runtime limits are opt-in ===");
 		assert.equal(waited.details.agents[0].turns, 2);
 		assert.equal(waited.details.agents[0].toolCalls, 1);
 		assert.ok(Math.abs(waited.details.agents[0].costUsd - 0.249) < 1e-9);
-
-		// Portfolio wave: explicit thinking override on worker, role default on explorer.
-		await portfolioCommand("start my design.json");
-		const pSource = await execute("portfolio_dispatch", {
-			revision: 1,
-			item_ids: ["source"],
-			model_overrides: [{ id: "source", model: "gpt-6.2-sol", thinking: "low" }],
-		});
-		const pSourceId = pSource.details.results[0].agent;
-		assert.equal(thinkingArg(children.findLast((c) => c.id === pSourceId).argv), "low", "portfolio thinking override reaches child argv");
-		await finish(pSourceId);
-		await portfolioCommand("verify source ok");
-		const pInt = await execute("portfolio_dispatch", {
-			revision: 1,
-			item_ids: ["integrate"],
-			model_overrides: [{ id: "integrate", model: "gpt-6.2-sol" }],
-		});
-		const pIntId = pInt.details.results[0].agent;
-		assert.equal(thinkingArg(children.findLast((c) => c.id === pIntId).argv), "low", "portfolio read-only item inherits explorer low thinking");
-		await finish(pIntId);
-		await portfolioCommand("abandon");
-		ok("role thinking defaults, portfolio thinking overrides, and wait/list telemetry work end-to-end", true);
+		ok("role thinking defaults and wait/list telemetry work end-to-end", true);
 
 		console.log("\n=== live runaway kill switches (max_turns, budget_usd, max_error_streak) and /subagents route ===");
 		// max_turns: kills child immediately when turn 2 requests toolUse

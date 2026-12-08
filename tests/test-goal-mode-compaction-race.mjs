@@ -285,15 +285,11 @@ console.log("\n=== automatic stall, failed execution, and interrupt ===");
 {
 	const s = makeSession();
 	goalMode.default(s.pi);
-	let disarmed = 0;
-	globalThis.__piPausePortfolioContinuation = () => { disarmed += 1; };
-	try {
-		await s.emit("before_agent_start", { messageType: "user", prompt: "try fixture", systemPromptOptions: { sections: {} } });
-		await s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
-		await s.emit("agent_settled", { aborted: true });
-		await sleep(35);
-		ok("interrupt pauses goal and portfolio before another turn", s.branch.at(-1)?.data?.status === "paused" && disarmed === 1 && s.sent.length === 0);
-	} finally { delete globalThis.__piPausePortfolioContinuation; }
+	await s.emit("before_agent_start", { messageType: "user", prompt: "try fixture", systemPromptOptions: { sections: {} } });
+	await s.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+	await s.emit("agent_settled", { aborted: true });
+	await sleep(35);
+	ok("interrupt pauses goal before another turn", s.branch.at(-1)?.data?.status === "paused" && s.sent.length === 0);
 }
 
 console.log("\n=== late worker accounting across a goal replacement ===");

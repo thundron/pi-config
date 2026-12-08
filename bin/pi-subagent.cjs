@@ -324,12 +324,10 @@ async function runSingleChildInvocation({
 
   const {
     PI_GUARDIAN_LOADED: _dropLoaded,
-    PI_PORTFOLIO_PROGRESS_FILE: _dropProgress,
     PI_WRAPPER_HOPS: _dropHops,
     ...inheritedEnv
   } = process.env;
   void _dropLoaded;
-  void _dropProgress;
   void _dropHops;
 
   const wrapperPath = join(__dirname, "pi-wrapper.cjs");

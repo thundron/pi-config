@@ -33,6 +33,20 @@ const retired = [
 	"extensions/rollout-budget.README.md",
 	"extensions/side-conversation.ts",
 	"extensions/terminal-title.ts",
+	"extensions/compaction.README.md",
+	"extensions/context-diet.README.md",
+	"extensions/goal-mode.README.md",
+	"extensions/session-archive.README.md",
+	"extensions/subagents.README.md",
+	"extensions/tool-pairing-guard.README.md",
+	"extensions/lib/portfolio.ts",
+	"extensions/lib/portfolio-input.ts",
+	"extensions/lib/portfolio-acceptance.ts",
+	"extensions/lib/portfolio-recovery.ts",
+	"extensions/lib/portfolio-continuation.ts",
+	"extensions/lib/portfolio-revision.ts",
+	"extensions/lib/portfolio-progress.ts",
+	"extensions/lib/portfolio-diff.ts",
 	"skills/claude-code/SKILL.md",
 ];
 function install() {
@@ -41,7 +55,7 @@ function install() {
 	return result;
 }
 try {
-	mkdirSync(extensions, { recursive: true });
+	mkdirSync(join(extensions, "lib"), { recursive: true });
 	mkdirSync(join(home, ".pi/agent/skills/claude-code"), { recursive: true });
 	for (const rel of retired) symlinkSync(join(repo, "agent", rel), join(home, ".pi/agent", rel));
 	install();
@@ -52,6 +66,8 @@ try {
 	const installedSkill = join(home, ".pi", skill);
 	assert.equal(readlinkSync(installedSkill), resolve(repo, skill));
 	assert.equal(readFileSync(installedSkill, "utf8"), readFileSync(join(repo, skill), "utf8"));
+	const reviewer = "agent/skills/shape-contracts/review.py";
+	assert.equal(readlinkSync(join(home, ".pi", reviewer)), resolve(repo, reviewer));
 
 	// Real files and even dangling external symlinks belong to the user.
 	const real = join(extensions, "compaction-diet.ts");

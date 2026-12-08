@@ -650,7 +650,6 @@ export default function (pi: ExtensionAPI) {
 				appendStatus(pi, "blocked", { summary, origin: "automatic" });
 				refresh(ctx);
 				if (ctx.hasUI) ctx.ui.notify(`${summary}. Goal blocked; /goal resume to retry.`, "warning");
-				if (event.aborted) pausePortfolioContinuation();
 				return;
 			}
 		} else {
@@ -658,7 +657,6 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (event.aborted) {
 			autoContinueGeneration += 1;
-			pausePortfolioContinuation();
 			if (goal?.status === "active" && !postAgentCompactionInFlight && !compactionIntentActive()) {
 				appendStatus(pi, "paused", { summary: "Goal run interrupted", origin: "user" });
 				refresh(ctx);
@@ -976,7 +974,6 @@ export default function (pi: ExtensionAPI) {
 			if (status !== "complete" && status !== "blocked" && status !== "paused") throw new Error("Invalid goal status");
 			if (status === "paused") {
 				autoContinueGeneration += 1;
-				pausePortfolioContinuation();
 			}
 			appendStatus(pi, status, { summary: typeof summary === "string" ? summary : undefined, origin: "agent" });
 			refresh(ctx);
@@ -1015,7 +1012,6 @@ export default function (pi: ExtensionAPI) {
 
 			if (sub === "pause") {
 				autoContinueGeneration += 1;
-				pausePortfolioContinuation();
 				return setStatus(pi, ctx, "paused");
 			}
 			if (sub === "resume" || sub === "unpause") {
@@ -1218,10 +1214,6 @@ export default function (pi: ExtensionAPI) {
 		},
 		state: () => ({ autoContinueCount, budgetWrapUpSent, sawAgentSettled }),
 	};
-}
-
-function pausePortfolioContinuation(): void {
-	(globalThis as { __piPausePortfolioContinuation?: () => void }).__piPausePortfolioContinuation?.();
 }
 
 // ─── Append helpers ─────────────────────────────────────────────────────────

@@ -187,20 +187,10 @@ link "$HOME/.pi/agent/extensions/guardian.ts"            "agent/extensions/guard
 link "$HOME/.pi/agent/extensions/goal-mode.ts"            "agent/extensions/goal-mode.ts"
 link "$HOME/.pi/agent/extensions/lib/goal-stalls.ts"      "agent/extensions/lib/goal-stalls.ts"
 link "$HOME/.pi/agent/extensions/lib/goal-worker-usage.ts" "agent/extensions/lib/goal-worker-usage.ts"
-link "$HOME/.pi/agent/extensions/goal-mode.README.md"     "agent/extensions/goal-mode.README.md"
 link "$HOME/.pi/agent/extensions/subagents.ts"            "agent/extensions/subagents.ts"
 link "$HOME/.pi/agent/extensions/lib/multi-agent-mode.ts"  "agent/extensions/lib/multi-agent-mode.ts"
 link "$HOME/.pi/agent/extensions/lib/subagent-safety.ts"    "agent/extensions/lib/subagent-safety.ts"
 link "$HOME/.pi/agent/extensions/lib/subagent-router.ts"    "agent/extensions/lib/subagent-router.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio.ts"         "agent/extensions/lib/portfolio.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-input.ts"   "agent/extensions/lib/portfolio-input.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-acceptance.ts" "agent/extensions/lib/portfolio-acceptance.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-recovery.ts" "agent/extensions/lib/portfolio-recovery.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-continuation.ts" "agent/extensions/lib/portfolio-continuation.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-revision.ts" "agent/extensions/lib/portfolio-revision.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-progress.ts" "agent/extensions/lib/portfolio-progress.ts"
-link "$HOME/.pi/agent/extensions/lib/portfolio-diff.ts"     "agent/extensions/lib/portfolio-diff.ts"
-link "$HOME/.pi/agent/extensions/subagents.README.md"     "agent/extensions/subagents.README.md"
 link "$HOME/.pi/agent/extensions/background-procs.ts"     "agent/extensions/background-procs.ts"
 for retired in \
   compaction-diet \
@@ -220,21 +210,37 @@ for retired in \
   unlink_retired "$HOME/.pi/agent/extensions/$retired.ts" "agent/extensions/$retired.ts"
   unlink_retired "$HOME/.pi/agent/extensions/$retired.README.md" "agent/extensions/$retired.README.md"
 done
+for retired_doc in \
+  compaction \
+  context-diet \
+  goal-mode \
+  session-archive \
+  subagents \
+  tool-pairing-guard; do
+  unlink_retired "$HOME/.pi/agent/extensions/$retired_doc.README.md" "agent/extensions/$retired_doc.README.md"
+done
+for retired_lib in \
+  portfolio \
+  portfolio-input \
+  portfolio-acceptance \
+  portfolio-recovery \
+  portfolio-continuation \
+  portfolio-revision \
+  portfolio-progress \
+  portfolio-diff; do
+  unlink_retired "$HOME/.pi/agent/extensions/lib/$retired_lib.ts" "agent/extensions/lib/$retired_lib.ts"
+done
 unlink_retired "$HOME/.pi/agent/skills/claude-code/SKILL.md" "agent/skills/claude-code/SKILL.md"
 rmdir "$HOME/.pi/agent/skills/claude-code" 2>/dev/null || true
 link "$HOME/.pi/agent/extensions/compaction.ts"           "agent/extensions/compaction.ts"
-link "$HOME/.pi/agent/extensions/compaction.README.md"    "agent/extensions/compaction.README.md"
 link "$HOME/.pi/agent/extensions/context-diet.ts"         "agent/extensions/context-diet.ts"
-link "$HOME/.pi/agent/extensions/context-diet.README.md"  "agent/extensions/context-diet.README.md"
 link "$HOME/.pi/agent/extensions/tool-pairing-guard.ts"   "agent/extensions/tool-pairing-guard.ts"
-link "$HOME/.pi/agent/extensions/tool-pairing-guard.README.md" "agent/extensions/tool-pairing-guard.README.md"
 link "$HOME/.pi/agent/extensions/session-archive.ts"      "agent/extensions/session-archive.ts"
 link "$HOME/.pi/agent/extensions/lib/clock-line.ts"       "agent/extensions/lib/clock-line.ts"
 link "$HOME/.pi/agent/extensions/lib/session-archive.ts"  "agent/extensions/lib/session-archive.ts"
-link "$HOME/.pi/agent/extensions/session-archive.README.md" "agent/extensions/session-archive.README.md"
 link "$HOME/.pi/agent/skills/subagents/SKILL.md"         "agent/skills/subagents/SKILL.md"
 link "$HOME/.pi/agent/skills/shape-contracts/SKILL.md"   "agent/skills/shape-contracts/SKILL.md"
-link "$HOME/.pi/agent/skills/shape-contracts/review.py"   "benchmarks/shape-contracts/review.py"
+link "$HOME/.pi/agent/skills/shape-contracts/review.py"   "agent/skills/shape-contracts/review.py"
 link "$HOME/.pi/agent/roles/awaiter.json"                 "agent/roles/awaiter.json"
 link "$HOME/.pi/agent/roles/explorer.json"                "agent/roles/explorer.json"
 link "$HOME/.pi/agent/roles/worker.json"                  "agent/roles/worker.json"
