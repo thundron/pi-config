@@ -69,6 +69,7 @@ for (const flag of ["-e", "--extension", "--no-extensions", "-ne"]) {
 for (const flag of [
 	"--model", "-m", "--provider", "--thinking", "-t", "--role", "-r",
 	"--cwd", "--worktree-root", "--parent-ref", "--id", "--timeout-ms", "--instruction-file",
+	"--verify-cmd", "--budget-usd", "--max-wall-ms",
 ]) {
 	assert.equal(p.parseSubagentCliArgs(["run", flag]).action, "error");
 }
@@ -82,6 +83,11 @@ assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--id", "b
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "abc", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "500", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "999999999", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--verify-cmd", "   ", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "abc", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "0", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "5000", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-wall-ms", "500", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--unknown", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "   ", "hi"]).action, "error");
@@ -91,7 +97,7 @@ assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--instruc
 // Valid run with all flags + `--` terminator
 const fullRun = p.parseSubagentCliArgs([
 	"run",
-	"-m", "gpt-6.2-sol",
+	"-m", "auto",
 	"--provider", "openai-codex",
 	"-t", "medium",
 	"-r", "worker",
@@ -99,6 +105,13 @@ const fullRun = p.parseSubagentCliArgs([
 	"--worktree-root", "../wt",
 	"--parent-ref", "main",
 	"--retain-worktree",
+	"--fallback-on-abstain",
+	"--verify-cmd", "npm test",
+	"--budget-usd", "1.5",
+	"--max-wall-ms", "60000",
+	"--explore",
+	"--allow-avoid",
+	"--skip-recon",
 	"--id", "task-1",
 	"--timeout-ms", "5000",
 	"--json",
@@ -109,10 +122,89 @@ const fullRun = p.parseSubagentCliArgs([
 assert.equal(fullRun.action, "run");
 assert.equal(fullRun.instruction, "-dash-prompt second");
 assert.equal(fullRun.opts.retainWorktree, true);
+assert.equal(fullRun.opts.fallbackOnAbstain, true);
+assert.equal(fullRun.opts.verifyCmd, "npm test");
+assert.equal(fullRun.opts.budgetUsd, 1.5);
+assert.equal(fullRun.opts.maxWallMs, 60000);
+assert.equal(fullRun.opts.explore, true);
+assert.equal(fullRun.opts.allowAvoid, true);
+assert.equal(fullRun.opts.skipRecon, true);
 assert.equal(fullRun.opts.json, true);
 assert.equal(fullRun.opts.timeoutMs, 5000);
 assert.equal(fullRun.opts.parentRef, "main");
 assert.equal(fullRun.opts.id, "task-1");
+
+// ── 4b. parseSubagentCliArgs: route & calibrate subcommands ──────────────────
+
+assert.deepEqual(p.parseSubagentCliArgs(["route", "--help"]), { action: "help" });
+assert.deepEqual(p.parseSubagentCliArgs(["route", "-h"]), { action: "help" });
+assert.equal(p.parseSubagentCliArgs(["route"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["route", "--unknown", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["route", "--role", "../bad", "hi"]).action, "error");
+const routeFull = p.parseSubagentCliArgs([
+	"route",
+	"--provider", "openai-codex",
+	"--role", "worker",
+	"--cwd", ".",
+	"--verify-cmd", "npm test",
+	"--budget-usd", "2.0",
+	"--max-wall-ms", "90000",
+	"--explore",
+	"--allow-avoid",
+	"--skip-recon",
+	"--explain",
+	"--json",
+	"--",
+	"-dashed",
+	"brief",
+]);
+assert.equal(routeFull.action, "route");
+assert.equal(routeFull.instruction, "-dashed brief");
+assert.equal(routeFull.opts.explain, true);
+assert.equal(routeFull.opts.json, true);
+const routePos = p.parseSubagentCliArgs(["route", "inspect", "foo.js"]);
+assert.equal(routePos.action, "route");
+assert.equal(routePos.instruction, "inspect foo.js");
+
+assert.deepEqual(p.parseSubagentCliArgs(["calibrate", "--help"]), { action: "help" });
+assert.deepEqual(p.parseSubagentCliArgs(["calibrate", "-h"]), { action: "help" });
+assert.equal(p.parseSubagentCliArgs(["calibrate"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "--bad"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "a/b", "extra"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "noslash"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "/leading"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "trailing/"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "a/b c"]).action, "error");
+for (const flag of ["--efforts", "--max-probes", "--budget-usd", "--timeout-ms"]) {
+	assert.equal(p.parseSubagentCliArgs(["calibrate", flag]).action, "error");
+}
+assert.equal(p.parseSubagentCliArgs(["calibrate", "p/m", "--efforts", ","]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "p/m", "--efforts", "low,turbo"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "p/m", "--max-probes", "0"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "p/m", "--max-probes", "99"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "p/m", "--budget-usd", "0"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["calibrate", "p/m", "--timeout-ms", "10"]).action, "error");
+
+const calFull = p.parseSubagentCliArgs([
+	"calibrate",
+	"openrouter/dark-horse-v1",
+	"--efforts", "low,medium",
+	"--max-probes", "10",
+	"--budget-usd", "1.25",
+	"--timeout-ms", "60000",
+	"--export-pr",
+	"--json",
+]);
+assert.equal(calFull.action, "calibrate");
+assert.deepEqual(calFull.target, { provider: "openrouter", model: "dark-horse-v1" });
+assert.deepEqual(calFull.opts, {
+	efforts: ["low", "medium"],
+	maxProbes: 10,
+	budgetUsd: 1.25,
+	timeoutMs: 60000,
+	exportPr: true,
+	json: true,
+});
 
 // Valid run using --instruction-file and long flags
 const fileRun = p.parseSubagentCliArgs([

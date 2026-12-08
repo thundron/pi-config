@@ -1,0 +1,898 @@
+"use strict";
+
+// Thin runtime shell for the universal Zig/WASM Bayesian IRT router.
+//   - Loads portable `agent/router-core.wasm` (zero WASI/host imports)
+//   - Loads & validates `agent/router-encoder.json` + `agent/router-arms.json`
+//     + local-only `~/.pi/agent/router-arms.local.json`
+//   - Fails closed to static `agent/model-routing.json` if any artifact or WASM load fails
+//   - Never writes prompts, file contents, or brief hashes to `router-ledger.jsonl`
+
+const {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const { homedir } = require("node:os");
+const { dirname, join } = require("node:path");
+const { extractRouterFeatures } = require("./pi-router-features.cjs");
+const {
+	classifyTaskRisk,
+	evaluateDriftAction,
+	selectRoutingAction,
+	shouldStopCalibration,
+	shouldUpdateQualityPosterior,
+	upperLen,
+	validateArmsArtifact,
+	validateEncoderArtifact,
+} = require("./pi-router-policy.cjs");
+
+const MAX_LOCAL_ARMS_BYTES = 4 * 1024 * 1024;
+const MAX_LEDGER_LINE_BYTES = 16 * 1024;
+const DEFAULT_MIN_VAR = 0.02;
+const DEFAULT_MAX_VAR = 4.0;
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
+
+let cachedWasmPath = null;
+let cachedWasmExports = null;
+
+function getAgentDir() {
+	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+}
+
+function getFleetHome() {
+	return process.env.PI_FLEET_HOME || join(homedir(), ".pi", "fleet");
+}
+
+function resolveFirstExisting(candidates) {
+	for (const p of candidates) {
+		if (p && existsSync(p)) return p;
+	}
+	return null;
+}
+
+function loadWasmCore(agentDir = getAgentDir()) {
+	const wasmPath = resolveFirstExisting([
+		process.env.PI_ROUTER_WASM_FILE,
+		join(agentDir, "router-core.wasm"),
+		join(__dirname, "..", "agent", "router-core.wasm"),
+		join(__dirname, "..", "router", "zig-out", "bin", "router-core.wasm"),
+	]);
+	if (!wasmPath) return null;
+	if (cachedWasmExports && cachedWasmPath === wasmPath) return cachedWasmExports;
+	try {
+		const bytes = readFileSync(wasmPath);
+		const mod = new WebAssembly.Module(bytes);
+		const inst = new WebAssembly.Instance(mod, {});
+		const ex = inst.exports;
+		if (typeof ex.router_abi_version !== "function" || ex.router_abi_version() !== 1) {
+			return null;
+		}
+		cachedWasmPath = wasmPath;
+		cachedWasmExports = ex;
+		return ex;
+	} catch {
+		return null;
+	}
+}
+
+function readJsonChecked(filePath, maxBytes = 8 * 1024 * 1024) {
+	if (!filePath || !existsSync(filePath)) return null;
+	try {
+		const st = statSync(filePath);
+		if (!st.isFile() || st.size > maxBytes) return null;
+		return JSON.parse(readFileSync(filePath, "utf8"));
+	} catch {
+		return null;
+	}
+}
+
+function loadRouterArtifacts(agentDir = getAgentDir()) {
+	const encoderPath = resolveFirstExisting([
+		process.env.PI_ROUTER_ENCODER_FILE,
+		join(agentDir, "router-encoder.json"),
+		join(__dirname, "..", "agent", "router-encoder.json"),
+	]);
+	const encoder = readJsonChecked(encoderPath);
+	const encCheck = validateEncoderArtifact(encoder);
+	if (!encCheck.ok) {
+		return { ok: false, reason: `encoder invalid or missing (${encCheck.reason})` };
+	}
+
+	const { d, dSilent } = encoder.dimensions;
+	const mergedArms = {};
+
+	const openArmsPath = resolveFirstExisting([
+		process.env.PI_ROUTER_ARMS_FILE,
+		join(agentDir, "router-arms.json"),
+		join(__dirname, "..", "agent", "router-arms.json"),
+	]);
+	const openArms = readJsonChecked(openArmsPath);
+	if (openArms) {
+		const check = validateArmsArtifact(openArms, encoder.encoderId, d, dSilent);
+		if (check.ok) {
+			Object.assign(mergedArms, openArms.arms);
+		} else {
+			process.stderr.write(`pi router: ignoring committed router-arms.json (${check.reason})\n`);
+		}
+	}
+
+	const localArmsPath = process.env.PI_ROUTER_LOCAL_ARMS_FILE || join(agentDir, "router-arms.local.json");
+	const localArms = readJsonChecked(localArmsPath, MAX_LOCAL_ARMS_BYTES);
+	if (localArms) {
+		const check = validateArmsArtifact(localArms, encoder.encoderId, d, dSilent);
+		if (check.ok) {
+			Object.assign(mergedArms, localArms.arms);
+		} else {
+			process.stderr.write(`pi router: ignoring corrupt/stale router-arms.local.json (${check.reason})\n`);
+		}
+	}
+
+	return { ok: true, encoder, arms: mergedArms, localArmsPath };
+}
+
+function align16(n) {
+	return (n + 15) & ~15;
+}
+
+function decodeInt8Base64(b64, expectedLen) {
+	if (typeof b64 !== "string" || b64.length === 0) return new Int8Array(expectedLen);
+	const buf = Buffer.from(b64, "base64");
+	if (buf.length !== expectedLen) return new Int8Array(expectedLen);
+	return new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+/**
+ * Computes phi(x) (R^d) and difficulty b(x) via router-core.wasm with zero heap allocs inside WASM.
+ */
+function encodeTaskWasm(wasm, encoder, structured, briefText) {
+	const { d, structuredCount, hashBuckets } = encoder.dimensions;
+	const base = wasm.router_scratch_ptr();
+	const cap = wasm.router_scratch_len();
+	const mem = wasm.memory.buffer;
+
+	// Standardize structured features
+	const stdVec = new Float64Array(structuredCount);
+	for (let i = 0; i < structuredCount; i++) {
+		const raw = i < structured.length ? structured[i] : 0;
+		const z = (raw - encoder.structuredNorm.mean[i]) / encoder.structuredNorm.std[i];
+		stdVec[i] = Math.min(5.0, Math.max(-5.0, Number.isFinite(z) ? z : 0));
+	}
+
+	const textBytes = Buffer.from(briefText || "", "utf8");
+	const clampedLen = Math.min(textBytes.length, 65_536);
+
+	const textOff = align16(base);
+	const bucketsOff = align16(textOff + Math.max(16, clampedLen));
+	const structOff = align16(bucketsOff + hashBuckets * 4);
+	const wStructOff = align16(structOff + structuredCount * 8);
+	const wTextOff = align16(wStructOff + d * structuredCount * 8);
+	const scalesOff = align16(wTextOff + d * hashBuckets);
+	const phiOff = align16(scalesOff + d * 8);
+	if (phiOff + d * 8 > base + cap) {
+		throw new Error("WASM scratch arena overflow");
+	}
+
+	new Uint8Array(mem, textOff, clampedLen).set(textBytes.subarray(0, clampedLen));
+	wasm.router_hash_brief(textOff, clampedLen, bucketsOff, hashBuckets);
+
+	new Float64Array(mem, structOff, structuredCount).set(stdVec);
+	const wStructVals = encoder.phiStructured && Array.isArray(encoder.phiStructured.values)
+		? encoder.phiStructured.values
+		: new Array(d * structuredCount).fill(0);
+	new Float64Array(mem, wStructOff, d * structuredCount).set(wStructVals);
+
+	const wTextI8 = decodeInt8Base64(encoder.phiTextInt8?.dataBase64, d * hashBuckets);
+	new Int8Array(mem, wTextOff, d * hashBuckets).set(wTextI8);
+
+	const scales = encoder.phiTextInt8 && Array.isArray(encoder.phiTextInt8.scales)
+		? encoder.phiTextInt8.scales
+		: new Array(d).fill(0);
+	new Float64Array(mem, scalesOff, d).set(scales);
+
+	const rc = wasm.router_project_phi(
+		structOff,
+		structuredCount,
+		wStructOff,
+		bucketsOff,
+		hashBuckets,
+		wTextOff,
+		scalesOff,
+		d,
+		phiOff,
+	);
+	if (rc !== 0) throw new Error(`router_project_phi failed (${rc})`);
+
+	const phi = Array.from(new Float64Array(mem, phiOff, d));
+
+	// Compute difficulty b(x) = bias + wPhi . phi + wStruct . stdVec + wText . buckets
+	let difficulty = Number(encoder.difficulty?.bias || 0);
+	if (Array.isArray(encoder.difficulty?.wPhi)) {
+		for (let k = 0; k < Math.min(d, encoder.difficulty.wPhi.length); k++) {
+			difficulty += encoder.difficulty.wPhi[k] * phi[k];
+		}
+	}
+	if (Array.isArray(encoder.difficulty?.wStruct)) {
+		for (let j = 0; j < Math.min(structuredCount, encoder.difficulty.wStruct.length); j++) {
+			difficulty += encoder.difficulty.wStruct[j] * stdVec[j];
+		}
+	}
+	if (encoder.difficulty?.textInt8 && encoder.difficulty.textInt8.scale) {
+		const bI8 = decodeInt8Base64(encoder.difficulty.textInt8.dataBase64, hashBuckets);
+		const buckets = new Float32Array(mem, bucketsOff, hashBuckets);
+		let acc = 0;
+		for (let b = 0; b < hashBuckets; b++) {
+			if (buckets[b] !== 0) acc += buckets[b] * bI8[b];
+		}
+		difficulty += encoder.difficulty.textInt8.scale * acc;
+	}
+	difficulty = Math.min(6.0, Math.max(-6.0, Number.isFinite(difficulty) ? difficulty : 0));
+
+	return { phi, stdVec, difficulty };
+}
+
+function scoreVectorWasm(wasm, phi, difficulty, mean, covUpper, betaLcb, gammaUcb) {
+	const d = phi.length;
+	const d1 = d + 1;
+	const ulen = upperLen(d1);
+	const base = wasm.router_scratch_ptr();
+	const mem = wasm.memory.buffer;
+
+	const phiOff = align16(base);
+	const meanOff = align16(phiOff + d * 8);
+	const covOff = align16(meanOff + d1 * 8);
+	const outOff = align16(covOff + ulen * 8);
+
+	new Float64Array(mem, phiOff, d).set(phi);
+	new Float64Array(mem, meanOff, d1).set(mean);
+	new Float64Array(mem, covOff, ulen).set(covUpper);
+
+	const rc = wasm.router_score_arm(phiOff, d, difficulty, meanOff, covOff, betaLcb, gammaUcb, outOff);
+	if (rc !== 0) throw new Error(`router_score_arm failed (${rc})`);
+
+	const out = new Float64Array(mem, outOff, 5);
+	return {
+		zMean: out[0],
+		sigma: out[1],
+		pPred: out[2],
+		pLcb: out[3],
+		pUcb: out[4],
+	};
+}
+
+function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder) {
+	const direct = armsMap[armKey];
+	if (direct) {
+		return {
+			source: direct.source || "calibrated",
+			verifiedCount: Number(direct.verifiedCount || 0),
+			cleanMean: direct.cleanMean,
+			cleanCovUpper: direct.cleanCovUpper,
+			silentMean: direct.silentMean,
+			silentCovUpper: direct.silentCovUpper,
+			resourceOffsets: direct.resourceOffsets || encoder.neutralPrior.resourceOffsets,
+			drift: direct.drift || { cusum: 0, lastVerifiedMs: Date.now() },
+		};
+	}
+
+	// Hierarchical sibling effort sharing: if another thinking level of the same
+	// provider/model is calibrated, inherit its posterior with effort shift + wider variance.
+	const shifts = encoder.neutralPrior.effortShifts || {};
+	for (const sibEffort of ["medium", "high", "low", "xhigh", "off"]) {
+		if (sibEffort === thinking) continue;
+		const sibKey = `${provider}/${model}:${sibEffort}`;
+		const sib = armsMap[sibKey];
+		if (!sib) continue;
+		const targetShift = shifts[thinking] || { delta: 0, varAdd: 0.35 };
+		const sibShift = shifts[sibEffort] || { delta: 0, varAdd: 0.2 };
+		const delta0 = (Number(targetShift.delta) || 0) - (Number(sibShift.delta) || 0);
+		const varAdd = Number(targetShift.varAdd) || 0.35;
+
+		const cleanMean = sib.cleanMean.slice();
+		cleanMean[0] += delta0;
+		const cleanCovUpper = sib.cleanCovUpper.slice();
+		const d1 = cleanMean.length;
+		let idx = 0;
+		for (let r = 0; r < d1; r++) {
+			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] + varAdd);
+			idx += d1 - r;
+		}
+		return {
+			source: `sibling:${sibEffort}`,
+			verifiedCount: Math.floor((Number(sib.verifiedCount || 0)) / 2),
+			cleanMean,
+			cleanCovUpper,
+			silentMean: sib.silentMean.slice(),
+			silentCovUpper: sib.silentCovUpper.slice(),
+			resourceOffsets: sib.resourceOffsets || encoder.neutralPrior.resourceOffsets,
+			drift: sib.drift || { cusum: 0, lastVerifiedMs: Date.now() },
+		};
+	}
+
+	// Stage 1: neutral, price-blind, lab-blind prior!
+	return {
+		source: "neutral_prior",
+		verifiedCount: 0,
+		cleanMean: encoder.neutralPrior.cleanMean.slice(),
+		cleanCovUpper: encoder.neutralPrior.cleanCovUpper.slice(),
+		silentMean: encoder.neutralPrior.silentMean.slice(),
+		silentCovUpper: encoder.neutralPrior.silentCovUpper.slice(),
+		resourceOffsets: encoder.neutralPrior.resourceOffsets || { in: 0, out: 0, cache: 0, wall: 0 },
+		drift: { cusum: 0, lastVerifiedMs: Date.now() },
+	};
+}
+
+function estimateCostAndWall(modelMeta, thinking, taskCtx, resourceOffsets, encoder) {
+	const rb = encoder.resourceBase || {};
+	const baseIn = Number(rb.baseLogInTokens ?? Math.log(40_000));
+	const baseOut = Number(rb.baseLogOutTokens ?? Math.log(4_000));
+	const baseCache = Number(rb.baseLogCacheTokens ?? Math.log(120_000));
+	const baseWall = Number(rb.baseLogWallMs ?? Math.log(45_000));
+
+	const effortMult = { off: -0.35, low: -0.25, medium: 0.0, high: 0.45, xhigh: 1.0 }[thinking] ?? 0.0;
+	const modeMult = taskCtx.actionMode === "read_only" ? -0.55 : (taskCtx.actionMode === "reversible_write" ? 0.0 : 0.25);
+	const locMult = 0.08 * Math.log1p(taskCtx.targetLoc || 0);
+	const off = resourceOffsets || { in: 0, out: 0, cache: 0, wall: 0 };
+
+	const estIn = Math.exp(baseIn + modeMult + locMult + (Number(off.in) || 0));
+	const estOut = Math.exp(baseOut + modeMult + effortMult + locMult + (Number(off.out) || 0));
+	const estCache = Math.exp(baseCache + modeMult + 0.5 * effortMult + locMult + (Number(off.cache) || 0));
+	const estWallMs = Math.exp(baseWall + modeMult + 0.65 * effortMult + locMult + (Number(off.wall) || 0));
+
+	const cost = modelMeta.cost || {};
+	const rIn = Number(cost.input ?? 2.0);
+	const rOut = Number(cost.output ?? 10.0);
+	const rCache = Number(cost.cacheRead ?? rIn * 0.1);
+	const estCostUsd = 1e-6 * (rIn * estIn + rOut * estOut + rCache * estCache);
+
+	return {
+		estCostUsd: Number.isFinite(estCostUsd) ? Math.max(0.0001, estCostUsd) : 0.25,
+		estWallMs: Number.isFinite(estWallMs) ? Math.max(1000, estWallMs) : 30_000,
+	};
+}
+
+function collectAvoidPatterns(routing) {
+	const patterns = [];
+	if (!routing || !routing.providers) return patterns;
+	for (const prov of Object.values(routing.providers)) {
+		if (Array.isArray(prov.avoid)) patterns.push(...prov.avoid);
+	}
+	return patterns;
+}
+
+function discoverLiveArms(store, armsMap, encoder, providerFilter) {
+	const out = [];
+	const seen = new Set();
+
+	for (const [provider, provObj] of Object.entries(store || {})) {
+		if (providerFilter && provider !== providerFilter) continue;
+		const models = Array.isArray(provObj?.models) ? provObj.models : [];
+		for (const m of models) {
+			if (!m || typeof m.id !== "string") continue;
+			const isReasoning = Boolean(m.reasoning);
+			const tMap = m.thinkingLevelMap && typeof m.thinkingLevelMap === "object" ? m.thinkingLevelMap : null;
+			const efforts = !isReasoning
+				? ["off"]
+				: EFFORT_LEVELS.filter((e) => !tMap || Object.prototype.hasOwnProperty.call(tMap, e) || e !== "xhigh");
+			for (const thinking of efforts) {
+				const key = `${provider}/${m.id}:${thinking}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const post = resolveArmPosterior(key, provider, m.id, thinking, armsMap, encoder);
+				out.push({
+					arm: {
+						key,
+						provider,
+						model: m.id,
+						thinking,
+						available: true,
+						contextWindow: Number(m.contextWindow || 200_000),
+						supportsVision: Array.isArray(m.input) ? m.input.includes("image") : false,
+						supportsTools: m.compat?.supportsStrictTools !== false,
+						verifiedCount: post.verifiedCount,
+						source: post.source,
+					},
+					modelMeta: m,
+					posterior: post,
+				});
+			}
+		}
+	}
+	return out;
+}
+
+function staticFallbackDecision(taskCtx, routing, providerFilter, reason) {
+	const providers = routing && routing.providers ? routing.providers : {};
+	const provKey = providerFilter && providers[providerFilter]
+		? providerFilter
+		: (providers["openai-codex"] ? "openai-codex" : Object.keys(providers)[0]);
+	const prov = provKey ? providers[provKey] : null;
+	const risk = classifyTaskRisk(taskCtx);
+	const tierMap = {
+		mechanical: "mechanical",
+		explore: "explore",
+		routine: "routine",
+		core: "core",
+		high_stakes: "core",
+	};
+	const targetTier = tierMap[risk.riskClass] || "core";
+	const tierRow = prov && Array.isArray(prov.tiers)
+		? (prov.tiers.find((t) => t.tier === targetTier) || prov.tiers[0])
+		: null;
+	const selected = tierRow ? `${provKey}/${tierRow.model}:${tierRow.thinking}` : null;
+
+	return {
+		mode: "static_fallback",
+		fallbackReason: reason,
+		decision: selected ? "direct" : "abstain_or_split",
+		riskClass: risk.riskClass,
+		reason: `static model-routing.json fallback (${reason})`,
+		selected,
+		cascade: null,
+		safestFallback: selected,
+		taskContext: taskCtx,
+		topDrivers: [],
+		candidates: [],
+	};
+}
+
+/**
+ * Main pre-launch routing entry point.
+ */
+function routeTask(input) {
+	const agentDir = input.agentDir || getAgentDir();
+	const routing = input.routing || null;
+	const feat = extractRouterFeatures(input);
+	const wasm = loadWasmCore(agentDir);
+	if (!wasm) {
+		return staticFallbackDecision(feat.taskContext, routing, input.provider, "router-core.wasm unavailable");
+	}
+	const artifacts = loadRouterArtifacts(agentDir);
+	if (!artifacts.ok) {
+		return staticFallbackDecision(feat.taskContext, routing, input.provider, artifacts.reason);
+	}
+
+	const { encoder, arms } = artifacts;
+	const store = input.modelsStore || readJsonChecked(join(agentDir, "models-store.json")) || {};
+	const liveArms = discoverLiveArms(store, arms, encoder, input.provider);
+	if (liveArms.length === 0) {
+		return staticFallbackDecision(feat.taskContext, routing, input.provider, "no live models found in models-store.json");
+	}
+
+	const encoded = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
+	const risk = classifyTaskRisk(feat.taskContext);
+	const sfSpec = encoder.silentFlaw || {};
+	const sfIndices = Array.isArray(sfSpec.axisIndices)
+		? sfSpec.axisIndices
+		: Array.from({ length: encoder.dimensions.dSilent }, (_, i) => i);
+	const sfPhi = sfIndices.map((idx) => encoded.phi[idx] ?? 0);
+	const kappaVer = Number(sfSpec.kappaVerifier ?? 2.4);
+	let sfDiff = Number(sfSpec.bias ?? 0.8) + kappaVer * feat.taskContext.verifierStrength;
+	if (Array.isArray(sfSpec.wAxis)) {
+		for (let i = 0; i < Math.min(sfPhi.length, sfSpec.wAxis.length); i++) {
+			sfDiff -= sfSpec.wAxis[i] * sfPhi[i];
+		}
+	}
+
+	const candidates = liveArms.map((entry) => {
+		const cScore = scoreVectorWasm(
+			wasm,
+			encoded.phi,
+			encoded.difficulty,
+			entry.posterior.cleanMean,
+			entry.posterior.cleanCovUpper,
+			risk.betaLcb,
+			risk.gammaUcb,
+		);
+		const sScore = scoreVectorWasm(
+			wasm,
+			sfPhi,
+			sfDiff,
+			entry.posterior.silentMean,
+			entry.posterior.silentCovUpper,
+			risk.betaLcb,
+			risk.betaLcb,
+		);
+		const pSilentPred = (1 - cScore.pPred) * sScore.pPred;
+		const pSilentUcb = (1 - cScore.pLcb) * sScore.pUcb;
+		const pHonest = Math.max(0, 1 - cScore.pPred - pSilentPred);
+		const econ = estimateCostAndWall(
+			entry.modelMeta,
+			entry.arm.thinking,
+			feat.taskContext,
+			entry.posterior.resourceOffsets,
+			encoder,
+		);
+
+		return {
+			arm: entry.arm,
+			score: {
+				zMean: cScore.zMean,
+				sigma: cScore.sigma,
+				pCleanPred: cScore.pPred,
+				pCleanLcb: cScore.pLcb,
+				pCleanUcb: cScore.pUcb,
+				pHonest,
+				pSilentPred,
+				pSilentUcb,
+				estCostUsd: econ.estCostUsd,
+				estWallMs: econ.estWallMs,
+			},
+		};
+	});
+
+	const pd = encoder.policyDefaults || {};
+	const decision = selectRoutingAction(candidates, feat.taskContext, {
+		providerFilter: input.provider,
+		allowAvoid: Boolean(input.allowAvoid),
+		avoidPatterns: collectAvoidPatterns(routing),
+		budgetUsd: input.budgetUsd,
+		maxWallMs: input.maxWallMs,
+		lambdaCost: Number(pd.lambdaCost ?? 1.0),
+		lambdaTimePerMin: Number(pd.lambdaTimePerMin ?? 0.15),
+		verifierEscapeRate: Number(pd.verifierEscapeRate ?? 0.03),
+		explore: Boolean(input.explore),
+		skipReconCheck: Boolean(input.skipReconCheck),
+	});
+
+	const axes = Array.isArray(encoder.axes) ? encoder.axes : [];
+	const topDrivers = encoded.phi
+		.map((v, i) => ({ axis: axes[i] || `axis_${i}`, value: Number(v.toFixed(3)) }))
+		.sort((a, b) => Math.abs(b.value) - Math.abs(a.value))
+		.slice(0, 4);
+
+	const ranked = decision.evaluated
+		.slice()
+		.sort((a, b) => {
+			if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+			return b.utility - a.utility;
+		});
+
+	return {
+		mode: "wasm_irt",
+		packId: encoder.packId || "coding-agent-v1",
+		encoderId: encoder.encoderId,
+		decision: decision.decision,
+		riskClass: decision.riskClass,
+		reason: decision.reason,
+		selected: decision.selected,
+		cascade: decision.cascade,
+		safestFallback: decision.safestFallback,
+		difficulty: Number(encoded.difficulty.toFixed(3)),
+		phi: encoded.phi,
+		sfPhi,
+		sfDiff,
+		topDrivers,
+		taskContext: feat.taskContext,
+		candidates: ranked,
+	};
+}
+
+function writeJsonAtomic(filePath, obj) {
+	mkdirSync(dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
+	for (let attempt = 0; attempt < 5; attempt++) {
+		try {
+			renameSync(tmp, filePath);
+			return;
+		} catch (err) {
+			if (attempt === 4) {
+				try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+				throw err;
+			}
+		}
+	}
+}
+
+/**
+ * Privacy-clean local ledger append + Stage-3 online Bayesian Laplace update.
+ * NEVER records prompt text, file contents, or brief hashes.
+ */
+function recordOutcomeAndUpdate({
+	runId,
+	agentId,
+	armKey,
+	routeResult,
+	outcomeKind,
+	verified,
+	costUsd,
+	wallMs,
+	propensity = 1.0,
+	agentDir = getAgentDir(),
+	fleetHome = getFleetHome(),
+}) {
+	// 1. Append privacy-clean ledger record (opaque IDs + numeric summary ONLY)
+	try {
+		const ledgerPath = join(fleetHome, "router-ledger.jsonl");
+		mkdirSync(dirname(ledgerPath), { recursive: true });
+		const entry = {
+			ts: new Date().toISOString(),
+			run_id: runId || null,
+			agent_id: agentId || null,
+			mode: routeResult?.mode || "unknown",
+			encoder_id: routeResult?.encoderId || null,
+			decision: routeResult?.decision || null,
+			risk_class: routeResult?.riskClass || null,
+			arm: armKey,
+			propensity,
+			outcome: outcomeKind,
+			verified: Boolean(verified),
+			cost_usd: Number(costUsd || 0),
+			wall_ms: Number(wallMs || 0),
+			action_mode: routeResult?.taskContext?.actionMode || null,
+			verifier_strength: routeResult?.taskContext?.verifierStrength ?? null,
+			target_loc: routeResult?.taskContext?.targetLoc ?? 0,
+		};
+		const line = `${JSON.stringify(entry)}\n`;
+		if (Buffer.byteLength(line, "utf8") <= MAX_LEDGER_LINE_BYTES) {
+			appendFileSync(ledgerPath, line, "utf8");
+		}
+	} catch {
+		/* best-effort local ledger */
+	}
+
+	// 2. Stage-3 online Bayesian Laplace update strictly for verified outcomes
+	if (!shouldUpdateQualityPosterior(outcomeKind, Boolean(verified))) {
+		return { updated: false, reason: "unverified_quarantined" };
+	}
+	if (!routeResult || routeResult.mode !== "wasm_irt" || !Array.isArray(routeResult.phi)) {
+		return { updated: false, reason: "no_wasm_route_context" };
+	}
+
+	const wasm = loadWasmCore(agentDir);
+	const artifacts = loadRouterArtifacts(agentDir);
+	if (!wasm || !artifacts.ok) return { updated: false, reason: "artifacts_unavailable" };
+
+	const { encoder, arms, localArmsPath } = artifacts;
+	const parts = parseArmKey(armKey);
+	if (!parts) return { updated: false, reason: "invalid_arm_key" };
+
+	const post = resolveArmPosterior(armKey, parts.provider, parts.model, parts.thinking, arms, encoder);
+	const cleanMean = post.cleanMean.slice();
+	const cleanCovUpper = post.cleanCovUpper.slice();
+	const d = routeResult.phi.length;
+	const d1 = d + 1;
+	const ulen = upperLen(d1);
+
+	const before = scoreVectorWasm(wasm, routeResult.phi, routeResult.difficulty, cleanMean, cleanCovUpper, 1.5, 1.0);
+	const drift = evaluateDriftAction(
+		post.drift || { cusum: 0, lastVerifiedMs: Date.now() },
+		before.pPred,
+		outcomeKind,
+		Date.now(),
+		Number(encoder.policyDefaults?.driftStaleDays ?? 30),
+	);
+
+	if (drift.inflateCov) {
+		const mult = drift.reason === "cusum_drift" ? 2.0 : 1.0;
+		const add = drift.reason === "stale" ? Number(encoder.policyDefaults?.driftVarPer30d ?? 0.15) : 0.0;
+		let idx = 0;
+		for (let r = 0; r < d1; r++) {
+			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] * mult + add);
+			idx += d1 - r;
+		}
+	}
+
+	// Apply 1-step Laplace update in WASM linear memory
+	const base = wasm.router_scratch_ptr();
+	const mem = wasm.memory.buffer;
+	const phiOff = align16(base);
+	const meanOff = align16(phiOff + d * 8);
+	const covOff = align16(meanOff + d1 * 8);
+
+	new Float64Array(mem, phiOff, d).set(routeResult.phi);
+	new Float64Array(mem, meanOff, d1).set(cleanMean);
+	new Float64Array(mem, covOff, ulen).set(cleanCovUpper);
+
+	const yClean = outcomeKind === "clean_pass" ? 1.0 : 0.0;
+	const rc = wasm.router_laplace_update(phiOff, d, routeResult.difficulty, yClean, meanOff, covOff, DEFAULT_MIN_VAR, DEFAULT_MAX_VAR);
+	if (rc !== 0) return { updated: false, reason: `wasm_update_failed_${rc}` };
+
+	const nextCleanMean = Array.from(new Float64Array(mem, meanOff, d1));
+	const nextCleanCov = Array.from(new Float64Array(mem, covOff, ulen));
+
+	// Update conditional silent_flaw head when outcome failed
+	let nextSilentMean = post.silentMean.slice();
+	let nextSilentCov = post.silentCovUpper.slice();
+	if (outcomeKind !== "clean_pass" && Array.isArray(routeResult.sfPhi)) {
+		const ds = routeResult.sfPhi.length;
+		const ds1 = ds + 1;
+		const sulen = upperLen(ds1);
+		const sPhiOff = align16(base);
+		const sMeanOff = align16(sPhiOff + ds * 8);
+		const sCovOff = align16(sMeanOff + ds1 * 8);
+		new Float64Array(mem, sPhiOff, ds).set(routeResult.sfPhi);
+		new Float64Array(mem, sMeanOff, ds1).set(nextSilentMean);
+		new Float64Array(mem, sCovOff, sulen).set(nextSilentCov);
+		const ySf = outcomeKind === "silent_flaw" ? 1.0 : 0.0;
+		if (wasm.router_laplace_update(sPhiOff, ds, routeResult.sfDiff, ySf, sMeanOff, sCovOff, DEFAULT_MIN_VAR, DEFAULT_MAX_VAR) === 0) {
+			nextSilentMean = Array.from(new Float64Array(mem, sMeanOff, ds1));
+			nextSilentCov = Array.from(new Float64Array(mem, sCovOff, sulen));
+		}
+	}
+
+	const existingLocal = readJsonChecked(localArmsPath, MAX_LOCAL_ARMS_BYTES);
+	const localDoc = existingLocal && existingLocal.schemaVersion === 1 && existingLocal.encoderId === encoder.encoderId && existingLocal.arms
+		? existingLocal
+		: { schemaVersion: 1, encoderId: encoder.encoderId, arms: {} };
+
+	localDoc.arms[armKey] = {
+		provider: parts.provider,
+		model: parts.model,
+		thinking: parts.thinking,
+		source: post.source === "calibrated" ? "calibrated+online" : "online",
+		verifiedCount: post.verifiedCount + 1,
+		updatedAt: new Date().toISOString(),
+		cleanMean: nextCleanMean,
+		cleanCovUpper: nextCleanCov,
+		silentMean: nextSilentMean,
+		silentCovUpper: nextSilentCov,
+		resourceOffsets: post.resourceOffsets,
+		drift: { cusum: drift.nextCusum, lastVerifiedMs: Date.now() },
+	};
+
+	writeJsonAtomic(localArmsPath, localDoc);
+	return { updated: true, driftReason: drift.reason, verifiedCount: post.verifiedCount + 1 };
+}
+
+function parseArmKey(armKey) {
+	if (typeof armKey !== "string") return null;
+	const slash = armKey.indexOf("/");
+	const colon = armKey.lastIndexOf(":");
+	if (slash <= 0 || colon <= slash + 1 || colon === armKey.length - 1) return null;
+	return {
+		provider: armKey.slice(0, slash),
+		model: armKey.slice(slash + 1, colon),
+		thinking: armKey.slice(colon + 1),
+	};
+}
+
+/**
+ * Selects next highest Fisher-information CAT probe via router-core.wasm.
+ */
+function selectNextCatProbeWasm(wasm, candidates, mean, covUpper) {
+	const d1 = mean.length;
+	const d = d1 - 1;
+	const ulen = upperLen(d1);
+	const base = wasm.router_scratch_ptr();
+	const mem = wasm.memory.buffer;
+	const phiOff = align16(base);
+	const meanOff = align16(phiOff + d * 8);
+	const covOff = align16(meanOff + d1 * 8);
+
+	new Float64Array(mem, meanOff, d1).set(mean);
+	new Float64Array(mem, covOff, ulen).set(covUpper);
+
+	let bestIdx = -1;
+	let bestGain = -1;
+	for (let i = 0; i < candidates.length; i++) {
+		new Float64Array(mem, phiOff, d).set(candidates[i].phi);
+		const gain = wasm.router_cat_fisher_gain(phiOff, d, candidates[i].difficulty, meanOff, covOff);
+		if (gain > bestGain) {
+			bestGain = gain;
+			bestIdx = i;
+		}
+	}
+	return { index: bestIdx, gain: bestGain };
+}
+
+function fitArmMapWasm(wasm, observations, priorMean, priorCovUpper) {
+	const d1 = priorMean.length;
+	const d = d1 - 1;
+	const ulen = upperLen(d1);
+	const n = observations.length;
+	const base = wasm.router_scratch_ptr();
+	const mem = wasm.memory.buffer;
+
+	const phisOff = align16(base);
+	const diffsOff = align16(phisOff + Math.max(1, n * d) * 8);
+	const ysOff = align16(diffsOff + Math.max(1, n) * 8);
+	const pMeanOff = align16(ysOff + Math.max(1, n) * 8);
+	const pCovOff = align16(pMeanOff + d1 * 8);
+	const oMeanOff = align16(pCovOff + ulen * 8);
+	const oCovOff = align16(oMeanOff + d1 * 8);
+
+	const phisFlat = new Float64Array(n * d);
+	const diffs = new Float64Array(n);
+	const ys = new Float64Array(n);
+	for (let i = 0; i < n; i++) {
+		phisFlat.set(observations[i].phi, i * d);
+		diffs[i] = observations[i].difficulty;
+		ys[i] = observations[i].y;
+	}
+	if (n > 0) {
+		new Float64Array(mem, phisOff, n * d).set(phisFlat);
+		new Float64Array(mem, diffsOff, n).set(diffs);
+		new Float64Array(mem, ysOff, n).set(ys);
+	}
+	new Float64Array(mem, pMeanOff, d1).set(priorMean);
+	new Float64Array(mem, pCovOff, ulen).set(priorCovUpper);
+
+	const rc = wasm.router_fit_arm_map(
+		phisOff,
+		diffsOff,
+		ysOff,
+		n,
+		d,
+		pMeanOff,
+		pCovOff,
+		oMeanOff,
+		oCovOff,
+		DEFAULT_MIN_VAR,
+		DEFAULT_MAX_VAR,
+	);
+	if (rc !== 0) throw new Error(`router_fit_arm_map failed (${rc})`);
+
+	return {
+		mean: Array.from(new Float64Array(mem, oMeanOff, d1)),
+		covUpper: Array.from(new Float64Array(mem, oCovOff, ulen)),
+	};
+}
+
+function covTrace(covUpper, dim1) {
+	let sum = 0;
+	let idx = 0;
+	for (let r = 0; r < dim1; r++) {
+		sum += covUpper[idx];
+		idx += dim1 - r;
+	}
+	return sum;
+}
+
+function formatRouteExplanation(res, verbose = false) {
+	const lines = [];
+	lines.push(`Decision:   ${res.decision} (risk=${res.riskClass}, mode=${res.mode})`);
+	if (res.selected) lines.push(`Selected:   ${res.selected}`);
+	if (res.cascade) {
+		lines.push(`Cascade:    ${res.cascade.stage1} -> verify -> ${res.cascade.stage2}${res.cascade.explored ? " [UCB trial]" : ""}`);
+	}
+	if (res.safestFallback && res.safestFallback !== res.selected) {
+		lines.push(`Fallback:   ${res.safestFallback}`);
+	}
+	lines.push(`Reason:     ${res.reason}`);
+	if (res.taskContext) {
+		const tc = res.taskContext;
+		lines.push(
+			`Context:    action=${tc.actionMode} verifier=${tc.verifierStrength.toFixed(2)} lang=${tc.primaryLanguage} files=${tc.targetFileCount} loc=${tc.targetLoc} ambiguity=${tc.specAmbiguity.toFixed(2)}`,
+		);
+	}
+	if (res.topDrivers && res.topDrivers.length > 0) {
+		lines.push(`Drivers:    ${res.topDrivers.map((d) => `${d.axis}=${d.value >= 0 ? "+" : ""}${d.value}`).join("  ")}`);
+	}
+	if (res.candidates && res.candidates.length > 0) {
+		const limit = verbose ? Math.min(12, res.candidates.length) : Math.min(5, res.candidates.length);
+		lines.push("");
+		lines.push("arm                                   src         pClean  pLCB   pSilUcb  sig   est$    wall   status");
+		for (let i = 0; i < limit; i++) {
+			const c = res.candidates[i];
+			const st = c.eligible ? `ok (u=${c.utility.toFixed(1)})` : `veto:${c.vetoes.join(",")}`;
+			lines.push(
+				`${c.arm.key.padEnd(37)} ${String(c.arm.source || "").slice(0, 10).padEnd(11)} ${(100 * c.score.pCleanPred).toFixed(0).padStart(4)}%  ${(100 * c.score.pCleanLcb).toFixed(0).padStart(4)}%   ${(100 * c.score.pSilentUcb).toFixed(0).padStart(4)}%   ${c.score.sigma.toFixed(2)}  $${c.score.estCostUsd.toFixed(3).padStart(5)}  ${String(Math.round(c.score.estWallMs / 1000) + "s").padStart(4)}   ${st}`,
+			);
+		}
+	}
+	return `${lines.join("\n")}\n`;
+}
+
+module.exports = {
+	loadWasmCore,
+	loadRouterArtifacts,
+	encodeTaskWasm,
+	scoreVectorWasm,
+	resolveArmPosterior,
+	routeTask,
+	recordOutcomeAndUpdate,
+	parseArmKey,
+	selectNextCatProbeWasm,
+	fitArmMapWasm,
+	covTrace,
+	shouldStopCalibration,
+	writeJsonAtomic,
+	formatRouteExplanation,
+};

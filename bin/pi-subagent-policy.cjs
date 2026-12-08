@@ -9,6 +9,10 @@ const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_ROLE_RE = /^[A-Za-z0-9_-]+$/;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 86_400_000;
+const MIN_BUDGET_USD = 0.001;
+const MAX_BUDGET_USD = 1_000;
+const MIN_PROBES = 1;
+const MAX_PROBES = 64;
 
 const DEFAULT_MODEL_ROUTING = {
   version: 1,
@@ -170,10 +174,17 @@ function parseModelsSubcommand(rest) {
   return { action: "models", filter, json };
 }
 
-function parsePositiveTimeout(raw) {
+function parseBoundedInt(raw, min, max) {
   if (!/^\d+$/.test(raw)) return undefined;
   const n = Number(raw);
-  if (n < MIN_TIMEOUT_MS || n > MAX_TIMEOUT_MS) return undefined;
+  if (n < min || n > max) return undefined;
+  return n;
+}
+
+function parsePositiveFloat(raw, min, max) {
+  if (!/^\d+(?:\.\d+)?$/.test(raw)) return undefined;
+  const n = Number(raw);
+  if (n < min || n > max) return undefined;
   return n;
 }
 
@@ -182,6 +193,94 @@ function takeFlagValue(rest, index, flagName) {
     return { error: `${flagName} requires a value` };
   }
   return { value: rest[index + 1], nextIndex: index + 1 };
+}
+
+function parseCommonRouteFlag(rest, i, opts) {
+  const arg = rest[i];
+  if (arg === "--json") {
+    opts.json = true;
+    return { handled: true, nextIndex: i };
+  }
+  if (arg === "--explore") {
+    opts.explore = true;
+    return { handled: true, nextIndex: i };
+  }
+  if (arg === "--allow-avoid") {
+    opts.allowAvoid = true;
+    return { handled: true, nextIndex: i };
+  }
+  if (arg === "--skip-recon") {
+    opts.skipRecon = true;
+    return { handled: true, nextIndex: i };
+  }
+  if (arg === "--provider") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    opts.provider = taken.value;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  if (arg === "--role" || arg === "-r") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    if (!SAFE_ROLE_RE.test(taken.value)) {
+      return { error: `Invalid --role "${taken.value}"` };
+    }
+    opts.role = taken.value;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  if (arg === "--cwd") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    opts.cwd = taken.value;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  if (arg === "--verify-cmd") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    if (!taken.value.trim()) {
+      return { error: "Invalid --verify-cmd: must not be empty" };
+    }
+    opts.verifyCmd = taken.value;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  if (arg === "--budget-usd") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    const parsed = parsePositiveFloat(taken.value, MIN_BUDGET_USD, MAX_BUDGET_USD);
+    if (parsed === undefined) {
+      return { error: `Invalid --budget-usd "${taken.value}" (must be ${MIN_BUDGET_USD}..${MAX_BUDGET_USD})` };
+    }
+    opts.budgetUsd = parsed;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  if (arg === "--max-wall-ms") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    const parsed = parseBoundedInt(taken.value, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+    if (parsed === undefined) {
+      return { error: `Invalid --max-wall-ms "${taken.value}" (must be ${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS})` };
+    }
+    opts.maxWallMs = parsed;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  if (arg === "--instruction-file") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    opts.instructionFile = taken.value;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
+  return { handled: false };
+}
+
+function validateInstructionInput(positional, instructionFile) {
+  const instruction = positional.join(" ").trim();
+  if (!instruction && !instructionFile) {
+    return { error: "Missing task instruction (pass a prompt string or --instruction-file <path|->)." };
+  }
+  if (instruction && instructionFile) {
+    return { error: "Pass either a positional instruction or --instruction-file, not both." };
+  }
+  return { instruction };
 }
 
 function parseRunSubcommand(rest) {
@@ -197,6 +296,13 @@ function parseRunSubcommand(rest) {
     id: undefined,
     timeoutMs: undefined,
     instructionFile: undefined,
+    verifyCmd: undefined,
+    budgetUsd: undefined,
+    maxWallMs: undefined,
+    explore: false,
+    allowAvoid: false,
+    skipRecon: false,
+    fallbackOnAbstain: false,
     json: false,
   };
   const positional = [];
@@ -208,28 +314,27 @@ function parseRunSubcommand(rest) {
       break;
     }
     if (arg === "--help" || arg === "-h") return { action: "help" };
-    if (arg === "--json") {
-      opts.json = true;
-      continue;
-    }
     if (arg === "--retain-worktree") {
       opts.retainWorktree = true;
+      continue;
+    }
+    if (arg === "--fallback-on-abstain") {
+      opts.fallbackOnAbstain = true;
       continue;
     }
     if (arg === "-e" || arg === "--extension" || arg === "--no-extensions" || arg === "-ne") {
       return { action: "error", message: `Flag ${arg} is forbidden: subagents always enforce guardian isolation` };
     }
+    const common = parseCommonRouteFlag(rest, i, opts);
+    if (common.error) return { action: "error", message: common.error };
+    if (common.handled) {
+      i = common.nextIndex;
+      continue;
+    }
     if (arg === "--model" || arg === "-m") {
       const taken = takeFlagValue(rest, i, arg);
       if (taken.error) return { action: "error", message: taken.error };
       opts.model = taken.value;
-      i = taken.nextIndex;
-      continue;
-    }
-    if (arg === "--provider") {
-      const taken = takeFlagValue(rest, i, arg);
-      if (taken.error) return { action: "error", message: taken.error };
-      opts.provider = taken.value;
       i = taken.nextIndex;
       continue;
     }
@@ -240,23 +345,6 @@ function parseRunSubcommand(rest) {
         return { action: "error", message: `Invalid --thinking "${taken.value}". Valid: off, minimal, low, medium, high, xhigh, max` };
       }
       opts.thinking = taken.value;
-      i = taken.nextIndex;
-      continue;
-    }
-    if (arg === "--role" || arg === "-r") {
-      const taken = takeFlagValue(rest, i, arg);
-      if (taken.error) return { action: "error", message: taken.error };
-      if (!SAFE_ROLE_RE.test(taken.value)) {
-        return { action: "error", message: `Invalid --role "${taken.value}"` };
-      }
-      opts.role = taken.value;
-      i = taken.nextIndex;
-      continue;
-    }
-    if (arg === "--cwd") {
-      const taken = takeFlagValue(rest, i, arg);
-      if (taken.error) return { action: "error", message: taken.error };
-      opts.cwd = taken.value;
       i = taken.nextIndex;
       continue;
     }
@@ -290,18 +378,11 @@ function parseRunSubcommand(rest) {
     if (arg === "--timeout-ms") {
       const taken = takeFlagValue(rest, i, arg);
       if (taken.error) return { action: "error", message: taken.error };
-      const parsed = parsePositiveTimeout(taken.value);
+      const parsed = parseBoundedInt(taken.value, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
       if (parsed === undefined) {
         return { action: "error", message: `Invalid --timeout-ms "${taken.value}" (must be ${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS})` };
       }
       opts.timeoutMs = parsed;
-      i = taken.nextIndex;
-      continue;
-    }
-    if (arg === "--instruction-file") {
-      const taken = takeFlagValue(rest, i, arg);
-      if (taken.error) return { action: "error", message: taken.error };
-      opts.instructionFile = taken.value;
       i = taken.nextIndex;
       continue;
     }
@@ -312,17 +393,149 @@ function parseRunSubcommand(rest) {
   }
 
   if (!opts.model || !opts.model.trim()) {
-    return { action: "error", message: 'Missing required --model <id>. Run "pi subagent models" to inspect recommended models.' };
+    return { action: "error", message: 'Missing required --model <id|auto>. Run "pi subagent models" to inspect recommended models.' };
   }
-  const instruction = positional.join(" ").trim();
-  if (!instruction && !opts.instructionFile) {
-    return { action: "error", message: "Missing task instruction (pass a prompt string or --instruction-file <path|->)." };
-  }
-  if (instruction && opts.instructionFile) {
-    return { action: "error", message: "Pass either a positional instruction or --instruction-file, not both." };
+  const checked = validateInstructionInput(positional, opts.instructionFile);
+  if (checked.error) return { action: "error", message: checked.error };
+
+  return { action: "run", opts, instruction: checked.instruction };
+}
+
+function parseRouteSubcommand(rest) {
+  const opts = {
+    provider: undefined,
+    role: undefined,
+    cwd: undefined,
+    verifyCmd: undefined,
+    budgetUsd: undefined,
+    maxWallMs: undefined,
+    explore: false,
+    allowAvoid: false,
+    skipRecon: false,
+    explain: false,
+    instructionFile: undefined,
+    json: false,
+  };
+  const positional = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--") {
+      for (let j = i + 1; j < rest.length; j++) positional.push(rest[j]);
+      break;
+    }
+    if (arg === "--help" || arg === "-h") return { action: "help" };
+    if (arg === "--explain") {
+      opts.explain = true;
+      continue;
+    }
+    const common = parseCommonRouteFlag(rest, i, opts);
+    if (common.error) return { action: "error", message: common.error };
+    if (common.handled) {
+      i = common.nextIndex;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return { action: "error", message: `Unknown option for "pi subagent route": ${arg}` };
+    }
+    positional.push(arg);
   }
 
-  return { action: "run", opts, instruction };
+  const checked = validateInstructionInput(positional, opts.instructionFile);
+  if (checked.error) return { action: "error", message: checked.error };
+
+  return { action: "route", opts, instruction: checked.instruction };
+}
+
+function parseCalibrateSubcommand(rest) {
+  const opts = {
+    efforts: ["low", "medium", "high"],
+    maxProbes: 12,
+    budgetUsd: 3.0,
+    timeoutMs: 120_000,
+    exportPr: false,
+    json: false,
+  };
+  let targetRaw;
+
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--help" || arg === "-h") return { action: "help" };
+    if (arg === "--export-pr") {
+      opts.exportPr = true;
+      continue;
+    }
+    if (arg === "--json") {
+      opts.json = true;
+      continue;
+    }
+    if (arg === "--efforts") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const list = taken.value.split(",").map((s) => s.trim()).filter(Boolean);
+      if (list.length === 0 || list.some((e) => !THINKING_LEVELS.has(e))) {
+        return { action: "error", message: `Invalid --efforts "${taken.value}". Expected comma-separated thinking levels.` };
+      }
+      opts.efforts = list;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--max-probes") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, MIN_PROBES, MAX_PROBES);
+      if (parsed === undefined) {
+        return { action: "error", message: `Invalid --max-probes "${taken.value}" (must be ${MIN_PROBES}..${MAX_PROBES})` };
+      }
+      opts.maxProbes = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--budget-usd") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parsePositiveFloat(taken.value, MIN_BUDGET_USD, MAX_BUDGET_USD);
+      if (parsed === undefined) {
+        return { action: "error", message: `Invalid --budget-usd "${taken.value}" (must be ${MIN_BUDGET_USD}..${MAX_BUDGET_USD})` };
+      }
+      opts.budgetUsd = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--timeout-ms") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+      if (parsed === undefined) {
+        return { action: "error", message: `Invalid --timeout-ms "${taken.value}" (must be ${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS})` };
+      }
+      opts.timeoutMs = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return { action: "error", message: `Unknown option for "pi subagent calibrate": ${arg}` };
+    }
+    if (targetRaw === undefined) {
+      targetRaw = arg;
+    } else {
+      return { action: "error", message: `Unexpected extra argument for "pi subagent calibrate": ${arg}` };
+    }
+  }
+
+  if (!targetRaw) {
+    return { action: "error", message: "Missing target <provider/model> for calibrate." };
+  }
+  const slashIdx = targetRaw.indexOf("/");
+  if (slashIdx <= 0 || slashIdx >= targetRaw.length - 1 || /\s/.test(targetRaw)) {
+    return { action: "error", message: `Invalid calibrate target "${targetRaw}". Expected <provider/model>.` };
+  }
+
+  return {
+    action: "calibrate",
+    target: { provider: targetRaw.slice(0, slashIdx), model: targetRaw.slice(slashIdx + 1) },
+    opts,
+  };
 }
 
 function parseSubagentCliArgs(args) {
@@ -331,7 +544,9 @@ function parseSubagentCliArgs(args) {
   if (cmd === "--help" || cmd === "-h" || cmd === "help") return { action: "help" };
   if (cmd === "models") return parseModelsSubcommand(args.slice(1));
   if (cmd === "run") return parseRunSubcommand(args.slice(1));
-  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, models, or --help.` };
+  if (cmd === "route") return parseRouteSubcommand(args.slice(1));
+  if (cmd === "calibrate") return parseCalibrateSubcommand(args.slice(1));
+  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, or --help.` };
 }
 
 function resolveSubagentCliModelAndThinking(input) {
@@ -519,13 +734,15 @@ function formatSubagentHelp(routing) {
     "pi subagent - Run isolated, guardian-enforced Pi subagents from the CLI",
     "",
     "Usage:",
-    "  pi subagent run --model <id> [options] [--] <instruction>",
-    "  pi subagent run --model <id> [options] --instruction-file <path|->",
+    "  pi subagent run --model <id|auto> [options] [--] <instruction>",
+    "  pi subagent run --model <id|auto> [options] --instruction-file <path|->",
+    "  pi subagent route [options] [--] <instruction>",
+    "  pi subagent calibrate <provider/model> [--efforts low,medium,high] [--max-probes 12]",
     "  pi subagent models [filter] [--json]",
     "  pi subagent --help",
     "",
     "Run options:",
-    "  -m, --model <id>            Required. Model ID (bare ID, provider/id, or id:thinking)",
+    "  -m, --model <id|auto>       Required. Model ID (bare ID, provider/id, id:thinking, or auto)",
     "      --provider <name>       Explicit provider override (default: settings.json defaultProvider)",
     "  -t, --thinking <level>      off | minimal | low | medium | high | xhigh | max",
     "  -r, --role <name>           explorer (read-only, low) | worker (edit/bash, medium) | awaiter (read/bash, low)",
@@ -535,6 +752,13 @@ function formatSubagentHelp(routing) {
     "      --retain-worktree       Keep worktree after exit",
     "      --id <label>            Human-readable agent label",
     "      --timeout-ms <ms>       Hard timeout in milliseconds (1000..86400000)",
+    "      --verify-cmd <cmd>      Verification command (enables verified cascades and Stage-3 learning)",
+    "      --budget-usd <usd>      Maximum estimated cost per dispatch (0.001..1000)",
+    "      --max-wall-ms <ms>      Maximum estimated wall time (1000..86400000)",
+    "      --explore               Allow safe verifier-gated UCB trial of uncalibrated models",
+    "      --allow-avoid           Include models listed under avoid in model-routing.json",
+    "      --skip-recon            Skip Channel-4 recon-first check on ambiguous write briefs",
+    "      --fallback-on-abstain   Run safest eligible arm instead of exiting 3 on abstain_or_split",
     "      --instruction-file <p>  Read brief from file path, or - for stdin",
     "      --json                  Emit structured JSON result + telemetry on stdout",
     "",
@@ -548,6 +772,9 @@ function formatSubagentHelp(routing) {
   }
   lines.push("");
   lines.push("Examples:");
+  lines.push('  pi subagent route --role worker --verify-cmd "npm test" --explain "Refactor parser.ts"');
+  lines.push('  pi subagent run --role worker --model auto --verify-cmd "npm test" "Implement X"');
+  lines.push('  pi subagent calibrate openrouter/new-model --efforts low,medium --max-probes 12');
   lines.push('  pi subagent run --role explorer --model gpt-6.2-sol "Map all callers of parseArgs"');
   lines.push('  pi subagent run --role worker --model gpt-6.2-sol:medium --worktree-root ../wt "Implement X and run tests"');
   lines.push('  pi subagent run --role worker --model anthropic/claude-opus-5-5:medium "Review memory safety in src/"');
@@ -559,6 +786,10 @@ module.exports = {
   THINKING_LEVELS,
   MIN_TIMEOUT_MS,
   MAX_TIMEOUT_MS,
+  MIN_BUDGET_USD,
+  MAX_BUDGET_USD,
+  MIN_PROBES,
+  MAX_PROBES,
   matchesWildcardPattern,
   parseModelRoutingJson,
   classifyModelForProvider,

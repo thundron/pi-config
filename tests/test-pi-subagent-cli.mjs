@@ -31,7 +31,16 @@ try {
 	mkdirSync(join(agentDir, "roles"), { recursive: true });
 	mkdirSync(repoDir, { recursive: true });
 
-	for (const name of ["pi-wrapper.cjs", "pi-wrapper-policy.cjs", "pi-subagent.cjs", "pi-subagent-policy.cjs", "pi"]) {
+	for (const name of [
+		"pi-wrapper.cjs",
+		"pi-wrapper-policy.cjs",
+		"pi-subagent.cjs",
+		"pi-subagent-policy.cjs",
+		"pi-router.cjs",
+		"pi-router-policy.cjs",
+		"pi-router-features.cjs",
+		"pi",
+	]) {
 		cpSync(resolve(repoRoot, "bin", name), join(binDir, name));
 	}
 	if (process.platform !== "win32") chmodSync(join(binDir, "pi"), 0o755);

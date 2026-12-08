@@ -1,10 +1,10 @@
 "use strict";
 
-// Runner for `pi subagent <run|models|--help>`.
+// Runner for `pi subagent <run|route|calibrate|models|--help>`.
 // Gives external callers (LLMs, scripts, console users) guarded subagent
 // dispatch with role enforcement, ephemeral worktrees, telemetry, and live
-// task-based model routing — reusing the same guardian/fleet layout as
-// agent/extensions/subagents.ts and surviving `pi update`.
+// Bayesian IRT task-based model routing — reusing the same guardian/fleet
+// layout as agent/extensions/subagents.ts and surviving `pi update`.
 
 const { execFile, spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
@@ -12,11 +12,15 @@ const {
   appendFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  realpathSync,
+  rmSync,
   writeFileSync,
 } = require("node:fs");
-const { homedir } = require("node:os");
-const { join, resolve } = require("node:path");
+const { homedir, tmpdir } = require("node:os");
+const { dirname, join, resolve } = require("node:path");
+const { pathToFileURL } = require("node:url");
 const {
   DEFAULT_MODEL_ROUTING,
   buildCliSubagentChildArgv,
@@ -27,6 +31,22 @@ const {
   parseSubagentCliArgs,
   resolveSubagentCliModelAndThinking,
 } = require("./pi-subagent-policy.cjs");
+const { extractRouterFeatures } = require("./pi-router-features.cjs");
+const {
+  covTrace,
+  encodeTaskWasm,
+  fitArmMapWasm,
+  formatRouteExplanation,
+  loadRouterArtifacts,
+  loadWasmCore,
+  parseArmKey,
+  recordOutcomeAndUpdate,
+  resolveArmPosterior,
+  routeTask,
+  selectNextCatProbeWasm,
+  shouldStopCalibration,
+  writeJsonAtomic,
+} = require("./pi-router.cjs");
 
 const MAX_STDOUT_LINE_BYTES = 1024 * 1024;
 const MAX_STORED_EVENTS_BYTES = 16 * 1024 * 1024;
@@ -189,7 +209,7 @@ function formatDuration(ms) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-async function executeSubagentRun(parsed, agentDir) {
+async function resolveInstructionText(parsed) {
   const { opts } = parsed;
   let instruction = parsed.instruction;
   if (opts.instructionFile) {
@@ -198,72 +218,75 @@ async function executeSubagentRun(parsed, agentDir) {
         ? (await readStdinAll()).trim()
         : readFileSync(opts.instructionFile, "utf8").trim();
     } catch (err) {
-      console.error(`pi subagent: failed to read instruction file "${opts.instructionFile}": ${err.message}`);
-      return 2;
+      return { error: `failed to read instruction file "${opts.instructionFile}": ${err.message}` };
     }
     if (!instruction) {
-      console.error("pi subagent: instruction is empty.");
-      return 2;
+      return { error: "instruction is empty." };
     }
   }
+  return { instruction };
+}
 
-  const guardianPath = join(agentDir, "extensions", "guardian.ts");
-  if (!existsSync(guardianPath)) {
-    console.error(`pi subagent: guardian extension not found at ${guardianPath}; rerun install script.`);
-    return 1;
-  }
-
-  let roleThinking;
-  if (opts.role) {
-    const roleCheck = loadValidatedRole(agentDir, opts.role);
-    if (roleCheck.error) {
-      console.error(`pi subagent: ${roleCheck.error}`);
-      return 2;
-    }
-    roleThinking = roleCheck.thinking;
-  }
-
-  const settings = readJsonSafe(join(agentDir, "settings.json"));
-  const defaultProvider = settings && typeof settings.defaultProvider === "string"
-    ? settings.defaultProvider
-    : undefined;
-
-  const resolvedModel = resolveSubagentCliModelAndThinking({
-    model: opts.model,
-    provider: opts.provider,
-    thinking: opts.thinking,
-    roleThinking,
-    defaultProvider,
+function runVerifyCommand(verifyCmd, cwd, timeoutMs = 120_000) {
+  return new Promise((resolveVerify) => {
+    const startedAt = Date.now();
+    const child = spawn(verifyCmd, {
+      cwd,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+    let tail = "";
+    let timedOut = false;
+    let forceKillTimer;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, "SIGTERM");
+      forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 3_000);
+      forceKillTimer.unref?.();
+    }, timeoutMs);
+    const onData = (chunk) => {
+      tail = (tail + chunk).slice(-4096);
+    };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      resolveVerify({ ok: false, exitCode: 1, timedOut, wallMs: Date.now() - startedAt, outputTail: err.message });
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      resolveVerify({
+        ok: !timedOut && code === 0,
+        exitCode: code,
+        timedOut,
+        wallMs: Date.now() - startedAt,
+        outputTail: tail.trim(),
+      });
+    });
   });
-  if (resolvedModel.error) {
-    console.error(`pi subagent: ${resolvedModel.error}`);
-    return 2;
-  }
+}
 
-  const baseCwd = resolve(opts.cwd || process.cwd());
-  if (!existsSync(baseCwd)) {
-    console.error(`pi subagent: working directory does not exist: ${baseCwd}`);
-    return 2;
-  }
-
-  const runId = `cli-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-  const agentId = opts.id || "sub-1";
-  const runDir = join(getFleetHome(), "runs", runId);
-  const agentDirOut = join(runDir, "agents", agentId);
+async function runSingleChildInvocation({
+  instruction,
+  guardianPath,
+  resolvedModel,
+  role,
+  effectiveCwd,
+  worktree,
+  runId,
+  agentId,
+  runDir,
+  agentDirOut,
+  timeoutMs,
+}) {
   mkdirSync(agentDirOut, { recursive: true });
-
-  let worktree;
-  let effectiveCwd = baseCwd;
-  if (opts.worktreeRoot) {
-    try {
-      worktree = await createEphemeralWorktree(baseCwd, opts.worktreeRoot, runId, agentId, opts.parentRef);
-      effectiveCwd = worktree.wtPath;
-    } catch (err) {
-      console.error(`pi subagent: failed to create worktree: ${err.message}`);
-      return 1;
-    }
-  }
-
   const childArgv = buildCliSubagentChildArgv({
     instruction,
     guardianPath,
@@ -281,11 +304,11 @@ async function executeSubagentRun(parsed, agentDir) {
       provider: resolvedModel.provider,
       model: resolvedModel.model,
       thinking: resolvedModel.thinking,
-      role: opts.role,
+      role,
       cwd: effectiveCwd,
       worktree: worktree ? worktree.wtPath : undefined,
       branch: worktree ? worktree.branch : undefined,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs,
     }, null, 2)}\n`,
   );
 
@@ -316,7 +339,7 @@ async function executeSubagentRun(parsed, agentDir) {
       PI_GUARDIAN_AGENT_ID: agentId,
       PI_GUARDIAN_RUN_DIR: runDir,
       PI_GUARDIAN_AGENT_DIR: agentDirOut,
-      ...(opts.role ? { PI_GUARDIAN_ROLE: opts.role } : {}),
+      ...(role ? { PI_GUARDIAN_ROLE: role } : {}),
       PI_FLEET_RUN_ID: runId,
       PI_FLEET_AGENT_ID: agentId,
       PI_FLEET_STATE_DIR: runDir,
@@ -345,12 +368,12 @@ async function executeSubagentRun(parsed, agentDir) {
   const signals = process.platform === "win32" ? ["SIGINT", "SIGBREAK", "SIGTERM"] : ["SIGINT", "SIGTERM"];
   for (const sig of signals) process.on(sig, onParentSignal);
 
-  if (opts.timeoutMs !== undefined) {
+  if (timeoutMs !== undefined) {
     deadlineTimer = setTimeout(() => {
       timedOut = true;
       killTree(child, "SIGTERM");
       forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
-    }, opts.timeoutMs);
+    }, timeoutMs);
   }
 
   // Stream stdout/stderr to disk while accumulating bounded JSONL for summary.
@@ -402,13 +425,12 @@ async function executeSubagentRun(parsed, agentDir) {
 
   const wallMs = Date.now() - startedAt;
   const summary = extractSubagentJsonlSummary(parsedLines.join("\n"));
-  const worktreeCleanup = await cleanupEphemeralWorktree(worktree, opts.retainWorktree);
 
   let status = "done";
   let error = summary.errorMessage;
   if (timedOut) {
     status = "timeout";
-    error = `subagent exceeded ${opts.timeoutMs}ms timeout`;
+    error = `subagent exceeded ${timeoutMs}ms timeout`;
   } else if (aborted) {
     status = "aborted";
     error = "subagent aborted by parent signal";
@@ -417,23 +439,345 @@ async function executeSubagentRun(parsed, agentDir) {
     if (!error) error = stderrTail.trim() || `child exited with status ${exitCode ?? "null"}`;
   }
 
+  return { status, error, wallMs, summary };
+}
+
+function classifyOutcomeWithVerify(childStatus, verifyRes) {
+  if (childStatus !== "done") {
+    return { status: childStatus, outcomeKind: "honest_fail", verified: true };
+  }
+  if (!verifyRes) {
+    return { status: "done", outcomeKind: "unverified_done", verified: false };
+  }
+  if (verifyRes.ok) {
+    return { status: "done", outcomeKind: "clean_pass", verified: true };
+  }
+  return { status: "verify_failed", outcomeKind: "silent_flaw", verified: true };
+}
+
+async function executeSubagentRoute(parsed, agentDir, routing) {
+  const { opts } = parsed;
+  const inst = await resolveInstructionText(parsed);
+  if (inst.error) {
+    console.error(`pi subagent: ${inst.error}`);
+    return 2;
+  }
+  const baseCwd = resolve(opts.cwd || process.cwd());
+  if (!existsSync(baseCwd)) {
+    console.error(`pi subagent: working directory does not exist: ${baseCwd}`);
+    return 2;
+  }
+
+  const res = routeTask({
+    instruction: inst.instruction,
+    role: opts.role,
+    cwd: baseCwd,
+    verifyCmd: opts.verifyCmd,
+    provider: opts.provider,
+    budgetUsd: opts.budgetUsd,
+    maxWallMs: opts.maxWallMs,
+    explore: opts.explore,
+    allowAvoid: opts.allowAvoid,
+    skipReconCheck: opts.skipRecon,
+    agentDir,
+    routing,
+  });
+
+  if (opts.json) {
+    const out = { ...res };
+    if (!opts.explain) {
+      delete out.phi;
+      delete out.sfPhi;
+    }
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatRouteExplanation(res, opts.explain));
+  }
+  return 0;
+}
+
+async function executeSubagentRun(parsed, agentDir, routing) {
+  const { opts } = parsed;
+  const inst = await resolveInstructionText(parsed);
+  if (inst.error) {
+    console.error(`pi subagent: ${inst.error}`);
+    return 2;
+  }
+  const instruction = inst.instruction;
+
+  const guardianPath = join(agentDir, "extensions", "guardian.ts");
+  if (!existsSync(guardianPath)) {
+    console.error(`pi subagent: guardian extension not found at ${guardianPath}; rerun install script.`);
+    return 1;
+  }
+
+  let roleThinking;
+  if (opts.role) {
+    const roleCheck = loadValidatedRole(agentDir, opts.role);
+    if (roleCheck.error) {
+      console.error(`pi subagent: ${roleCheck.error}`);
+      return 2;
+    }
+    roleThinking = roleCheck.thinking;
+  }
+
+  const baseCwd = resolve(opts.cwd || process.cwd());
+  if (!existsSync(baseCwd)) {
+    console.error(`pi subagent: working directory does not exist: ${baseCwd}`);
+    return 2;
+  }
+
+  const settings = readJsonSafe(join(agentDir, "settings.json"));
+  const defaultProvider = settings && typeof settings.defaultProvider === "string"
+    ? settings.defaultProvider
+    : undefined;
+
+  const isAuto = opts.model.trim().toLowerCase() === "auto";
+  let routeResult = null;
+  let resolvedModel;
+  let cascadePlan = null;
+
+  if (isAuto) {
+    routeResult = routeTask({
+      instruction,
+      role: opts.role,
+      cwd: baseCwd,
+      hasWorktree: Boolean(opts.worktreeRoot),
+      verifyCmd: opts.verifyCmd,
+      provider: opts.provider,
+      budgetUsd: opts.budgetUsd,
+      maxWallMs: opts.maxWallMs,
+      timeoutMs: opts.timeoutMs,
+      explore: opts.explore,
+      allowAvoid: opts.allowAvoid,
+      skipReconCheck: opts.skipRecon,
+      agentDir,
+      routing,
+    });
+
+    if (routeResult.decision === "abstain_or_split" || routeResult.decision === "recon_then_reroute") {
+      if (opts.fallbackOnAbstain && routeResult.safestFallback) {
+        const fbParts = parseArmKey(routeResult.safestFallback);
+        if (fbParts) {
+          resolvedModel = fbParts;
+          if (!opts.json) {
+            process.stderr.write(
+              `[pi router] ${routeResult.decision} (${routeResult.reason}); --fallback-on-abstain -> ${routeResult.safestFallback}\n`,
+            );
+          }
+        }
+      }
+      if (!resolvedModel) {
+        if (opts.json) {
+          process.stdout.write(`${JSON.stringify({
+            status: routeResult.decision,
+            reason: routeResult.reason,
+            safest_fallback: routeResult.safestFallback,
+            route: routeResult,
+          }, null, 2)}\n`);
+        } else {
+          process.stderr.write(formatRouteExplanation(routeResult, true));
+        }
+        return 3;
+      }
+    } else if (routeResult.decision === "cascade" && routeResult.cascade) {
+      const s1 = parseArmKey(routeResult.cascade.stage1);
+      const s2 = parseArmKey(routeResult.cascade.stage2);
+      if (!s1 || !s2) {
+        console.error("pi subagent: router produced malformed cascade arm keys.");
+        return 1;
+      }
+      resolvedModel = s1;
+      cascadePlan = { stage1: s1, stage2: s2, raw: routeResult.cascade };
+    } else {
+      const sel = parseArmKey(routeResult.selected);
+      if (!sel) {
+        console.error("pi subagent: router did not select a runnable arm.");
+        return 3;
+      }
+      resolvedModel = sel;
+    }
+    if (opts.thinking) {
+      resolvedModel = { ...resolvedModel, thinking: opts.thinking };
+    }
+  } else {
+    resolvedModel = resolveSubagentCliModelAndThinking({
+      model: opts.model,
+      provider: opts.provider,
+      thinking: opts.thinking,
+      roleThinking,
+      defaultProvider,
+    });
+    if (resolvedModel.error) {
+      console.error(`pi subagent: ${resolvedModel.error}`);
+      return 2;
+    }
+  }
+
+  const runId = `cli-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+  const agentId = opts.id || "sub-1";
+  const runDir = join(getFleetHome(), "runs", runId);
+  const agentDirOut = join(runDir, "agents", agentId);
+  mkdirSync(agentDirOut, { recursive: true });
+
+  let worktree;
+  let effectiveCwd = baseCwd;
+  if (opts.worktreeRoot) {
+    try {
+      worktree = await createEphemeralWorktree(baseCwd, opts.worktreeRoot, runId, agentId, opts.parentRef);
+      effectiveCwd = worktree.wtPath;
+    } catch (err) {
+      console.error(`pi subagent: failed to create worktree: ${err.message}`);
+      return 1;
+    }
+  }
+
+  const fleetHome = getFleetHome();
+  const stageTrace = [];
+
+  let activeModel = resolvedModel;
+  let execRes = await runSingleChildInvocation({
+    instruction,
+    guardianPath,
+    resolvedModel: activeModel,
+    role: opts.role,
+    effectiveCwd,
+    worktree,
+    runId,
+    agentId: cascadePlan ? `${agentId}-s1` : agentId,
+    runDir,
+    agentDirOut,
+    timeoutMs: opts.timeoutMs,
+  });
+
+  let verifyRes = null;
+  if (opts.verifyCmd && execRes.status === "done") {
+    verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
+  }
+  let classified = classifyOutcomeWithVerify(execRes.status, verifyRes);
+  if (classified.status === "verify_failed" && !execRes.error) {
+    execRes.error = `verify command failed (exit ${verifyRes.exitCode}): ${verifyRes.outputTail}`;
+  }
+
+  const s1ArmKey = `${activeModel.provider || "default"}/${activeModel.model}:${activeModel.thinking || "off"}`;
+  if (isAuto) {
+    recordOutcomeAndUpdate({
+      runId,
+      agentId: cascadePlan ? `${agentId}-s1` : agentId,
+      armKey: s1ArmKey,
+      routeResult,
+      outcomeKind: classified.outcomeKind,
+      verified: classified.verified,
+      costUsd: execRes.summary.costUsd,
+      wallMs: execRes.wallMs,
+      propensity: cascadePlan && cascadePlan.raw.explored ? 0.5 : 1.0,
+      agentDir,
+      fleetHome,
+    });
+  }
+
+  let totalCostUsd = execRes.summary.costUsd;
+  let totalWallMs = execRes.wallMs;
+  let totalTurns = execRes.summary.turns;
+  let totalToolCalls = execRes.summary.toolCalls;
+
+  if (cascadePlan) {
+    stageTrace.push({
+      stage: 1,
+      arm: s1ArmKey,
+      status: classified.status,
+      outcome: classified.outcomeKind,
+      cost_usd: Number(execRes.summary.costUsd.toFixed(6)),
+      wall_ms: execRes.wallMs,
+    });
+
+    if (classified.status !== "done") {
+      if (worktree) {
+        try {
+          await gitRun(["reset", "--hard", "HEAD"], worktree.wtPath);
+          await gitRun(["clean", "-fd"], worktree.wtPath);
+        } catch {
+          /* best-effort worktree reset before Stage 2 */
+        }
+      }
+      activeModel = cascadePlan.stage2;
+      const s2Dir = join(runDir, "agents", `${agentId}-s2`);
+      execRes = await runSingleChildInvocation({
+        instruction,
+        guardianPath,
+        resolvedModel: activeModel,
+        role: opts.role,
+        effectiveCwd,
+        worktree,
+        runId,
+        agentId: `${agentId}-s2`,
+        runDir,
+        agentDirOut: s2Dir,
+        timeoutMs: opts.timeoutMs,
+      });
+      verifyRes = null;
+      if (opts.verifyCmd && execRes.status === "done") {
+        verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
+      }
+      classified = classifyOutcomeWithVerify(execRes.status, verifyRes);
+      if (classified.status === "verify_failed" && !execRes.error) {
+        execRes.error = `verify command failed (exit ${verifyRes.exitCode}): ${verifyRes.outputTail}`;
+      }
+      const s2ArmKey = `${activeModel.provider || "default"}/${activeModel.model}:${activeModel.thinking || "off"}`;
+      recordOutcomeAndUpdate({
+        runId,
+        agentId: `${agentId}-s2`,
+        armKey: s2ArmKey,
+        routeResult,
+        outcomeKind: classified.outcomeKind,
+        verified: classified.verified,
+        costUsd: execRes.summary.costUsd,
+        wallMs: execRes.wallMs,
+        propensity: 1.0,
+        agentDir,
+        fleetHome,
+      });
+      totalCostUsd += execRes.summary.costUsd;
+      totalWallMs += execRes.wallMs;
+      totalTurns += execRes.summary.turns;
+      totalToolCalls += execRes.summary.toolCalls;
+      stageTrace.push({
+        stage: 2,
+        arm: s2ArmKey,
+        status: classified.status,
+        outcome: classified.outcomeKind,
+        cost_usd: Number(execRes.summary.costUsd.toFixed(6)),
+        wall_ms: execRes.wallMs,
+      });
+    }
+  }
+
+  const worktreeCleanup = await cleanupEphemeralWorktree(worktree, opts.retainWorktree);
+  const status = classified.status;
+  const error = execRes.error;
+  const summary = execRes.summary;
+
   const payload = {
     status,
     id: agentId,
     run_id: runId,
-    provider: resolvedModel.provider,
-    model: resolvedModel.model,
-    thinking: resolvedModel.thinking,
+    provider: activeModel.provider,
+    model: activeModel.model,
+    thinking: activeModel.thinking,
     role: opts.role,
     cwd: effectiveCwd,
     worktree: worktree ? worktree.wtPath : undefined,
     branch: worktree ? worktree.branch : undefined,
     worktree_cleanup: worktreeCleanup,
-    wall_ms: wallMs,
-    turns: summary.turns,
-    tool_calls: summary.toolCalls,
-    cost_usd: Number(summary.costUsd.toFixed(6)),
+    wall_ms: totalWallMs,
+    turns: totalTurns,
+    tool_calls: totalToolCalls,
+    cost_usd: Number(totalCostUsd.toFixed(6)),
     stop_reason: summary.stopReason,
+    verify_ok: verifyRes ? verifyRes.ok : undefined,
+    route_decision: routeResult ? routeResult.decision : undefined,
+    route_mode: routeResult ? routeResult.mode : undefined,
+    cascade_trace: stageTrace.length > 0 ? stageTrace : undefined,
     error,
     result: summary.result,
   };
@@ -452,17 +796,18 @@ async function executeSubagentRun(parsed, agentDir) {
       process.stdout.write(summary.result.endsWith("\n") ? summary.result : `${summary.result}\n`);
     }
     const modelTag = [
-      resolvedModel.provider ? `${resolvedModel.provider}/${resolvedModel.model}` : resolvedModel.model,
-      resolvedModel.thinking ? `:${resolvedModel.thinking}` : "",
+      activeModel.provider ? `${activeModel.provider}/${activeModel.model}` : activeModel.model,
+      activeModel.thinking ? `:${activeModel.thinking}` : "",
     ].join("");
     const meta = [
       `status=${status}`,
       `model=${modelTag}`,
       opts.role ? `role=${opts.role}` : "",
-      `wall=${formatDuration(wallMs)}`,
-      `turns=${summary.turns}`,
-      `tools=${summary.toolCalls}`,
-      `cost=$${summary.costUsd.toFixed(4)}`,
+      routeResult ? `route=${routeResult.decision}` : "",
+      `wall=${formatDuration(totalWallMs)}`,
+      `turns=${totalTurns}`,
+      `tools=${totalToolCalls}`,
+      `cost=$${totalCostUsd.toFixed(4)}`,
       worktree ? `branch=${worktree.branch}` : "",
       worktreeCleanup ? `worktree=${worktreeCleanup}` : "",
     ].filter(Boolean).join(" ");
@@ -471,6 +816,225 @@ async function executeSubagentRun(parsed, agentDir) {
   }
 
   return status === "done" ? 0 : 1;
+}
+
+function findRoutingBenchmarksDir(agentDir) {
+  const candidates = [
+    process.env.PI_ROUTING_BENCHMARKS_DIR,
+    join(agentDir, "benchmarks", "routing"),
+    join(__dirname, "..", "benchmarks", "routing"),
+  ];
+  try {
+    candidates.push(join(dirname(realpathSync(__dirname)), "benchmarks", "routing"));
+  } catch {
+    /* ignore */
+  }
+  for (const dir of candidates) {
+    if (dir && existsSync(join(dir, "tasks.mjs")) && existsSync(join(dir, "verify.mjs"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+async function executeSubagentCalibrate(parsed, agentDir) {
+  const { target, opts } = parsed;
+  const wasm = loadWasmCore(agentDir);
+  const artifacts = loadRouterArtifacts(agentDir);
+  if (!wasm || !artifacts.ok) {
+    console.error(`pi subagent calibrate: router core/encoder unavailable (${artifacts.ok ? "missing wasm" : artifacts.reason})`);
+    return 1;
+  }
+
+  const guardianPath = join(agentDir, "extensions", "guardian.ts");
+  if (!existsSync(guardianPath)) {
+    console.error(`pi subagent calibrate: guardian extension not found at ${guardianPath}`);
+    return 1;
+  }
+
+  const benchDir = findRoutingBenchmarksDir(agentDir);
+  if (!benchDir) {
+    console.error("pi subagent calibrate: benchmarks/routing/ suite not found.");
+    return 1;
+  }
+
+  const { ROUTING_TASKS } = await import(pathToFileURL(join(benchDir, "tasks.mjs")).href);
+  const {
+    classifyCalibrationOutcome,
+    detectTools,
+    gradeTaskWorkspace,
+    hasRequiredTools,
+    materializeTask,
+  } = await import(pathToFileURL(join(benchDir, "verify.mjs")).href);
+
+  const tools = detectTools();
+  const runnableTasks = ROUTING_TASKS.filter((t) => hasRequiredTools(t, tools));
+  if (runnableTasks.length === 0) {
+    console.error("pi subagent calibrate: no runnable calibration tasks for installed toolchains.");
+    return 1;
+  }
+
+  const { encoder, arms, localArmsPath } = artifacts;
+  const encodedPool = runnableTasks.map((task) => {
+    const feat = extractRouterFeatures({
+      instruction: task.instruction,
+      role: task.role,
+      verifyCmd: task.visibleCheck || "oracle",
+      cwd: null,
+    });
+    const enc = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
+    const sfIndices = Array.isArray(encoder.silentFlaw?.axisIndices)
+      ? encoder.silentFlaw.axisIndices
+      : Array.from({ length: encoder.dimensions.dSilent }, (_, i) => i);
+    const sfPhi = sfIndices.map((idx) => enc.phi[idx] ?? 0);
+    const sfDiff = Number(encoder.silentFlaw?.bias ?? 0.8);
+    return { task, phi: enc.phi, difficulty: enc.difficulty, sfPhi, sfDiff };
+  });
+
+  const existingLocal = readJsonSafe(localArmsPath);
+  const localDoc = existingLocal && existingLocal.schemaVersion === 1 && existingLocal.encoderId === encoder.encoderId && existingLocal.arms
+    ? existingLocal
+    : { schemaVersion: 1, encoderId: encoder.encoderId, arms: {} };
+
+  const calibratedArms = {};
+  const runId = `cal-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+  const runDir = join(getFleetHome(), "runs", runId);
+  const scratchRoot = mkdtempSync(join(tmpdir(), "pi-router-cal-"));
+  const calStartedAt = Date.now();
+  const calMaxWallMs = opts.timeoutMs * Math.max(1, opts.maxProbes * opts.efforts.length);
+  let totalSpentUsd = 0;
+
+  try {
+    for (const effort of opts.efforts) {
+      const armKey = `${target.provider}/${target.model}:${effort}`;
+      const prior = resolveArmPosterior(armKey, target.provider, target.model, effort, { ...arms, ...localDoc.arms }, encoder);
+      let curMean = prior.cleanMean.slice();
+      let curCov = prior.cleanCovUpper.slice();
+      let sfMean = prior.silentMean.slice();
+      let sfCov = prior.silentCovUpper.slice();
+      const remaining = encodedPool.slice();
+      const cleanObs = [];
+      const silentObs = [];
+      const probeLog = [];
+      let effortSpent = 0;
+
+      while (true) {
+        const stop = shouldStopCalibration({
+          probesRun: probeLog.length,
+          maxProbes: opts.maxProbes,
+          spentUsd: totalSpentUsd,
+          budgetUsd: opts.budgetUsd,
+          elapsedMs: Date.now() - calStartedAt,
+          maxWallMs: calMaxWallMs,
+          traceSigma: covTrace(curCov, curMean.length),
+          targetTrace: 1.2,
+          remainingCandidates: remaining.length,
+        });
+        if (stop) break;
+
+        const pick = selectNextCatProbeWasm(wasm, remaining, curMean, curCov);
+        if (pick.index < 0) break;
+        const [item] = remaining.splice(pick.index, 1);
+
+        const taskDir = join(scratchRoot, `${effort}-${item.task.id}`);
+        materializeTask(item.task, taskDir);
+        const agentId = `${effort}-${item.task.id}`;
+        const execRes = await runSingleChildInvocation({
+          instruction: item.task.instruction,
+          guardianPath,
+          resolvedModel: { provider: target.provider, model: target.model, thinking: effort },
+          role: item.task.role,
+          effectiveCwd: taskDir,
+          worktree: null,
+          runId,
+          agentId,
+          runDir,
+          agentDirOut: join(runDir, "agents", agentId),
+          timeoutMs: opts.timeoutMs,
+        });
+        const grade = gradeTaskWorkspace(item.task, taskDir, execRes.summary.result, tools);
+        const outcome = classifyCalibrationOutcome(execRes.status, grade.pass);
+        const cost = execRes.summary.costUsd;
+        totalSpentUsd += cost;
+        effortSpent += cost;
+
+        cleanObs.push({ phi: item.phi, difficulty: item.difficulty, y: outcome === "clean_pass" ? 1.0 : 0.0 });
+        const fitted = fitArmMapWasm(wasm, cleanObs, prior.cleanMean, prior.cleanCovUpper);
+        curMean = fitted.mean;
+        curCov = fitted.covUpper;
+
+        if (outcome !== "clean_pass") {
+          silentObs.push({ phi: item.sfPhi, difficulty: item.sfDiff, y: outcome === "silent_flaw" ? 1.0 : 0.0 });
+          const sfFitted = fitArmMapWasm(wasm, silentObs, prior.silentMean, prior.silentCovUpper);
+          sfMean = sfFitted.mean;
+          sfCov = sfFitted.covUpper;
+        }
+
+        probeLog.push({
+          task: item.task.id,
+          tier: item.task.tier,
+          outcome,
+          cost_usd: Number(cost.toFixed(6)),
+          wall_ms: execRes.wallMs,
+        });
+        if (!opts.json) {
+          process.stderr.write(
+            `[calibrate] ${armKey} [${probeLog.length}/${opts.maxProbes}] ${item.task.id} (${item.task.tier}) -> ${outcome} ($${cost.toFixed(4)}, ${formatDuration(execRes.wallMs)})\n`,
+          );
+        }
+      }
+
+      const armEntry = {
+        provider: target.provider,
+        model: target.model,
+        thinking: effort,
+        source: "calibrated",
+        verifiedCount: probeLog.length,
+        updatedAt: new Date().toISOString(),
+        cleanMean: curMean,
+        cleanCovUpper: curCov,
+        silentMean: sfMean,
+        silentCovUpper: sfCov,
+        resourceOffsets: prior.resourceOffsets,
+        drift: { cusum: 0, lastVerifiedMs: Date.now() },
+      };
+      localDoc.arms[armKey] = armEntry;
+      calibratedArms[armKey] = {
+        probes: probeLog.length,
+        clean_passes: probeLog.filter((p) => p.outcome === "clean_pass").length,
+        silent_flaws: probeLog.filter((p) => p.outcome === "silent_flaw").length,
+        honest_fails: probeLog.filter((p) => p.outcome === "honest_fail").length,
+        spent_usd: Number(effortSpent.toFixed(6)),
+        alpha_clean: Number(curMean[0].toFixed(3)),
+        cov_trace: Number(covTrace(curCov, curMean.length).toFixed(3)),
+        arm: opts.exportPr ? armEntry : undefined,
+        probe_log: probeLog,
+      };
+    }
+
+    writeJsonAtomic(localArmsPath, localDoc);
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+
+  const summaryOut = {
+    status: "calibrated",
+    encoder_id: encoder.encoderId,
+    local_arms_path: localArmsPath,
+    total_spent_usd: Number(totalSpentUsd.toFixed(6)),
+    arms: calibratedArms,
+  };
+  if (opts.json || opts.exportPr) {
+    process.stdout.write(`${JSON.stringify(summaryOut, null, 2)}\n`);
+  } else {
+    process.stdout.write(`Calibrated ${Object.keys(calibratedArms).length} arm(s) -> ${localArmsPath} (total $${totalSpentUsd.toFixed(4)})\n`);
+    for (const [k, v] of Object.entries(calibratedArms)) {
+      process.stdout.write(
+        `  ${k}: ${v.clean_passes}/${v.probes} clean, ${v.silent_flaws} silent_flaw, ${v.honest_fails} honest_fail, alpha=${v.alpha_clean}, tr(Cov)=${v.cov_trace}\n`,
+      );
+    }
+  }
+  return 0;
 }
 
 async function runSubagentCli(args) {
@@ -496,8 +1060,14 @@ async function runSubagentCli(args) {
     }
     return 0;
   }
+  if (parsed.action === "route") {
+    return executeSubagentRoute(parsed, agentDir, routing);
+  }
+  if (parsed.action === "calibrate") {
+    return executeSubagentCalibrate(parsed, agentDir);
+  }
 
-  return executeSubagentRun(parsed, agentDir);
+  return executeSubagentRun(parsed, agentDir, routing);
 }
 
 module.exports = {

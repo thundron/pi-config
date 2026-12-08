@@ -61,6 +61,9 @@ try {
 	cpSync(resolve(repoRoot, "bin", "pi-wrapper-policy.cjs"), join(wrapperDir, "pi-wrapper-policy.cjs"));
 	cpSync(resolve(repoRoot, "bin", "pi-subagent.cjs"), join(wrapperDir, "pi-subagent.cjs"));
 	cpSync(resolve(repoRoot, "bin", "pi-subagent-policy.cjs"), join(wrapperDir, "pi-subagent-policy.cjs"));
+	cpSync(resolve(repoRoot, "bin", "pi-router.cjs"), join(wrapperDir, "pi-router.cjs"));
+	cpSync(resolve(repoRoot, "bin", "pi-router-policy.cjs"), join(wrapperDir, "pi-router-policy.cjs"));
+	cpSync(resolve(repoRoot, "bin", "pi-router-features.cjs"), join(wrapperDir, "pi-router-features.cjs"));
 	cpSync(resolve(repoRoot, "bin", "pi.ps1"), join(wrapperDir, "pi.ps1"));
 	cpSync(resolve(repoRoot, "bin", "pi"), join(wrapperDir, "pi"));
 	if (process.platform !== "win32") chmodSync(join(wrapperDir, "pi"), 0o755);
