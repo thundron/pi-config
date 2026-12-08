@@ -40,7 +40,7 @@
  * License: MIT
  */
 
-import { exec, execSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	existsSync,
@@ -49,7 +49,6 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -71,7 +70,37 @@ import {
 } from "./lib/clock-line.ts";
 import { resolveRoleTools } from "./lib/subagent-safety.ts";
 
-const execAsync = promisify(exec);
+function gitExecAsync(args: string[], cwd: string, timeout: number): Promise<string> {
+	return new Promise((resolveGit, rejectGit) => {
+		const child = execFile(
+			"git",
+			args,
+			{
+				cwd,
+				timeout,
+				encoding: "utf8",
+				windowsHide: true,
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			},
+			(err, stdout) => {
+				if (err) rejectGit(err);
+				else resolveGit(stdout);
+			},
+		);
+		child.stdin?.end();
+	});
+}
+
+function gitExecSync(args: string[], cwd: string, timeout: number): string {
+	return execFileSync("git", args, {
+		cwd,
+		timeout,
+		encoding: "utf8",
+		windowsHide: true,
+		stdio: ["ignore", "pipe", "pipe"],
+		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+	});
+}
 
 // ─── identity ──────────────────────────────────────────────────────────────
 
@@ -503,21 +532,22 @@ async function gitInfoAsync(
 		}
 	}
 	try {
-		const [branchRes, headRes] = await Promise.all([
-			execAsync("git rev-parse --abbrev-ref HEAD", { cwd, timeout: 10_000 }),
-			execAsync("git rev-parse --short HEAD", { cwd, timeout: 10_000 }),
+		const [branchOut, headOut] = await Promise.all([
+			gitExecAsync(["rev-parse", "--abbrev-ref", "HEAD"], cwd, 10_000),
+			gitExecAsync(["rev-parse", "--short", "HEAD"], cwd, 10_000),
 		]);
 		let dirty: boolean | undefined;
 		if (!opts.skipDirty) {
-			const statusRes = await execAsync(
-				"git status --porcelain --untracked-files=no",
-				{ cwd, timeout: 15_000 },
+			const statusOut = await gitExecAsync(
+				["status", "--porcelain", "--untracked-files=no"],
+				cwd,
+				15_000,
 			);
-			dirty = statusRes.stdout.trim().length > 0;
+			dirty = statusOut.trim().length > 0;
 		}
 		const info: GitInfo = {
-			branch: branchRes.stdout.trim(),
-			head: headRes.stdout.trim(),
+			branch: branchOut.trim(),
+			head: headOut.trim(),
 			dirty,
 		};
 		_gitInfoCache.set(cwd, { info, t: now });
@@ -529,11 +559,11 @@ async function gitInfoAsync(
 
 function gitInfoSync(cwd: string, opts: { skipDirty?: boolean } = {}): GitInfo {
 	try {
-		const branch = execSync("git rev-parse --abbrev-ref HEAD", { cwd, encoding: "utf8", timeout: 10_000 }).trim();
-		const head = execSync("git rev-parse --short HEAD", { cwd, encoding: "utf8", timeout: 10_000 }).trim();
+		const branch = gitExecSync(["rev-parse", "--abbrev-ref", "HEAD"], cwd, 10_000).trim();
+		const head = gitExecSync(["rev-parse", "--short", "HEAD"], cwd, 10_000).trim();
 		let dirty: boolean | undefined;
 		if (!opts.skipDirty) {
-			const status = execSync("git status --porcelain --untracked-files=no", { cwd, encoding: "utf8", timeout: 15_000 });
+			const status = gitExecSync(["status", "--porcelain", "--untracked-files=no"], cwd, 15_000);
 			dirty = status.trim().length > 0;
 		}
 		return { branch, head, dirty };
@@ -796,7 +826,7 @@ export default function guardian(pi: ExtensionAPI): void {
 			lines.push(`head:      ${info.head ?? "?"}`);
 			lines.push(`dirty:     ${info.dirty ? "YES" : "no"}`);
 			try {
-				const diffstat = execSync("git diff --stat HEAD", { cwd, encoding: "utf8", timeout: 15_000 });
+				const diffstat = gitExecSync(["diff", "--stat", "HEAD"], cwd, 15_000);
 				if (diffstat.trim()) {
 					lines.push("");
 					lines.push("staged + unstaged changes:");

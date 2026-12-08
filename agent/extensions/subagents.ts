@@ -70,7 +70,6 @@ import { lstat, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import { pipeline } from "node:stream/promises";
 import { constants as zlibConstants, createZstdCompress, createZstdDecompress } from "node:zlib";
 import { execFile as execFileCb } from "node:child_process";
@@ -114,9 +113,41 @@ import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
 import { captureGoalWorkerUsage } from "./lib/goal-worker-usage.ts";
 
 // Use argv, not shell quoting (cmd.exe takes single quotes literally).
-const execFileAsync = promisify(execFileCb);
-function git(args: string[], cwd: string) {
-	return execFileAsync("git", args, { cwd });
+// Isolate from the parent's Windows console and close stdin immediately so git
+// cannot inherit/clobber console mode or prompt on CONIN$.
+function git(args: string[], cwd: string): Promise<{ stdout: string; stderr: string }> {
+	return new Promise((resolveGit, rejectGit) => {
+		const child = execFileCb(
+			"git",
+			args,
+			{
+				cwd,
+				windowsHide: true,
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			},
+			(err, stdout, stderr) => {
+				if (err) rejectGit(err);
+				else resolveGit({ stdout, stderr });
+			},
+		);
+		child.stdin?.end();
+	});
+}
+
+function killChildTree(child: ChildProcess, signal: NodeJS.Signals): boolean {
+	if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0 && typeof child.spawnfile === "string") {
+		try {
+			const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+			const killer = spawnProc(taskkill, ["/F", "/T", "/PID", String(child.pid)], {
+				stdio: "ignore",
+				windowsHide: true,
+			});
+			killer.once("error", () => { /* best-effort tree kill; fall back to child.kill below */ });
+		} catch {
+			/* best-effort tree kill; fall back to child.kill below */
+		}
+	}
+	return child.kill(signal);
 }
 
 // Opt in per worktree invocation, including the status Git runs internally
@@ -893,6 +924,7 @@ export default function (pi: ExtensionAPI) {
 				const child = spawnProc(invocation.command, invocation.args, {
 					cwd: record.cwd,
 					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
 					env: {
 						...inheritedEnv,
 						PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
@@ -939,9 +971,9 @@ export default function (pi: ExtensionAPI) {
 						record.stopReason = "timeout";
 						record.errorMessage = `child exceeded ${timeoutMs}ms deadline`;
 						persistAgent(record);
-						child.kill("SIGTERM");
+						killChildTree(child, "SIGTERM");
 						forceKillTimer = setTimeout(() => {
-							if (shouldTimeoutAgent(record.status)) child.kill("SIGKILL");
+							if (shouldTimeoutAgent(record.status)) killChildTree(child, "SIGKILL");
 						}, 5_000);
 					}, timeoutMs);
 				}
@@ -1344,7 +1376,7 @@ export default function (pi: ExtensionAPI) {
 	function cancelAgent(agent: LiveAgent): boolean {
 		if (agent.settled || agent.processExited) return false;
 		if (agent.record.status === "aborted") return false;
-		if (agent.child && !agent.child.kill("SIGTERM")) return false;
+		if (agent.child && !killChildTree(agent.child, "SIGTERM")) return false;
 		agent.record.status = "aborted";
 		persistAgent(agent.record);
 		return true;
