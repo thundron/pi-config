@@ -59,6 +59,8 @@ try {
 	const wrapper = join(wrapperDir, "pi-wrapper.cjs");
 	cpSync(resolve(repoRoot, "bin", "pi-wrapper.cjs"), wrapper);
 	cpSync(resolve(repoRoot, "bin", "pi-wrapper-policy.cjs"), join(wrapperDir, "pi-wrapper-policy.cjs"));
+	cpSync(resolve(repoRoot, "bin", "pi-subagent.cjs"), join(wrapperDir, "pi-subagent.cjs"));
+	cpSync(resolve(repoRoot, "bin", "pi-subagent-policy.cjs"), join(wrapperDir, "pi-subagent-policy.cjs"));
 	cpSync(resolve(repoRoot, "bin", "pi.ps1"), join(wrapperDir, "pi.ps1"));
 	cpSync(resolve(repoRoot, "bin", "pi"), join(wrapperDir, "pi"));
 	if (process.platform !== "win32") chmodSync(join(wrapperDir, "pi"), 0o755);

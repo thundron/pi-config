@@ -155,6 +155,30 @@ function resolveManagedCliPath(launcherPath, deps) {
   return { cliPath, installRoot };
 }
 
+function isSubagentCliInvocation(args) {
+  return args.length > 0 && args[0] === "subagent";
+}
+
+function resolveCliHintMode(args) {
+  if (args.length === 0 || META_SUBCOMMANDS.has(args[0])) return undefined;
+  let sawHelp = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === "--list-models") {
+      const next = args[i + 1];
+      const filter = next !== undefined && !next.startsWith("-") && !next.startsWith("@") ? next : undefined;
+      return { kind: "list-models", filter };
+    }
+    if (arg === "--help" || arg === "-h") {
+      sawHelp = true;
+    } else if (VALUE_FLAGS.has(arg) && i + 1 < args.length) {
+      i++;
+    }
+  }
+  return sawHelp ? { kind: "help" } : undefined;
+}
+
 function formatDetachedStdinError() {
   return [
     "pi (wrapper): stdin is not a TTY (open pipe with no input), so interactive mode cannot start.",
@@ -175,5 +199,7 @@ module.exports = {
   decideAfterPipeProbe,
   isValidManagedVersion,
   resolveManagedCliPath,
+  isSubagentCliInvocation,
+  resolveCliHintMode,
   formatDetachedStdinError,
 };

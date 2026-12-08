@@ -6,7 +6,7 @@
 // cmd.exe/spawnSync console-ownership bugs, and guards against Pi's
 // readPipedStdin() hanging indefinitely on detached/idle open stdin pipes.
 
-const { existsSync, fstatSync, readFileSync, realpathSync, statSync } = require("node:fs");
+const { existsSync, fstatSync, readFileSync, realpathSync, statSync, writeSync } = require("node:fs");
 const { delimiter, dirname, join, resolve } = require("node:path");
 const { spawn } = require("node:child_process");
 const { PassThrough, Readable } = require("node:stream");
@@ -17,7 +17,9 @@ const {
   decideInitialStdinStrategy,
   formatDetachedStdinError,
   inspectCliArgs,
+  isSubagentCliInvocation,
   parseStdinGraceMs,
+  resolveCliHintMode,
   resolveManagedCliPath,
   shouldBypassPromptHook,
 } = require("./pi-wrapper-policy.cjs");
@@ -226,14 +228,44 @@ function runSubprocess(target, args, stdinPlan) {
   });
 }
 
+function installCliHintFooter(rawArgs) {
+  if (process.env.PI_NO_ROUTING_HINT === "1") return;
+  const hint = resolveCliHintMode(rawArgs);
+  if (!hint) return;
+  process.on("exit", (code) => {
+    if (code !== 0) return;
+    try {
+      if (hint.kind === "list-models") {
+        const { loadModelRouting } = require("./pi-subagent.cjs");
+        const { formatModelRoutingFooter } = require("./pi-subagent-policy.cjs");
+        writeSync(2, formatModelRoutingFooter(loadModelRouting(), hint.filter));
+      } else {
+        writeSync(
+          2,
+          '\nSubagent CLI (pi-config): run "pi subagent --help" or "pi subagent models" for guarded subagent runs and task-based model routing.\n',
+        );
+      }
+    } catch {
+      /* best-effort stderr hint */
+    }
+  });
+}
+
 async function main() {
+  const rawArgs = process.argv.slice(2);
+  if (isSubagentCliInvocation(rawArgs)) {
+    const { runSubagentCli } = require("./pi-subagent.cjs");
+    const code = await runSubagentCli(rawArgs.slice(1));
+    process.exit(code);
+  }
+
   const realPi = findRealPi();
   if (!realPi) {
     console.error("pi (wrapper): real binary not found on PATH. Set PI_REAL explicitly.");
     process.exit(127);
   }
 
-  const rawArgs = process.argv.slice(2);
+  installCliHintFooter(rawArgs);
   const argInfo = inspectCliArgs(rawArgs);
   const promptFile =
     process.env.PI_PROMPT_FILE ||

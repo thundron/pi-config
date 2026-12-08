@@ -31,13 +31,13 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\install.ps1
 ```
 
-`install.ps1` installs both the Git Bash `pi` launcher and a native
-`pi.cmd` launcher under `%USERPROFILE%\.local\bin`, and puts that directory
-at the front of the user PATH if needed. Native Windows requires Developer
-Mode or elevation for symbolic links; without either, the installer safely
-falls back to same-volume hard links. **Re-run `install.ps1` after `git pull`**
-because Git can replace a hard-linked repo file during checkout. Existing
-real files are backed up to `*.pre-link.<ts>`.
+`install.ps1` installs the Git Bash `pi` launcher alongside native PowerShell
+(`pi.ps1`) and `cmd.exe` (`pi.cmd`) launchers under `%USERPROFILE%\.local\bin`,
+and puts that directory at the front of the user PATH if needed. Native Windows
+requires Developer Mode or elevation for symbolic links; without either, the
+installer safely falls back to same-volume hard links. **Re-run `install.ps1`
+after `git pull`** because Git can replace a hard-linked repo file during
+checkout. Existing real files are backed up to `*.pre-link.<ts>`.
 
 Open a new terminal and verify:
 
@@ -46,10 +46,10 @@ where.exe pi
 pi --version
 ```
 
-The `.local\bin` entries must appear before `%APPDATA%\npm`; PowerShell's
-`(Get-Command pi).Source` should end in `.local\bin\pi.cmd`. Windows Terminal
-users should also apply pi's Shift+Enter/Alt+Enter mappings documented in
-pi's `docs/terminal-setup.md`.
+The `.local\bin` entries must appear before `%APPDATA%\npm` and
+`%USERPROFILE%\.pi\agent\bin`; PowerShell's `(Get-Command pi).Source` should
+end in `.local\bin\pi.ps1`. Windows Terminal users should also apply pi's
+Shift+Enter/Alt+Enter mappings documented in pi's `docs/terminal-setup.md`.
 
 ### macOS / Linux / WSL PATH
 
@@ -91,9 +91,14 @@ Guardian still honors the legacy `PI_FLEET_*` env vars if you run that superviso
 | Live path                                            | → | Repo path                                  |
 | ---------------------------------------------------- | --- | ---------------------------------------- |
 | `~/.local/bin/pi`                                    | → | `bin/pi`                                 |
+| `~/.local/bin/pi.ps1` (Windows)                      | → | `bin/pi.ps1`                             |
 | `~/.local/bin/pi.cmd` (Windows)                      | → | `bin/pi.cmd`                             |
-| `~/.local/bin/pi-wrapper.cjs` (Windows)              | → | `bin/pi-wrapper.cjs`                     |
+| `~/.local/bin/pi-wrapper.cjs`                        | → | `bin/pi-wrapper.cjs`                     |
+| `~/.local/bin/pi-wrapper-policy.cjs`                 | → | `bin/pi-wrapper-policy.cjs`              |
+| `~/.local/bin/pi-subagent.cjs`                       | → | `bin/pi-subagent.cjs`                    |
+| `~/.local/bin/pi-subagent-policy.cjs`                | → | `bin/pi-subagent-policy.cjs`             |
 | `~/.pi/agent/system-prompt.txt`                      | → | `agent/system-prompt.txt`                |
+| `~/.pi/agent/model-routing.json`                     | → | `agent/model-routing.json`               |
 | `~/.pi/agent/extensions/goal-mode.ts`                | → | `agent/extensions/goal-mode.ts`          |
 | `~/.pi/agent/extensions/goal-mode.README.md`         | → | `agent/extensions/goal-mode.README.md`   |
 | `~/.pi/agent/extensions/subagents.ts`                | → | `agent/extensions/subagents.ts`          |
@@ -123,13 +128,23 @@ on which side is canonical.
 
 ## What's in here
 
-### `bin/pi` (+ `pi.cmd` / `pi-wrapper.cjs` on Windows)
+### `bin/pi` (+ `pi.ps1` / `pi.cmd` / `pi-wrapper.cjs` on Windows)
 
 Both the POSIX and native Windows wrappers load `bin/anthropic-prompt.ts`
 for chat. The hook uses `~/.pi/agent/system-prompt.txt` only when Pi's
 active provider is exactly `anthropic`, including after `/model` switches.
 Other providers keep their normal prompt. Subcommands such as `install`,
 `update`, and `auth` are forwarded untouched.
+
+For managed Node installs (`~/.pi/agent/bin/pi-launcher.js`), `pi-wrapper.cjs`
+resolves `current-version` and loads `cli.js` in-process instead of chaining
+`cmd.exe` and nested `spawnSync` Node processes. On Git Bash/Mintty sessions
+where ConPTY is disabled (`MSYS=disable_pcon`), `bin/pi` bridges interactive
+invocations through `winpty` when available. When stdin is a non-TTY open pipe
+(such as an IDE runner or wrapper that did not close stdin), `pi-wrapper.cjs`
+briefly probes for piped input (`PI_STDIN_TIMEOUT_MS`, default 250 ms), detaches
+idle pipes for `-p`/prompt invocations so Pi does not hang in `readPipedStdin()`,
+and fails fast with a diagnostic if bare interactive `pi` has no TTY.
 
 Auto-detects the real `pi` binary by walking `$PATH` and skipping
 itself, so it's portable across `/home/linuxbrew/.linuxbrew/bin/pi`
@@ -140,10 +155,30 @@ Escape hatches:
 
 - `PI_NO_SPOOF=1 pi …` — one-off bypass.
 - `PI_REAL=/path/to/pi pi …` — override the auto-detected real binary.
+- `PI_STDIN_WAIT=1 pi …` — wait indefinitely for slow piped stdin instead of
+  applying the idle-pipe grace window (`PI_STDIN_TIMEOUT_MS`).
+- `PI_NO_ROUTING_HINT=1 pi --list-models` — suppress the stderr task-routing
+  footer on `pi --list-models` and `pi --help`.
 - `rm ~/.local/bin/pi` — permanent disable; falls back to the real
   binary.
 - Edit `~/.pi/agent/system-prompt.txt` if Anthropic ever rotates the
   fingerprint.
+
+### `pi subagent` CLI (`bin/pi-subagent.cjs` + `agent/model-routing.json`)
+
+External callers (another LLM, shell user, or script) can dispatch isolated,
+guardian-enforced subagents directly from the CLI without loading `/skill:subagents`:
+
+- `pi subagent --help` — usage, roles (`explorer`, `worker`, `awaiter`), and
+  task-based model routing for both `openai-codex` and `anthropic`.
+- `pi subagent models [filter] [--json]` — live authenticated models from
+  `models-store.json` annotated with cost and recommended task tiers.
+- `pi subagent run --model <id> [--role ...] [--thinking ...] [--worktree-root ...] [--json] "<instruction>"`
+  — runs one guarded `pi -p --mode json` child with role tool allowlists,
+  ephemeral worktree cleanup, and wall-time/turns/cost telemetry.
+
+`pi --list-models` also appends a compact routing summary on `stderr` sourced
+from `agent/model-routing.json` (keeping `stdout` pipe-clean).
 
 The wrapper also steps aside automatically when you pass your own
 `--system-prompt` or `--system-prompt-file`.
@@ -329,6 +364,9 @@ compares planning guidance and an assumption review tool against real integratio
 bash tests/run-all.sh --quick
 bash tests/check-mcdc-pilot.sh
 bash tests/check-mcdc-subagent-safety.sh
+bash tests/check-mcdc-session-archive.sh
+bash tests/check-mcdc-pi-wrapper-policy.sh
+bash tests/check-mcdc-pi-subagent-policy.sh
 ```
 
 On native Windows, the focused MC/DC gate is also available as:
@@ -336,6 +374,9 @@ On native Windows, the focused MC/DC gate is also available as:
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pilot.ps1
 powershell -ExecutionPolicy Bypass -File tests/check-mcdc-subagent-safety.ps1
+powershell -ExecutionPolicy Bypass -File tests/check-mcdc-session-archive.ps1
+powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pi-wrapper-policy.ps1
+powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pi-subagent-policy.ps1
 ```
 
 ## Not upstreamable

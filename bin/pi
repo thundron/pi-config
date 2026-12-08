@@ -31,7 +31,7 @@ _pi_resolve_abs() {
 # Mintty winpty console bridge.
 _pi_is_non_interactive_args() {
   case "${1:-}" in
-    install|remove|uninstall|update|list|mcp|--version|-v|--help|-h|--list-models|--export)
+    subagent|install|remove|uninstall|update|list|mcp|--version|-v|--help|-h|--list-models|--export)
       return 0
       ;;
   esac
@@ -45,6 +45,20 @@ _pi_is_non_interactive_args() {
   return 1
 }
 
+# Return 0 if args invoke wrapper-handled subcommands or CLI model-routing hints.
+_pi_needs_node_wrapper() {
+  if [ "${1:-}" = "subagent" ]; then
+    return 0
+  fi
+  local _a
+  for _a in "$@"; do
+    case "$_a" in
+      --) return 1 ;;
+      --list-models|--help|-h) return 0 ;;
+    esac
+  done
+  return 1
+}
 
 _self_src="${BASH_SOURCE[0]:-$0}"
 _self="$(_pi_resolve_abs "$_self_src" || printf '%s' "$_self_src")"
@@ -91,10 +105,12 @@ if [ "$_is_msys" = "1" ] && [ -f "$_wrapper_cjs" ] && command -v node >/dev/null
   exec node "$_win_wrapper" "$@"
 fi
 
-# Non-TTY POSIX invocation (e.g., IDE/agent shell or script with an open idle
-# stdin pipe): route through pi-wrapper.cjs so readPipedStdin() cannot hang.
-if [ ! -t 0 ] && [ -f "$_wrapper_cjs" ] && command -v node >/dev/null 2>&1; then
-  exec node "$_wrapper_cjs" "$@"
+# POSIX delegation: route `pi subagent`, `--list-models`/`--help` routing hints,
+# and non-TTY invocations (open idle stdin pipes) through pi-wrapper.cjs.
+if [ -f "$_wrapper_cjs" ] && command -v node >/dev/null 2>&1; then
+  if [ ! -t 0 ] || _pi_needs_node_wrapper "$@"; then
+    exec node "$_wrapper_cjs" "$@"
+  fi
 fi
 
 # Auto-detect the real pi binary. Skips this wrapper by checking each

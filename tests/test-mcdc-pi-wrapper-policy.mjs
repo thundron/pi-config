@@ -250,7 +250,25 @@ assert.deepEqual(
 	{ cliPath, installRoot },
 );
 
-// ── 9. formatDetachedStdinError ─────────────────────────────────────────────
+// ── 9. isSubagentCliInvocation & resolveCliHintMode ──────────────────────────
+
+assert.equal(policy.isSubagentCliInvocation([]), false);
+assert.equal(policy.isSubagentCliInvocation(["--help"]), false);
+assert.equal(policy.isSubagentCliInvocation(["subagent", "models"]), true);
+
+assert.equal(policy.resolveCliHintMode([]), undefined);
+assert.equal(policy.resolveCliHintMode(["mcp", "--help"]), undefined);
+assert.equal(policy.resolveCliHintMode(["--", "--list-models"]), undefined);
+assert.deepEqual(policy.resolveCliHintMode(["--list-models"]), { kind: "list-models", filter: undefined });
+assert.deepEqual(policy.resolveCliHintMode(["--list-models", "anthropic"]), { kind: "list-models", filter: "anthropic" });
+assert.deepEqual(policy.resolveCliHintMode(["--list-models", "--offline"]), { kind: "list-models", filter: undefined });
+assert.deepEqual(policy.resolveCliHintMode(["--list-models", "@file.txt"]), { kind: "list-models", filter: undefined });
+assert.deepEqual(policy.resolveCliHintMode(["--help"]), { kind: "help" });
+assert.deepEqual(policy.resolveCliHintMode(["--model", "gpt-6.2-sol", "-h"]), { kind: "help" });
+assert.equal(policy.resolveCliHintMode(["--model"]), undefined);
+assert.equal(policy.resolveCliHintMode(["--continue"]), undefined);
+
+// ── 10. formatDetachedStdinError ─────────────────────────────────────────────
 
 const msg = policy.formatDetachedStdinError();
 assert.match(msg, /stdin is not a TTY/);

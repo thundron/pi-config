@@ -88,10 +88,10 @@ Supercov does not currently measure PowerShell or shell decisions. Changes to `i
 
 This is a ratchet, not a claim that the legacy repository already has 100% MC/DC.
 
-- **Now:** `agent/extensions/lib/multi-agent-mode.ts`, `agent/extensions/lib/subagent-safety.ts`, and `agent/extensions/lib/session-archive.ts` are enforced slices. Run `bash tests/check-mcdc-pilot.sh`, `bash tests/check-mcdc-subagent-safety.sh`, and `bash tests/check-mcdc-session-archive.sh`, or their `.ps1` equivalents on native Windows.
+- **Now:** `agent/extensions/lib/multi-agent-mode.ts`, `agent/extensions/lib/subagent-safety.ts`, `agent/extensions/lib/session-archive.ts`, `bin/pi-wrapper-policy.cjs`, and `bin/pi-subagent-policy.cjs` are enforced slices. Run `bash tests/check-mcdc-pilot.sh`, `bash tests/check-mcdc-subagent-safety.sh`, `bash tests/check-mcdc-session-archive.sh`, `bash tests/check-mcdc-pi-wrapper-policy.sh`, and `bash tests/check-mcdc-pi-subagent-policy.sh`, or their `.ps1` equivalents on native Windows.
 - **New safety logic:** new policy, permission, lifecycle, path-selection, installer, wrapper, and subprocess-control helpers must enter an enforced 100% slice with the change.
 - **Modified legacy logic:** do not reduce coverage. Prefer extracting the changed decision into a small pure helper, then bring that helper to 100% rather than excluding it.
-- **Completed safety slices:** recursive-spawn prevention, executable role capabilities, opt-in worker deadline validation, bounded sub-agent event logs, and session archive planning.
+- **Completed safety slices:** recursive-spawn prevention, executable role capabilities, opt-in worker deadline validation, bounded sub-agent event logs, session archive planning, wrapper stdin/managed-CLI policy, and `pi subagent` CLI parsing/routing policy.
 - **Expansion order:** guardian execution policy; wrapper executable discovery; installer link/copy decisions; remaining extension lifecycle code.
 - **No metric gaming:** do not add ignore directives, weaken assertions, change production behavior only to simplify instrumentation, or split expressions solely to make the denominator disappear.
 
