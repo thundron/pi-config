@@ -287,7 +287,7 @@ assert.equal(policy.resolveCliHintMode(["--continue"]), undefined);
 	const otherPi = path.join(otherDir, "pi");
 	const otherWrapper = path.join(otherDir, "pi-wrapper.cjs");
 
-	function makeFsDeps(realMap, existing = new Set(), caseInsensitive = false) {
+	function makeFsDeps(realMap, existing = new Set(), caseInsensitive = false, statMap = undefined) {
 		return {
 			caseInsensitive,
 			existsSync: (p) => existing.has(p),
@@ -295,6 +295,12 @@ assert.equal(policy.resolveCliHintMode(["--continue"]), undefined);
 				if (Object.prototype.hasOwnProperty.call(realMap, p)) return realMap[p];
 				throw new Error(`ENOENT: ${p}`);
 			},
+			statSync: statMap === undefined
+				? undefined
+				: (p) => {
+					if (Object.prototype.hasOwnProperty.call(statMap, p)) return statMap[p];
+					throw new Error(`ENOENT stat: ${p}`);
+				},
 		};
 	}
 
@@ -350,6 +356,74 @@ assert.equal(policy.resolveCliHintMode(["--continue"]), undefined);
 			),
 		),
 		true,
+	);
+
+	// NTFS/POSIX hard-link install: realpath differs, but sibling pi-wrapper.cjs shares (dev, ino) with selfFile.
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			localPiHardlink,
+			selfFile,
+			makeFsDeps(
+				{ [localPiHardlink]: localPiHardlink, [selfFile]: selfFile, [localWrapper]: localWrapper },
+				new Set([localWrapper]),
+				true,
+				{ [localWrapper]: { dev: 7n, ino: 999n }, [selfFile]: { dev: 7n, ino: 999n } },
+			),
+		),
+		true,
+	);
+	// Hard-link check negative vectors: zero ino, different dev, different ino, and throwing statSync
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			localPiHardlink,
+			selfFile,
+			makeFsDeps(
+				{ [localPiHardlink]: localPiHardlink, [selfFile]: selfFile, [localWrapper]: localWrapper },
+				new Set([localWrapper]),
+				true,
+				{ [localWrapper]: { dev: 7n, ino: 0n }, [selfFile]: { dev: 7n, ino: 0n } },
+			),
+		),
+		false,
+	);
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			localPiHardlink,
+			selfFile,
+			makeFsDeps(
+				{ [localPiHardlink]: localPiHardlink, [selfFile]: selfFile, [localWrapper]: localWrapper },
+				new Set([localWrapper]),
+				true,
+				{ [localWrapper]: { dev: 8n, ino: 999n }, [selfFile]: { dev: 7n, ino: 999n } },
+			),
+		),
+		false,
+	);
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			localPiHardlink,
+			selfFile,
+			makeFsDeps(
+				{ [localPiHardlink]: localPiHardlink, [selfFile]: selfFile, [localWrapper]: localWrapper },
+				new Set([localWrapper]),
+				true,
+				{ [localWrapper]: { dev: 7n, ino: 1000n }, [selfFile]: { dev: 7n, ino: 999n } },
+			),
+		),
+		false,
+	);
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			localPiHardlink,
+			selfFile,
+			makeFsDeps(
+				{ [localPiHardlink]: localPiHardlink, [selfFile]: selfFile, [localWrapper]: localWrapper },
+				new Set([localWrapper]),
+				true,
+				{},
+			),
+		),
+		false,
 	);
 
 	// Unrelated directory that happens to contain a different pi-wrapper.cjs

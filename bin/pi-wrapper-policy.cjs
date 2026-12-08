@@ -192,6 +192,17 @@ function pathsEqual(a, b, caseInsensitive) {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+function sameFileInode(a, b, statSync) {
+  if (typeof statSync !== "function") return false;
+  try {
+    const sa = statSync(a, { bigint: true });
+    const sb = statSync(b, { bigint: true });
+    return sa.ino !== 0n && sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
 function isSelfWrapperCandidate(candidate, selfFile, deps) {
   const realCandidate = canonicalPath(candidate, deps.realpathSync);
   const realSelf = canonicalPath(selfFile, deps.realpathSync);
@@ -210,10 +221,14 @@ function isSelfWrapperCandidate(candidate, selfFile, deps) {
     return true;
   }
 
-  // Handle mixed installs where ~/.local/bin/pi.cmd is a hard link or copy
-  // while ~/.local/bin/pi-wrapper.cjs is a symlink into <repo>/bin.
+  // Handle installs where ~/.local/bin/pi.cmd and ~/.local/bin/pi-wrapper.cjs are
+  // symlinks or NTFS/POSIX hard links pointing to <repo>/bin/pi-wrapper.cjs.
   const siblingWrapper = path.join(path.dirname(candidate), "pi-wrapper.cjs");
-  return deps.existsSync(siblingWrapper) && pathsEqual(canonicalPath(siblingWrapper, deps.realpathSync), realSelf, ci);
+  if (!deps.existsSync(siblingWrapper)) return false;
+  return (
+    pathsEqual(canonicalPath(siblingWrapper, deps.realpathSync), realSelf, ci) ||
+    sameFileInode(siblingWrapper, selfFile, deps.statSync)
+  );
 }
 
 function parseWrapperHops(raw) {

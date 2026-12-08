@@ -49,6 +49,7 @@ function findRealPi() {
   const selfDeps = {
     existsSync,
     realpathSync,
+    statSync,
     caseInsensitive: process.platform === "win32",
   };
   const names = process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi"] : ["pi"];
