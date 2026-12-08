@@ -109,8 +109,10 @@ if (-not $bash -and -not (Get-Command bash.exe -ErrorAction SilentlyContinue)) {
 
 $links = @(
     @("$BinDir\pi", "bin/pi"),
+    @("$BinDir\pi.ps1", "bin/pi.ps1"),
     @("$BinDir\pi.cmd", "bin/pi.cmd"),
     @("$BinDir\pi-wrapper.cjs", "bin/pi-wrapper.cjs"),
+    @("$BinDir\pi-wrapper-policy.cjs", "bin/pi-wrapper-policy.cjs"),
     @("$BinDir\anthropic-prompt.ts", "bin/anthropic-prompt.ts"),
     @("$PiHome\system-prompt.txt", "agent/system-prompt.txt"),
     @("$PiHome\extensions\guardian.ts", "agent/extensions/guardian.ts"),
@@ -197,5 +199,5 @@ if ($pathParts.Count -eq 0 -or $pathParts[0].TrimEnd("\") -ine $BinDir.TrimEnd("
 
 Write-Host "`ndone. Verify in a new terminal with: where.exe pi"
 Write-Host "The $BinDir entries should precede the npm-global entries."
-Write-Host "In PowerShell, (Get-Command pi).Source should be $BinDir\pi.cmd"
+Write-Host "In PowerShell, (Get-Command pi).Source should be $BinDir\pi.ps1"
 Write-Host "Note: hard links are the no-admin fallback. Re-run .\install.ps1 after git pull."

@@ -168,6 +168,8 @@ printf 'repo: %s\n\n' "$REPO_ROOT"
 
 printf '[symlinks]\n'
 link "$HOME/.local/bin/pi"                                "bin/pi"
+link "$HOME/.local/bin/pi-wrapper.cjs"                    "bin/pi-wrapper.cjs"
+link "$HOME/.local/bin/pi-wrapper-policy.cjs"             "bin/pi-wrapper-policy.cjs"
 link "$HOME/.local/bin/anthropic-prompt.ts"               "bin/anthropic-prompt.ts"
 link "$HOME/.pi/agent/system-prompt.txt"                  "agent/system-prompt.txt"
 link "$HOME/.pi/agent/extensions/guardian.ts"            "agent/extensions/guardian.ts"

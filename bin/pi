@@ -4,7 +4,7 @@
 # Override real binary: PI_REAL=/path/to/pi ...
 # Edit fingerprint:    ~/.pi/agent/system-prompt.txt
 #
-# Cross-platform: macOS (BSD coreutils, bash 3.2) + Linux/WSL (GNU coreutils).
+# Cross-platform: macOS (BSD coreutils, bash 3.2), Linux/WSL, and Git Bash/MSYS2.
 
 # Portable absolute-path resolver (realpath → readlink -f → while-symlink fallback).
 _pi_resolve_abs() {
@@ -27,11 +27,79 @@ _pi_resolve_abs() {
   printf '%s/%s\n' "$dir" "$(basename -- "$src")"
 }
 
+# Return 0 if args request a non-interactive/meta command that does not need a
+# Mintty winpty console bridge.
+_pi_is_non_interactive_args() {
+  case "${1:-}" in
+    install|remove|uninstall|update|list|mcp|--version|-v|--help|-h|--list-models|--export)
+      return 0
+      ;;
+  esac
+  local _a
+  for _a in "$@"; do
+    case "$_a" in
+      --) return 1 ;;
+      -p|--print|--mode|--version|-v|--help|-h|--list-models|--export) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+
+_self_src="${BASH_SOURCE[0]:-$0}"
+_self="$(_pi_resolve_abs "$_self_src" || printf '%s' "$_self_src")"
+_self_dir="$(dirname -- "$_self")"
+_wrapper_cjs="$_self_dir/pi-wrapper.cjs"
+
+# Git Bash / MSYS2 / Cygwin on Windows: delegate to pi-wrapper.cjs so managed Pi
+# runs in-process (no pi-launcher.js spawnSync hop) and open non-TTY pipes never
+# hang in readPipedStdin(). When Mintty disables ConPTY (MSYS=disable_pcon),
+# native Windows node.exe sees !stdin.isTTY on /dev/pty*; bridge via winpty.
+_is_msys=0
+case "${OSTYPE:-}" in
+  msys*|cygwin*) _is_msys=1 ;;
+esac
+if [ -n "${MSYSTEM:-}" ]; then
+  _is_msys=1
+fi
+
+if [ "$_is_msys" = "1" ] && [ -f "$_wrapper_cjs" ] && command -v node >/dev/null 2>&1; then
+  _win_wrapper="$_wrapper_cjs"
+  if command -v cygpath >/dev/null 2>&1; then
+    _win_wrapper="$(cygpath -w "$_wrapper_cjs")"
+    if [ -n "${PI_REAL:-}" ]; then
+      PI_REAL="$(cygpath -w "$PI_REAL")"
+      export PI_REAL
+    fi
+    if [ -n "${PI_PROMPT_FILE:-}" ]; then
+      PI_PROMPT_FILE="$(cygpath -w "$PI_PROMPT_FILE")"
+      export PI_PROMPT_FILE
+    fi
+  fi
+  if [ -t 0 ] && [ -t 1 ] && ! _pi_is_non_interactive_args "$@"; then
+    _tty_name="$(tty 2>/dev/null || true)"
+    case "$_tty_name" in
+      /dev/pty*)
+        if ! node -e 'process.exit(process.stdin.isTTY && process.stdout.isTTY ? 0 : 1)' 2>/dev/null; then
+          if command -v winpty >/dev/null 2>&1; then
+            exec winpty -- node "$_win_wrapper" "$@"
+          fi
+        fi
+        ;;
+    esac
+  fi
+  exec node "$_win_wrapper" "$@"
+fi
+
+# Non-TTY POSIX invocation (e.g., IDE/agent shell or script with an open idle
+# stdin pipe): route through pi-wrapper.cjs so readPipedStdin() cannot hang.
+if [ ! -t 0 ] && [ -f "$_wrapper_cjs" ] && command -v node >/dev/null 2>&1; then
+  exec node "$_wrapper_cjs" "$@"
+fi
+
 # Auto-detect the real pi binary. Skips this wrapper by checking each
 # $PATH entry in order and picking the first non-self match. Override
 # with PI_REAL=... in the environment if the heuristic picks wrong.
-_self_src="${BASH_SOURCE[0]:-$0}"
-_self="$(_pi_resolve_abs "$_self_src" || printf '%s' "$_self_src")"
 if [ -z "${PI_REAL:-}" ]; then
   IFS=':' read -ra _path_dirs <<< "$PATH"
   for _d in "${_path_dirs[@]}"; do
@@ -53,7 +121,7 @@ PI_PROMPT_FILE="${PI_PROMPT_FILE:-$HOME/.pi/agent/system-prompt.txt}"
 
 # Skip the spoof for subcommands (install/list/update/etc.) and meta flags
 # that don't make API calls — only inject for actual chat invocations.
-case "$1" in
+case "${1:-}" in
   install|remove|uninstall|update|list|config|mcp|auth|--version|-v|--help|-h|--list-models|--export)
     exec "$PI_REAL" "$@"
     ;;
@@ -73,4 +141,4 @@ for arg in "$@"; do
 done
 
 export PI_PROMPT_FILE
-exec "$PI_REAL" -e "$(dirname -- "$_self")/anthropic-prompt.ts" "$@"
+exec "$PI_REAL" -e "$_self_dir/anthropic-prompt.ts" "$@"

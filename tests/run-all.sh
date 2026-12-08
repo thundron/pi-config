@@ -66,6 +66,7 @@ case "$mode" in
     run_step "portfolio recovery"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-recovery.mjs
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
+    run_step "pi wrapper policy MC/DC" $JS_RUNTIME tests/test-mcdc-pi-wrapper-policy.mjs
     run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs
     run_step "autocomplete contract"  $JS_RUNTIME tests/test-autocomplete.mjs
     run_step "execpolicy drift"       $JS_RUNTIME tests/test-execpolicy-drift.mjs
@@ -110,6 +111,7 @@ case "$mode" in
     run_step "portfolio recovery"     "$JS_RUNTIME" --experimental-strip-types tests/test-portfolio-recovery.mjs
     run_step "typecheck"              $JS_RUNTIME tests/test-typecheck.mjs
     run_step "provider prompt"        $JS_RUNTIME --experimental-strip-types tests/test-anthropic-prompt.mjs
+    run_step "pi wrapper policy MC/DC" $JS_RUNTIME tests/test-mcdc-pi-wrapper-policy.mjs
     run_step "pi wrapper"             $JS_RUNTIME tests/test-pi-wrapper.mjs
     run_step "autocomplete contract"  $JS_RUNTIME tests/test-autocomplete.mjs
     run_step "execpolicy drift"       $JS_RUNTIME tests/test-execpolicy-drift.mjs

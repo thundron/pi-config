@@ -1,0 +1,179 @@
+"use strict";
+
+// Pure policy and path-resolution helpers for the Pi CLI wrappers.
+// Kept pure and dependency-injected so every Boolean decision can be verified
+// to 100% strict MC/DC.
+
+const path = require("node:path");
+
+const META_SUBCOMMANDS = new Set([
+  "install", "remove", "uninstall", "update", "list", "config", "mcp", "auth",
+]);
+
+const META_FLAGS = new Set([
+  "--version", "-v", "--help", "-h", "--list-models", "--export",
+]);
+
+const VALUE_FLAGS = new Set([
+  "--mode", "--provider", "--model", "--api-key",
+  "--system-prompt", "--system-prompt-file", "--append-system-prompt",
+  "--name", "-n", "--session", "--session-id", "--fork", "--session-dir",
+  "--models", "--tools", "-t", "--exclude-tools", "-xt", "--thinking",
+  "--export", "--extension", "-e", "--skill", "--prompt-template",
+  "--theme", "--use-theme", "--tui-mode", "--agent-dir",
+]);
+
+const DEFAULT_STDIN_GRACE_MS = 250;
+const MIN_STDIN_GRACE_MS = 10;
+const MAX_STDIN_GRACE_MS = 10_000;
+const MANAGED_PACKAGE_SEGMENTS = ["@earendil-works", "pi-coding-agent"];
+const MANAGED_VERSION_RE = /^[0-9A-Za-z._+-]+$/;
+
+function inspectCliArgs(args) {
+  let isMeta = args.length > 0 && META_SUBCOMMANDS.has(args[0]);
+  let isRpc = false;
+  let isPrint = false;
+  let hasOwnPrompt = false;
+  let hasPromptInput = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      if (i + 1 < args.length) hasPromptInput = true;
+      break;
+    }
+    if (META_FLAGS.has(arg)) {
+      isMeta = true;
+    }
+    if (arg === "--system-prompt" || arg === "--system-prompt-file") {
+      hasOwnPrompt = true;
+    }
+    if (arg === "-p" || arg === "--print") {
+      isPrint = true;
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("@") && (!next.startsWith("-") || next.startsWith("---"))) {
+        hasPromptInput = true;
+        i++;
+      }
+      continue;
+    }
+    if (arg === "--mode") {
+      const mode = args[i + 1];
+      if (mode !== undefined && !mode.startsWith("-")) {
+        if (mode === "rpc") isRpc = true;
+        else if (mode === "json" || mode === "text") isPrint = true;
+        i++;
+      }
+      continue;
+    }
+    if (VALUE_FLAGS.has(arg)) {
+      if (i + 1 < args.length) i++;
+      continue;
+    }
+    if (arg.startsWith("@") || !arg.startsWith("-")) {
+      hasPromptInput = true;
+    }
+  }
+
+  return { isMeta, isRpc, isPrint, hasOwnPrompt, hasPromptInput };
+}
+
+function shouldBypassPromptHook(input) {
+  return input.noSpoof || input.args.isMeta || input.args.hasOwnPrompt || !input.promptFileExists;
+}
+
+function classifyStdinHandle(input) {
+  if (input.isTTY) return "tty";
+  if (input.isFile || input.isCharDevice) return "eof-bounded";
+  return "pipe-or-socket";
+}
+
+function parseStdinGraceMs(raw) {
+  if (raw === undefined || raw === "") return DEFAULT_STDIN_GRACE_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < MIN_STDIN_GRACE_MS || parsed > MAX_STDIN_GRACE_MS) {
+    return DEFAULT_STDIN_GRACE_MS;
+  }
+  return Math.trunc(parsed);
+}
+
+function decideInitialStdinStrategy(input) {
+  if (input.args.isMeta || input.args.isRpc || input.waitForStdin) return "passthrough";
+  if (input.stdinKind !== "pipe-or-socket") return "passthrough";
+  return "probe-pipe";
+}
+
+function decideAfterPipeProbe(input) {
+  if (input.receivedData) return "forward-buffered";
+  if (input.ended || input.args.isPrint || input.args.hasPromptInput) return "detach-eof";
+  return "fail-no-tty";
+}
+
+function isValidManagedVersion(version) {
+  return version.length > 0 && version !== "." && version !== ".." && MANAGED_VERSION_RE.test(version);
+}
+
+function resolveManagedCliPath(launcherPath, deps) {
+  if (path.basename(launcherPath).toLowerCase() !== "pi-launcher.js") return undefined;
+  const agentDir = path.dirname(path.dirname(launcherPath));
+  const installRoot = path.join(agentDir, "install");
+  const currentFile = path.join(installRoot, "current-version");
+  if (!deps.existsSync(currentFile)) return undefined;
+
+  const currentVersion = deps.readFileSync(currentFile, "utf8").trim();
+  if (!isValidManagedVersion(currentVersion)) return undefined;
+
+  const packageDir = path.join(
+    installRoot,
+    "releases",
+    currentVersion,
+    "node_modules",
+    ...MANAGED_PACKAGE_SEGMENTS,
+  );
+  const pkgJsonPath = path.join(packageDir, "package.json");
+  if (!deps.existsSync(pkgJsonPath)) return undefined;
+
+  let pkg;
+  try {
+    pkg = JSON.parse(deps.readFileSync(pkgJsonPath, "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (!pkg || typeof pkg !== "object") return undefined;
+
+  let binRel;
+  if (typeof pkg.bin === "string") {
+    binRel = pkg.bin;
+  } else if (pkg.bin && typeof pkg.bin === "object" && typeof pkg.bin.pi === "string") {
+    binRel = pkg.bin.pi;
+  }
+  if (!binRel) return undefined;
+
+  const cliPath = path.resolve(packageDir, binRel);
+  const rel = path.relative(packageDir, cliPath);
+  if (rel.startsWith("..") || path.isAbsolute(rel) || !deps.isFileSync(cliPath)) return undefined;
+  return { cliPath, installRoot };
+}
+
+function formatDetachedStdinError() {
+  return [
+    "pi (wrapper): stdin is not a TTY (open pipe with no input), so interactive mode cannot start.",
+    "  - Interactive on Windows: run in Windows Terminal (PowerShell / cmd / Git Bash), or set MSYS=enable_pcon / use winpty in Mintty.",
+    "  - Non-interactive: pass -p \"<prompt>\" or pipe input on stdin (set PI_STDIN_WAIT=1 to wait for slow piped stdin).",
+  ].join("\n");
+}
+
+module.exports = {
+  DEFAULT_STDIN_GRACE_MS,
+  MIN_STDIN_GRACE_MS,
+  MAX_STDIN_GRACE_MS,
+  inspectCliArgs,
+  shouldBypassPromptHook,
+  classifyStdinHandle,
+  parseStdinGraceMs,
+  decideInitialStdinStrategy,
+  decideAfterPipeProbe,
+  isValidManagedVersion,
+  resolveManagedCliPath,
+  formatDetachedStdinError,
+};
