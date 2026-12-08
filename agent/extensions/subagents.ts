@@ -117,6 +117,7 @@ import {
 	createSessionTrajectoryTracker,
 	evaluateSubagentRunawayLimit,
 	isSubagentAuthError,
+	isSubagentPolicyRefusal,
 	previewSubagentRoute,
 	recordSubagentProviderHealth,
 	recordSubagentRouteOutcome,
@@ -1154,7 +1155,7 @@ export default function (pi: ExtensionAPI) {
 					eventsPath: string,
 					stderrPath: string,
 					limits: { budgetUsd?: number; maxTurns?: number; maxErrorStreak?: number },
-				): Promise<{ exitCode: number | null; status: AgentStatus; authFailed: boolean; stopReason?: string }> => {
+				): Promise<{ exitCode: number | null; status: AgentStatus; authFailed: boolean; policyRefused: boolean; stopReason?: string }> => {
 					const argv = buildSubagentChildArgv({
 						instruction: record.instruction,
 						guardianPath: GUARDIAN_EXTENSION_PATH,
@@ -1314,12 +1315,17 @@ export default function (pi: ExtensionAPI) {
 					}
 
 					let authFailed = false;
-					if (record.status === "error" && isSubagentAuthError(`${record.errorMessage ?? ""}\n${stderrTail}`)) {
+					let policyRefused = false;
+					const errCombined = `${record.errorMessage ?? ""}\n${stderrTail}`;
+					if (record.status === "error" && isSubagentAuthError(errCombined)) {
 						authFailed = true;
 						record.stopReason = "auth_error";
 						recordSubagentProviderHealth(activeProvider, "auth_failed", record.errorMessage ?? stderrTail, FLEET_HOME);
+					} else if (record.status === "error" && isSubagentPolicyRefusal(errCombined)) {
+						policyRefused = true;
+						record.stopReason = "policy_refusal";
 					}
-					return { exitCode: code, status: record.status, authFailed, stopReason: record.stopReason };
+					return { exitCode: code, status: record.status, authFailed, policyRefused, stopReason: record.stopReason };
 				};
 
 				const attemptStart = nowMs();
@@ -1355,13 +1361,15 @@ export default function (pi: ExtensionAPI) {
 				if (autoMeta) {
 					const s1Outcome = attempt.authFailed
 						? "auth_error"
-						: currentStatus === "aborted"
-							? "aborted"
-							: currentStatus === "done"
-								? (verifyCmd ? "clean_pass" : "unverified_done")
-								: (verifyPass === false ? "silent_flaw" : "honest_fail");
+						: attempt.policyRefused
+							? "policy_refusal"
+							: currentStatus === "aborted"
+								? "aborted"
+								: currentStatus === "done"
+									? (verifyCmd ? "clean_pass" : "unverified_done")
+									: (verifyPass === false ? "silent_flaw" : "honest_fail");
 					// Symmetric verifier-only guard: never update quality posteriors without verifyCmd.
-					const s1Verified = !attempt.authFailed && currentStatus !== "aborted" && Boolean(verifyCmd);
+					const s1Verified = !attempt.authFailed && !attempt.policyRefused && currentStatus !== "aborted" && Boolean(verifyCmd);
 					recordSubagentRouteOutcome({
 						runId: rid,
 						agentId: autoMeta.cascadeStage2 ? `${id}-s1` : id,
@@ -1381,9 +1389,12 @@ export default function (pi: ExtensionAPI) {
 						&& currentStatus !== "aborted"
 						&& attempt.stopReason !== "budget_exceeded"
 						&& !(attempt.authFailed && autoMeta.cascadeStage2?.provider === record.provider)
+						&& !(attempt.policyRefused && autoMeta.cascadeStage2?.provider === record.provider)
 						&& !sessionShuttingDown;
 
+					let escalated = false;
 					if (canEscalate && autoMeta.cascadeStage2 && checkSubagentProviderAuth(autoMeta.cascadeStage2.provider, { fleetHome: FLEET_HOME }).ready) {
+						escalated = true;
 						trajectory.onEscalation();
 						const s2 = autoMeta.cascadeStage2;
 						record.escalatedFrom = autoMeta.armKey;
@@ -1434,12 +1445,14 @@ export default function (pi: ExtensionAPI) {
 						}
 						const s2Outcome = attempt.authFailed
 							? "auth_error"
-							: currentStatus === "aborted"
-								? "aborted"
-								: currentStatus === "done"
-									? (verifyCmd ? "clean_pass" : "unverified_done")
-									: (s2VerifyPass === false ? "silent_flaw" : "honest_fail");
-						const s2Verified = !attempt.authFailed && currentStatus !== "aborted" && Boolean(verifyCmd);
+							: attempt.policyRefused
+								? "policy_refusal"
+								: currentStatus === "aborted"
+									? "aborted"
+									: currentStatus === "done"
+										? (verifyCmd ? "clean_pass" : "unverified_done")
+										: (s2VerifyPass === false ? "silent_flaw" : "honest_fail");
+						const s2Verified = !attempt.authFailed && !attempt.policyRefused && currentStatus !== "aborted" && Boolean(verifyCmd);
 						recordSubagentRouteOutcome({
 							runId: rid,
 							agentId: `${id}-s2`,
@@ -1452,6 +1465,98 @@ export default function (pi: ExtensionAPI) {
 							propensity: 1.0,
 							fleetHome: FLEET_HOME,
 						});
+					}
+
+					// Prompt-scoped cross-provider failover on provider policy refusal under model: "auto"
+					if (!escalated && attempt.policyRefused && !args.provider && record.provider && !sessionShuttingDown) {
+						const refusedProvider = record.provider;
+						const foRouted = resolveAutoSubagentRoute({
+							instruction: args.instruction,
+							role: args.role,
+							cwd: previewCwd,
+							hasWorktree: Boolean(args.worktree_root),
+							thinking: args.thinking,
+							verifyCmd: args.verify_cmd,
+							budgetUsd: args.budget_usd,
+							explore: args.explore,
+							allowAvoid: args.allow_avoid,
+							skipRecon: true,
+							fallbackOnAbstain: args.fallback_on_abstain,
+							unhealthyProviders: [refusedProvider],
+							fleetHome: FLEET_HOME,
+							availableModels: ctx.modelRegistry?.getAvailable?.() as readonly LiveRegistryModel[] | undefined,
+						});
+						if (foRouted.ok && foRouted.provider !== refusedProvider) {
+							trajectory.onEscalation();
+							record.escalatedFrom = autoMeta.armKey;
+							record.provider = foRouted.provider;
+							record.model = foRouted.model;
+							record.thinking = foRouted.thinking ?? resolveChildThinking(args.thinking, loadRoleSpec(args.role));
+							record.timedOut = false;
+							record.errorMessage = undefined;
+							record.stopReason = undefined;
+							record.verifyOk = undefined;
+							liveAgent.processExited = false;
+							if (record.worktree && ownedWorktrees.has(record.worktree)) {
+								try {
+									await worktreeGit(["reset", "--hard", "HEAD"], record.worktree);
+									await worktreeGit(["clean", "-fd"], record.worktree);
+								} catch {
+									/* best-effort worktree reset before failover */
+								}
+							}
+							const foStart = nowMs();
+							const priorCost = record.costUsd ?? 0;
+							const remainingBudgetUsd =
+								args.budget_usd !== undefined ? Math.max(0.0001, args.budget_usd - priorCost) : undefined;
+							attempt = await runChildAttempt(
+								record.provider,
+								record.model,
+								record.thinking,
+								join(ad, "events-failover.jsonl"),
+								join(ad, "stderr-failover.log"),
+								{
+									budgetUsd: remainingBudgetUsd,
+									maxTurns: args.max_turns,
+									maxErrorStreak: args.max_error_streak,
+								},
+							);
+							exitCode = attempt.exitCode;
+							currentStatus = attempt.status;
+							let foVerifyPass: boolean | undefined;
+							if (verifyCmd && currentStatus === "done") {
+								const vrFo = await runVerifyCmd(verifyCmd, record.cwd, timeoutMs ?? 120_000);
+								foVerifyPass = vrFo.ok;
+								record.verifyOk = vrFo.ok;
+								if (!vrFo.ok) {
+									record.status = "error";
+									currentStatus = "error";
+									record.errorMessage = `verify_cmd failed after failover: ${vrFo.detail}`;
+								}
+							}
+							const foOutcome = attempt.authFailed
+								? "auth_error"
+								: attempt.policyRefused
+									? "policy_refusal"
+									: currentStatus === "aborted"
+										? "aborted"
+										: currentStatus === "done"
+											? (verifyCmd ? "clean_pass" : "unverified_done")
+											: (foVerifyPass === false ? "silent_flaw" : "honest_fail");
+							const foVerified = !attempt.authFailed && !attempt.policyRefused && currentStatus !== "aborted" && Boolean(verifyCmd);
+							recordSubagentRouteOutcome({
+								runId: rid,
+								agentId: `${id}-failover`,
+								armKey: foRouted.armKey,
+								routeResult: foRouted.routeResult,
+								outcomeKind: foOutcome,
+								verified: foVerified,
+								costUsd: Math.max(0, (record.costUsd ?? 0) - priorCost),
+								wallMs: Math.max(0, nowMs() - foStart),
+								propensity: 1.0,
+								fleetHome: FLEET_HOME,
+							});
+						}
 					}
 				} else if (verifyCmd && record.provider && record.model) {
 					// Passive online calibration + automatic CUSUM/staleness re-calibration on explicit verified runs.
@@ -1467,12 +1572,14 @@ export default function (pi: ExtensionAPI) {
 					if (passiveCtx) {
 						const passiveOutcome = attempt.authFailed
 							? "auth_error"
-							: currentStatus === "aborted"
-								? "aborted"
-								: currentStatus === "done"
-									? "clean_pass"
-									: (verifyPass === false ? "silent_flaw" : "honest_fail");
-						const passiveVerified = !attempt.authFailed && currentStatus !== "aborted";
+							: attempt.policyRefused
+								? "policy_refusal"
+								: currentStatus === "aborted"
+									? "aborted"
+									: currentStatus === "done"
+										? "clean_pass"
+										: (verifyPass === false ? "silent_flaw" : "honest_fail");
+						const passiveVerified = !attempt.authFailed && !attempt.policyRefused && currentStatus !== "aborted";
 						recordSubagentRouteOutcome({
 							runId: rid,
 							agentId: id,
@@ -2210,7 +2317,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available), or pass model "auto" (ideally with verify_cmd and optional budget_usd/max_turns/max_error_streak runaway caps) to invoke the calibrated Bayesian IRT task router with automatic provider auth failover and verified cascades. Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants; claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. On Anthropic, use claude-opus-5-5 with thinking "medium" for core/complex implementation and review, claude-sonnet-5-5 with thinking "low" for explorer lookups and well-specified routine modules (or "medium" for standard work), claude-haiku-5-5 with thinking "low" for non-code/mechanical tasks (awaiter, polling, log triage), and reserve claude-fable-5-2 ("medium"/"high") for the hardest open-ended frontier problems. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nPrefer passing model "auto" (ideally with verify_cmd and runaway caps like budget_usd / max_turns / max_error_streak) to invoke the calibrated Bayesian IRT task router with automatic provider auth + content-policy failover and verified cascades — or choose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available; never spend Opus/Astra on read-only explorer recon). Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants; claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. On Anthropic, use claude-opus-5-5 with thinking "medium" for core/complex implementation and review, claude-sonnet-5-5 with thinking "low" for explorer lookups and well-specified routine modules (or "medium" for standard work), claude-haiku-5-5 with thinking "low" for non-code/mechanical tasks (awaiter, polling, log triage), and reserve claude-fable-5-2 ("medium"/"high") for the hardest open-ended frontier problems. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}

@@ -29,6 +29,7 @@ const {
   formatSubagentHelp,
   formatSubagentModelsTable,
   isAuthErrorText,
+  isPolicyRefusalText,
   parseModelRoutingJson,
   parseSubagentCliArgs,
   resolveSubagentCliModelAndThinking,
@@ -520,13 +521,17 @@ async function runSingleChildInvocation({
     if (resolvedModel.provider) {
       recordProviderHealth(resolvedModel.provider, "auth_failed", error, fleetHome || getFleetHome());
     }
+  } else if (status === "error" && isPolicyRefusalText(`${error || ""}\n${stderrTail}`)) {
+    // Content/cybersecurity policy refusal is prompt-scoped, not a provider auth outage:
+    // never trip provider-health.json, quarantine from quality posteriors, and allow failover.
+    status = "policy_refusal";
   }
 
   return { status, error, wallMs, summary };
 }
 
 function classifyOutcomeWithVerify(childStatus, verifyRes, hasVerifyCmd = false) {
-  if (childStatus === "auth_error" || childStatus === "aborted") {
+  if (childStatus === "auth_error" || childStatus === "policy_refusal" || childStatus === "aborted") {
     return { status: childStatus, outcomeKind: childStatus, verified: false };
   }
   if (childStatus !== "done") {
@@ -857,7 +862,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       classified.status !== "done"
       && classified.status !== "aborted"
       && classified.status !== "budget_exceeded"
-      && !(classified.status === "auth_error" && cascadePlan.stage2.provider === activeModel.provider);
+      && !(classified.status === "auth_error" && cascadePlan.stage2.provider === activeModel.provider)
+      && !(classified.status === "policy_refusal" && cascadePlan.stage2.provider === activeModel.provider);
 
     if (canEscalate && checkProviderAuth(cascadePlan.stage2.provider, { fleetHome }).ready) {
       if (worktree) {
@@ -918,6 +924,119 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       stageTrace.push({
         stage: 2,
         arm: s2ArmKey,
+        status: classified.status,
+        outcome: classified.outcomeKind,
+        cost_usd: Number(execRes.summary.costUsd.toFixed(6)),
+        wall_ms: execRes.wallMs,
+      });
+    }
+  }
+
+  // Prompt-scoped cross-provider failover when a provider refuses content under `--model auto`
+  // without an explicit `--provider` pin (e.g. Codex cybersecurity filter -> Anthropic).
+  if (isAuto && !opts.provider && classified.status === "policy_refusal" && activeModel.provider) {
+    const refusedProvider = activeModel.provider;
+    const altRoute = routeTask({
+      instruction,
+      role: opts.role,
+      cwd: baseCwd,
+      hasWorktree: Boolean(opts.worktreeRoot),
+      verifyCmd: opts.verifyCmd,
+      budgetUsd: opts.budgetUsd,
+      maxWallMs: opts.maxWallMs,
+      timeoutMs: opts.timeoutMs,
+      explore: opts.explore,
+      allowAvoid: opts.allowAvoid,
+      skipReconCheck: true,
+      unhealthyProviders: [refusedProvider],
+      agentDir,
+      fleetHome,
+      routing,
+    });
+    const altKey =
+      altRoute.decision === "direct"
+        ? altRoute.selected
+        : altRoute.decision === "cascade" && altRoute.cascade
+          ? altRoute.cascade.stage1
+          : (opts.fallbackOnAbstain ? altRoute.safestFallback : null);
+    let altModel = parseArmKey(altKey);
+    if (altModel && opts.thinking) {
+      altModel = { ...altModel, thinking: opts.thinking };
+    }
+    if (altModel && altModel.provider && altModel.provider !== refusedProvider && checkProviderAuth(altModel.provider, { fleetHome }).ready) {
+      if (stageTrace.length === 0) {
+        stageTrace.push({
+          stage: 1,
+          arm: s1ArmKey,
+          status: classified.status,
+          outcome: classified.outcomeKind,
+          cost_usd: Number(execRes.summary.costUsd.toFixed(6)),
+          wall_ms: execRes.wallMs,
+        });
+      }
+      if (!opts.json) {
+        process.stderr.write(
+          `[pi router] provider "${refusedProvider}" refused prompt (policy_refusal); failing over to ${altModel.provider}/${altModel.model}:${altModel.thinking}\n`,
+        );
+      }
+      if (worktree) {
+        try {
+          await gitRun(["reset", "--hard", "HEAD"], worktree.wtPath);
+          await gitRun(["clean", "-fd"], worktree.wtPath);
+        } catch {
+          /* best-effort worktree reset before failover */
+        }
+      }
+      activeModel = altModel;
+      const foDir = join(runDir, "agents", `${agentId}-failover`);
+      const remainingBudgetUsd =
+        opts.budgetUsd !== undefined ? Math.max(0.0001, opts.budgetUsd - totalCostUsd) : undefined;
+      execRes = await runSingleChildInvocation({
+        instruction,
+        guardianPath,
+        resolvedModel: activeModel,
+        role: opts.role,
+        effectiveCwd,
+        worktree,
+        runId,
+        agentId: `${agentId}-failover`,
+        runDir,
+        agentDirOut: foDir,
+        timeoutMs: opts.timeoutMs,
+        budgetUsd: remainingBudgetUsd,
+        maxTurns: opts.maxTurns,
+        maxErrorStreak: opts.maxErrorStreak,
+        fleetHome,
+      });
+      verifyRes = null;
+      if (opts.verifyCmd && execRes.status === "done") {
+        verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
+      }
+      classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
+      if (classified.status === "verify_failed" && !execRes.error) {
+        execRes.error = `verify command failed (exit ${verifyRes.exitCode}): ${verifyRes.outputTail}`;
+      }
+      const foArmKey = `${activeModel.provider}/${activeModel.model}:${activeModel.thinking || "off"}`;
+      recordOutcomeAndUpdate({
+        runId,
+        agentId: `${agentId}-failover`,
+        armKey: foArmKey,
+        routeResult: altRoute,
+        outcomeKind: classified.outcomeKind,
+        verified: classified.verified,
+        costUsd: execRes.summary.costUsd,
+        wallMs: execRes.wallMs,
+        propensity: 1.0,
+        agentDir,
+        fleetHome,
+      });
+      totalCostUsd += execRes.summary.costUsd;
+      totalWallMs += execRes.wallMs;
+      totalTurns += execRes.summary.turns;
+      totalToolCalls += execRes.summary.toolCalls;
+      stageTrace.push({
+        stage: stageTrace.length + 1,
+        arm: foArmKey,
         status: classified.status,
         outcome: classified.outcomeKind,
         cost_usd: Number(execRes.summary.costUsd.toFixed(6)),

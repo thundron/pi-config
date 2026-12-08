@@ -199,6 +199,7 @@ interface PiSubagentPolicyModule {
 	DEFAULT_MODEL_ROUTING: Record<string, unknown>;
 	parseModelRoutingJson(raw: string): Record<string, unknown>;
 	isAuthErrorText(text: unknown): boolean;
+	isPolicyRefusalText(text: unknown): boolean;
 	evaluateLiveRunawayLimit(
 		state: { costUsd: number; turns: number; errorStreak: number },
 		limits: { budgetUsd?: number; maxTurns?: number; maxErrorStreak?: number },
@@ -361,6 +362,12 @@ export function isSubagentAuthError(text: unknown): boolean {
 	const mods = loadRouterModules();
 	if (!mods || typeof mods.policy.isAuthErrorText !== "function") return false;
 	return Boolean(mods.policy.isAuthErrorText(text));
+}
+
+export function isSubagentPolicyRefusal(text: unknown): boolean {
+	const mods = loadRouterModules();
+	if (!mods || typeof mods.policy.isPolicyRefusalText !== "function") return false;
+	return Boolean(mods.policy.isPolicyRefusalText(text));
 }
 
 export function evaluateSubagentRunawayLimit(
@@ -583,7 +590,7 @@ export function recordSubagentRouteOutcome(input: {
 	agentId: string;
 	armKey: string;
 	routeResult: RouterDecisionPayload;
-	outcomeKind: "clean_pass" | "honest_fail" | "silent_flaw" | "unverified_done" | "auth_error" | "aborted";
+	outcomeKind: "clean_pass" | "honest_fail" | "silent_flaw" | "unverified_done" | "auth_error" | "policy_refusal" | "aborted";
 	verified: boolean;
 	costUsd: number;
 	wallMs: number;

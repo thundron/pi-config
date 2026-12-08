@@ -85,7 +85,8 @@ Optional:
 - `model: "auto"` — delegates model & thinking selection to the Zig/WASM Bayesian
   IRT router (`pi-router.cjs`), feeding live Channel-3 session trajectory signals
   (context fill, tool/test error streaks, edit thrashing) plus Channel-2 static
-  codebase inspection, with automatic provider auth preflight and failover. Attach
+  codebase inspection, with automatic provider auth + content-policy failover
+  (e.g. Codex cybersecurity refusal → Anthropic). Attach
   `verify_cmd` to enable verified two-stage cascades and Stage-3 online Bayesian
   updates (and also passively calibrates / re-calibrates posteriors via CUSUM
   drift detection on explicit-model verified runs); optional flags `budget_usd`, `explore`, `skip_recon`, and

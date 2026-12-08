@@ -15,6 +15,7 @@ import {
 	createSessionTrajectoryTracker,
 	evaluateSubagentRunawayLimit,
 	isSubagentAuthError,
+	isSubagentPolicyRefusal,
 	previewSubagentRoute,
 	recordSubagentProviderHealth,
 	resolveAutoSubagentRoute,
@@ -143,6 +144,8 @@ try {
 
 	assert.equal(isSubagentAuthError("HTTP 401 Unauthorized: token expired"), true);
 	assert.equal(isSubagentAuthError("TypeError: undefined is not a function"), false);
+	assert.equal(isSubagentPolicyRefusal("Codex error: This content was flagged for possible cybersecurity risk."), true);
+	assert.equal(isSubagentPolicyRefusal("TypeError: undefined is not a function"), false);
 	assert.equal(
 		evaluateSubagentRunawayLimit({ costUsd: 0.5, turns: 12, errorStreak: 0 }, { maxTurns: 12 }).status,
 		"turn_limit",

@@ -218,6 +218,10 @@ error even if the child emits a late graceful result while shutting down.
   over to the next healthy provider. Mid-run auth failures (`401`/`403` /
   expired token) trip the circuit breaker immediately and are quarantined
   (`verified: false`) so they never corrupt Bayesian quality posteriors.
+  Provider content/policy refusals (e.g. Codex cybersecurity filter) are
+  likewise quarantined without tripping global auth health, and under
+  `model: "auto"` (without an explicit `provider` pin) automatically fail
+  over to the next healthy provider.
 - **Live runaway kill switches**: optional `budget_usd`, `max_turns`, and
   `max_error_streak` limits are evaluated continuously on the child's JSONL
   event stream (`message_end`, `tool_execution_end`), terminating runaway

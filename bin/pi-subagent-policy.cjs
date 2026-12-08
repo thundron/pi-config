@@ -21,6 +21,7 @@ const MAX_ERROR_STREAK = 50;
 const AUTH_READY_TTL_MS = 5 * 60 * 1000;
 const AUTH_FAILED_TTL_MS = 10 * 60 * 1000;
 const AUTH_ERROR_RE = /\b(?:401|403|unauthorized|invalid_api_key|invalid api key|token expired|expired token|re-authenticate|authentication failed|not_ready|pi auth login|oauth[^\n]{0,30}expired|credentials[^\n]{0,30}(?:missing|expired|invalid))\b/i;
+const POLICY_REFUSAL_RE = /\b(?:flagged for possible cybersecurity risk|cybersecurity risk|content_filter|content policy|usage policy|safety policy|safety filter|policy violation|refused due to (?:safety|policy)|blocked by content filter)\b/i;
 
 const DEFAULT_MODEL_ROUTING = {
   version: 1,
@@ -344,6 +345,9 @@ function parseRunSubcommand(rest) {
     if (arg === "--model" || arg === "-m") {
       const taken = takeFlagValue(rest, i, arg);
       if (taken.error) return { action: "error", message: taken.error };
+      if (!taken.value.trim()) {
+        return { action: "error", message: 'Invalid --model: must not be empty. Pass a model ID or "auto".' };
+      }
       opts.model = taken.value;
       i = taken.nextIndex;
       continue;
@@ -424,8 +428,8 @@ function parseRunSubcommand(rest) {
     positional.push(arg);
   }
 
-  if (!opts.model || !opts.model.trim()) {
-    return { action: "error", message: 'Missing required --model <id|auto>. Run "pi subagent models" to inspect recommended models.' };
+  if (!opts.model) {
+    opts.model = "auto";
   }
   const checked = validateInstructionInput(positional, opts.instructionFile);
   if (checked.error) return { action: "error", message: checked.error };
@@ -766,15 +770,15 @@ function formatSubagentHelp(routing) {
     "pi subagent - Run isolated, guardian-enforced Pi subagents from the CLI",
     "",
     "Usage:",
-    "  pi subagent run --model <id|auto> [options] [--] <instruction>",
-    "  pi subagent run --model <id|auto> [options] --instruction-file <path|->",
+    "  pi subagent run [options] [--] <instruction>          (defaults to --model auto)",
+    "  pi subagent run [options] --instruction-file <path|->",
     "  pi subagent route [options] [--] <instruction>",
     "  pi subagent calibrate <provider/model> [--efforts low,medium,high] [--max-probes 12]",
     "  pi subagent models [filter] [--json]",
     "  pi subagent --help",
     "",
     "Run options:",
-    "  -m, --model <id|auto>       Required. Model ID (bare ID, provider/id, id:thinking, or auto)",
+    "  -m, --model <id|auto>       Model ID (bare ID, provider/id, id:thinking, or auto; default: auto)",
     "      --provider <name>       Explicit provider override (default: settings.json defaultProvider)",
     "  -t, --thinking <level>      off | minimal | low | medium | high | xhigh | max",
     "  -r, --role <name>           explorer (read-only, low) | worker (edit/bash, medium) | awaiter (read/bash, low)",
@@ -806,10 +810,10 @@ function formatSubagentHelp(routing) {
   }
   lines.push("");
   lines.push("Examples:");
+  lines.push('  pi subagent run --role worker --verify-cmd "npm test" --budget-usd 1.5 --max-turns 35 "Implement X"');
+  lines.push('  pi subagent run --role explorer --max-turns 20 "Map all callers of parseArgs"');
   lines.push('  pi subagent route --role worker --verify-cmd "npm test" --explain "Refactor parser.ts"');
-  lines.push('  pi subagent run --role worker --model auto --verify-cmd "npm test" "Implement X"');
   lines.push('  pi subagent calibrate openrouter/new-model --efforts low,medium --max-probes 12');
-  lines.push('  pi subagent run --role explorer --model gpt-6.2-sol "Map all callers of parseArgs"');
   lines.push('  pi subagent run --role worker --model gpt-6.2-sol:medium --worktree-root ../wt "Implement X and run tests"');
   lines.push('  pi subagent run --role worker --model anthropic/claude-opus-5-5:medium "Review memory safety in src/"');
   return `${lines.join("\n")}\n`;
@@ -817,6 +821,10 @@ function formatSubagentHelp(routing) {
 
 function isAuthErrorText(text) {
   return typeof text === "string" && AUTH_ERROR_RE.test(text);
+}
+
+function isPolicyRefusalText(text) {
+  return typeof text === "string" && POLICY_REFUSAL_RE.test(text);
 }
 
 function parseAuthCheckJson(rawText) {
@@ -899,6 +907,7 @@ module.exports = {
   formatSubagentModelsTable,
   formatSubagentHelp,
   isAuthErrorText,
+  isPolicyRefusalText,
   parseAuthCheckJson,
   isProviderHealthFresh,
   evaluateLiveRunawayLimit,

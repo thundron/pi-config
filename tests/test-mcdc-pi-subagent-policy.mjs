@@ -93,7 +93,11 @@ assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "5000", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-wall-ms", "500", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--unknown", "hi"]).action, "error");
-assert.equal(p.parseSubagentCliArgs(["run", "hi"]).action, "error");
+// Omitting --model defaults to "auto"; blank --model still fails closed.
+const autoDefaultRun = p.parseSubagentCliArgs(["run", "hi"]);
+assert.equal(autoDefaultRun.action, "run");
+assert.equal(autoDefaultRun.opts.model, "auto");
+assert.equal(autoDefaultRun.instruction, "hi");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "   ", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--instruction-file", "brief.md", "extra"]).action, "error");
@@ -439,6 +443,9 @@ assert.match(
 assert.equal(p.isAuthErrorText(null), false);
 assert.equal(p.isAuthErrorText("syntax error in parser.ts"), false);
 assert.equal(p.isAuthErrorText("HTTP 401 Unauthorized: token expired"), true);
+assert.equal(p.isPolicyRefusalText(null), false);
+assert.equal(p.isPolicyRefusalText("TypeError: undefined is not a function"), false);
+assert.equal(p.isPolicyRefusalText("Codex error: This content was flagged for possible cybersecurity risk."), true);
 
 assert.deepEqual(p.parseAuthCheckJson(null), { status: "unknown" });
 assert.deepEqual(p.parseAuthCheckJson("   "), { status: "unknown" });

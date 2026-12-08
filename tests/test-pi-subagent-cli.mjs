@@ -212,8 +212,8 @@ try {
 		assert.match(r.stderr, /\[pi subagent\] status=done model=anthropic\/claude-opus-5-5:high role=worker/);
 	}
 
-	// 5. Fail-closed errors (missing model, forbidden flag, unknown role)
-	assert.equal(runWrapper(["subagent", "run", "missing model"]).status, 2);
+	// 5. Fail-closed errors (blank model, forbidden flag, unknown role)
+	assert.equal(runWrapper(["subagent", "run", "--model", "   ", "blank model"]).status, 2);
 	assert.equal(runWrapper(["subagent", "run", "--model", "gpt-6.2-sol", "--no-extensions", "x"]).status, 2);
 	assert.equal(runWrapper(["subagent", "run", "--model", "gpt-6.2-sol", "--role", "nonexistent", "x"]).status, 2);
 

@@ -506,6 +506,15 @@ try {
 				"  }) + '\\n');",
 				"  process.exit(1);",
 				"}",
+				"const pIdxRun = args.indexOf('--provider');",
+				"const runProvider = pIdxRun >= 0 ? args[pIdxRun + 1] : '';",
+				"if (args.some((a) => a.includes('POLICY_REFUSE_UNKNOWN_LAB')) && runProvider === 'unknown-lab') {",
+				"  process.stdout.write(JSON.stringify({",
+				"    type: 'message_end',",
+				"    message: { role: 'assistant', stopReason: 'error', errorMessage: 'Codex error: This content was flagged for possible cybersecurity risk.', usage: { cost: { total: 0.01 } }, content: [] }",
+				"  }) + '\\n');",
+				"  process.exit(1);",
+				"}",
 				"if (args.some((a) => a.includes('LOOP_MAX_TURNS'))) {",
 				"  let n = 0;",
 				"  const tick = () => {",
@@ -881,9 +890,39 @@ try {
 			assert.equal(triggeredDrift, true, "unexpected verified failures must trigger CUSUM drift covariance inflation");
 			assert.ok(afterAlpha < beforeAlpha - 0.5, `expected alpha to drop sharply on drift (${beforeAlpha} -> ${afterAlpha})`);
 		}
+
+		// 8k. Default `--model auto` (when --model omitted) + automatic cross-provider failover on `policy_refusal`
+		{
+			const polFleet = join(root, "fleet-policy-failover");
+			const beforeDhCount = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"))
+				.arms["unknown-lab/dark-horse-v1:medium"].verifiedCount;
+			const rPol = spawnSync(
+				process.execPath,
+				[
+					wrapper, "subagent", "run",
+					"--role", "worker",
+					"--verify-cmd", `"${process.execPath}" -e "process.exit(0)"`,
+					"--json",
+					"POLICY_REFUSE_UNKNOWN_LAB fix src/parser.ts",
+				],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: polFleet }, windowsHide: true },
+			);
+			assert.equal(rPol.status, 0, rPol.stderr);
+			const polOut = JSON.parse(rPol.stdout);
+			assert.equal(polOut.status, "done");
+			assert.notEqual(polOut.provider, "unknown-lab", "must auto-failover away from refusing provider");
+			assert.equal(polOut.cascade_trace.length, 2);
+			assert.equal(polOut.cascade_trace[0].status, "policy_refusal");
+			assert.equal(polOut.cascade_trace[1].status, "done");
+			const healthAfter = JSON.parse(readFileSync(join(polFleet, "provider-health.json"), "utf8"));
+			assert.equal(healthAfter.providers["unknown-lab"].status, "ready", "policy_refusal must NOT poison global provider-health");
+			const afterDhCount = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"))
+				.arms["unknown-lab/dark-horse-v1:medium"].verifiedCount;
+			assert.equal(afterDhCount, beforeDhCount, "policy_refusal must be quarantined from quality posteriors");
+		}
 	}
 
-	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth preflight/failover, runaway kill switches, passive calibration + CUSUM drift, CLI route/auto/calibrate) passed");
+	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth + policy_refusal failover, default auto, runaway kill switches, passive calibration + CUSUM drift, CLI route/auto/calibrate) passed");
 } finally {
 	rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
