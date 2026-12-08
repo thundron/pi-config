@@ -297,9 +297,12 @@ function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder
 		cleanMean[0] += delta0;
 		const cleanCovUpper = sib.cleanCovUpper.slice();
 		const d1 = cleanMean.length;
-		let idx = 0;
-		for (let r = 0; r < d1; r++) {
-			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] + varAdd);
+		// Effort primarily shifts scalar ability (index 0); add full varAdd to alpha
+		// and a small axis bump (0.02) so sibling uncertainty does not explode with ||phi||^2.
+		cleanCovUpper[0] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[0] + varAdd);
+		let idx = d1;
+		for (let r = 1; r < d1; r++) {
+			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] + 0.02);
 			idx += d1 - r;
 		}
 		return {

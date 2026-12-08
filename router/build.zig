@@ -84,4 +84,24 @@ pub fn build(b: *std.Build) void {
     run_train.addPassthruArgs();
     const run_train_step = b.step("run-train", "Build and run router-train");
     run_train_step.dependOn(&run_train.step);
+
+    // Native public-only v1 artifact exporter (router-encoder.json + router-arms.json).
+    const export_exe = b.addExecutable(.{
+        .name = "router-export",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/export.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "router_core", .module = core_mod },
+            },
+        }),
+    });
+    const install_export = b.addInstallArtifact(export_exe, .{});
+    const export_step = b.step("export", "Build native router-export CLI");
+    export_step.dependOn(&install_export.step);
+    const run_export = b.addRunArtifact(export_exe);
+    run_export.addPassthruArgs();
+    const run_export_step = b.step("run-export", "Build and run router-export");
+    run_export_step.dependOn(&run_export.step);
 }

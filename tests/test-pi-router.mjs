@@ -167,13 +167,51 @@ try {
 	const wasmPath = resolve(repoRoot, "agent", "router-core.wasm");
 	assert.equal(existsSync(wasmPath), true, "agent/router-core.wasm must exist");
 
-	// ── 1. Zero-import portable WASM verification ────────────────────────────
+	// ── 1. Zero-import portable WASM + real committed public artifacts ───────
 	{
 		const mod = new WebAssembly.Module(readFileSync(wasmPath));
 		assert.deepEqual(WebAssembly.Module.imports(mod), [], "router-core.wasm must have zero host imports");
 		const wasm = router.loadWasmCore(resolve(repoRoot, "agent"));
 		assert.ok(wasm, "loadWasmCore must load agent/router-core.wasm");
 		assert.equal(wasm.router_abi_version(), 1);
+
+		const loaded = router.loadRouterArtifacts(resolve(repoRoot, "agent"));
+		assert.equal(loaded.ok, true, `committed public artifacts must validate (${loaded.reason || ""})`);
+		assert.ok(Object.keys(loaded.arms).length >= 20, "committed router-arms.json must include multi-lab public arms");
+
+		// Verify pure-Python Hugging Face reference loader parity within 1e-9
+		const pyCmd = process.platform === "win32" ? "python" : "python3";
+		const sampleBrief = "Fix unsafe raw pointer aliasing bug in src/ring.rs";
+		const wasmEnc = router.encodeTaskWasm(wasm, loaded.encoder, new Float64Array(STRUCTURED_COUNT), sampleBrief);
+		const firstArmKey = Object.keys(loaded.arms)[0];
+		const firstArm = loaded.arms[firstArmKey];
+		const wasmSc = router.scoreVectorWasm(
+			wasm, wasmEnc.phi, wasmEnc.difficulty, firstArm.cleanMean, firstArm.cleanCovUpper, 1.75, 1.0,
+		);
+		const pyCheck = spawnSync(
+			pyCmd,
+			[
+				"-c",
+				[
+					"import json, sys",
+					`sys.path.insert(0, ${JSON.stringify(resolve(repoRoot, "router", "hf"))})`,
+					"from reference_loader import BayesianIrtRouter",
+					`r = BayesianIrtRouter.from_files(${JSON.stringify(resolve(repoRoot, "agent", "router-encoder.json"))}, ${JSON.stringify(resolve(repoRoot, "agent", "router-arms.json"))})`,
+					`phi, diff = r.encode(${JSON.stringify(sampleBrief)})`,
+					`arm = r.arms[${JSON.stringify(firstArmKey)}]`,
+					"sc = r.score_arm(phi, diff, arm['cleanMean'], arm['cleanCovUpper'], beta_lcb=1.75, gamma_ucb=1.0)",
+					"print(json.dumps({'diff': diff, 'phi0': phi[0], 'pPred': sc['pPred'], 'pLcb': sc['pLcb']}))",
+				].join("; "),
+			],
+			{ encoding: "utf8", windowsHide: true },
+		);
+		if (!pyCheck.error && pyCheck.status === 0) {
+			const pyOut = JSON.parse(pyCheck.stdout.trim());
+			assert.ok(Math.abs(pyOut.diff - wasmEnc.difficulty) < 1e-9, "Python vs WASM difficulty parity");
+			assert.ok(Math.abs(pyOut.phi0 - wasmEnc.phi[0]) < 1e-9, "Python vs WASM phi parity");
+			assert.ok(Math.abs(pyOut.pPred - wasmSc.pPred) < 1e-9, "Python vs WASM pPred parity");
+			assert.ok(Math.abs(pyOut.pLcb - wasmSc.pLcb) < 1e-9, "Python vs WASM pLcb parity");
+		}
 	}
 
 	// ── 2. Channel 2 codebase structural digest + path traversal defense ─────

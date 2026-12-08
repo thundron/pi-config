@@ -97,8 +97,14 @@ Guardian still honors the legacy `PI_FLEET_*` env vars if you run that superviso
 | `~/.local/bin/pi-wrapper-policy.cjs`                 | → | `bin/pi-wrapper-policy.cjs`              |
 | `~/.local/bin/pi-subagent.cjs`                       | → | `bin/pi-subagent.cjs`                    |
 | `~/.local/bin/pi-subagent-policy.cjs`                | → | `bin/pi-subagent-policy.cjs`             |
+| `~/.local/bin/pi-router.cjs`                         | → | `bin/pi-router.cjs`                      |
+| `~/.local/bin/pi-router-policy.cjs`                  | → | `bin/pi-router-policy.cjs`               |
+| `~/.local/bin/pi-router-features.cjs`                | → | `bin/pi-router-features.cjs`             |
 | `~/.pi/agent/system-prompt.txt`                      | → | `agent/system-prompt.txt`                |
 | `~/.pi/agent/model-routing.json`                     | → | `agent/model-routing.json`               |
+| `~/.pi/agent/router-core.wasm`                       | → | `agent/router-core.wasm`                 |
+| `~/.pi/agent/router-encoder.json`                    | → | `agent/router-encoder.json`              |
+| `~/.pi/agent/router-arms.json`                       | → | `agent/router-arms.json`                 |
 | `~/.pi/agent/extensions/goal-mode.ts`                | → | `agent/extensions/goal-mode.ts`          |
 | `~/.pi/agent/extensions/goal-mode.README.md`         | → | `agent/extensions/goal-mode.README.md`   |
 | `~/.pi/agent/extensions/subagents.ts`                | → | `agent/extensions/subagents.ts`          |
@@ -173,9 +179,20 @@ guardian-enforced subagents directly from the CLI without loading `/skill:subage
   task-based model routing for both `openai-codex` and `anthropic`.
 - `pi subagent models [filter] [--json]` — live authenticated models from
   `models-store.json` annotated with cost and recommended task tiers.
-- `pi subagent run --model <id> [--role ...] [--thinking ...] [--worktree-root ...] [--json] "<instruction>"`
-  — runs one guarded `pi -p --mode json` child with role tool allowlists,
-  ephemeral worktree cleanup, and wall-time/turns/cost telemetry.
+- `pi subagent route [--role ...] [--verify-cmd ...] [--explain] [--json] "<instruction>"`
+  — dry-run inspection of the Zig/WASM Bayesian IRT router (`agent/router-core.wasm`,
+  100% public-benchmark encoder & 10-lab arm profiles) with 4-channel Context Digest
+  and explainable demand drivers.
+- `pi subagent run --model <id|auto> [--role ...] [--verify-cmd ...] [--worktree-root ...] [--json] "<instruction>"`
+  — runs one guarded `pi -p --mode json` child (or verified two-stage cascade under
+  `--model auto --verify-cmd ...`) with role tool allowlists, ephemeral worktree
+  cleanup, and wall-time/turns/cost telemetry.
+- `pi subagent calibrate <provider/model> [--efforts low,medium,high] [--max-probes 12]`
+  — runs adaptive D-optimal CAT probes against `benchmarks/routing/` and persists
+  calibrated arm posteriors locally to `~/.pi/agent/router-arms.local.json`.
+
+The core Bayesian IRT engine lives under `router/` with zero Pi dependencies (so it
+can also be published independently to Hugging Face or extracted into its own repo).
 
 `pi --list-models` also appends a compact routing summary on `stderr` sourced
 from `agent/model-routing.json` (keeping `stdout` pipe-clean).
@@ -367,6 +384,7 @@ bash tests/check-mcdc-subagent-safety.sh
 bash tests/check-mcdc-session-archive.sh
 bash tests/check-mcdc-pi-wrapper-policy.sh
 bash tests/check-mcdc-pi-subagent-policy.sh
+bash tests/check-mcdc-pi-router-policy.sh
 ```
 
 On native Windows, the focused MC/DC gate is also available as:
@@ -377,6 +395,7 @@ powershell -ExecutionPolicy Bypass -File tests/check-mcdc-subagent-safety.ps1
 powershell -ExecutionPolicy Bypass -File tests/check-mcdc-session-archive.ps1
 powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pi-wrapper-policy.ps1
 powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pi-subagent-policy.ps1
+powershell -ExecutionPolicy Bypass -File tests/check-mcdc-pi-router-policy.ps1
 ```
 
 ## Not upstreamable
