@@ -112,6 +112,7 @@ import { readPortfolioProgress } from "./lib/portfolio-progress.ts";
 import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
 import { captureGoalWorkerUsage } from "./lib/goal-worker-usage.ts";
 import {
+	buildSubagentPassiveRouteContext,
 	checkSubagentProviderAuth,
 	createSessionTrajectoryTracker,
 	evaluateSubagentRunawayLimit,
@@ -1012,14 +1013,19 @@ export default function (pi: ExtensionAPI) {
 		let provider: string | undefined;
 		let thinking: SubagentThinkingLevel | undefined;
 		let autoMeta: (Extract<AutoRouteOutcome, { ok: true }> & { verifyCmd?: string }) | undefined;
+		let passiveSnap: ReturnType<typeof trajectory.snapshot> | undefined;
 
-		if (args.model.trim().toLowerCase() === "auto") {
+		const captureTrajectorySnapshot = () => {
 			const usage = ctx.getContextUsage?.();
 			const ctxFillRatio =
 				usage && typeof usage.tokens === "number" && typeof usage.contextWindow === "number" && usage.contextWindow > 0
 					? usage.tokens / usage.contextWindow
 					: 0;
-			const snap = trajectory.snapshot(ctxFillRatio);
+			return trajectory.snapshot(ctxFillRatio);
+		};
+
+		if (args.model.trim().toLowerCase() === "auto") {
+			const snap = captureTrajectorySnapshot();
 			const routed = resolveAutoSubagentRoute({
 				instruction: args.instruction,
 				role: args.role,
@@ -1051,6 +1057,9 @@ export default function (pi: ExtensionAPI) {
 			const auth = checkSubagentProviderAuth(provider, { fleetHome: FLEET_HOME });
 			if (!auth.ready) {
 				throw new Error(auth.reason || `Provider "${provider}" auth is ${auth.status}; run "pi auth login ${provider}".`);
+			}
+			if (args.verify_cmd) {
+				passiveSnap = captureTrajectorySnapshot();
 			}
 		}
 
@@ -1351,7 +1360,8 @@ export default function (pi: ExtensionAPI) {
 							: currentStatus === "done"
 								? (verifyCmd ? "clean_pass" : "unverified_done")
 								: (verifyPass === false ? "silent_flaw" : "honest_fail");
-					const s1Verified = !attempt.authFailed && currentStatus !== "aborted" && (Boolean(verifyCmd) || currentStatus !== "done");
+					// Symmetric verifier-only guard: never update quality posteriors without verifyCmd.
+					const s1Verified = !attempt.authFailed && currentStatus !== "aborted" && Boolean(verifyCmd);
 					recordSubagentRouteOutcome({
 						runId: rid,
 						agentId: autoMeta.cascadeStage2 ? `${id}-s1` : id,
@@ -1429,7 +1439,7 @@ export default function (pi: ExtensionAPI) {
 								: currentStatus === "done"
 									? (verifyCmd ? "clean_pass" : "unverified_done")
 									: (s2VerifyPass === false ? "silent_flaw" : "honest_fail");
-						const s2Verified = !attempt.authFailed && currentStatus !== "aborted" && (Boolean(verifyCmd) || currentStatus !== "done");
+						const s2Verified = !attempt.authFailed && currentStatus !== "aborted" && Boolean(verifyCmd);
 						recordSubagentRouteOutcome({
 							runId: rid,
 							agentId: `${id}-s2`,
@@ -1439,6 +1449,39 @@ export default function (pi: ExtensionAPI) {
 							verified: s2Verified,
 							costUsd: Math.max(0, (record.costUsd ?? 0) - s1Cost),
 							wallMs: Math.max(0, nowMs() - s2Start),
+							propensity: 1.0,
+							fleetHome: FLEET_HOME,
+						});
+					}
+				} else if (verifyCmd && record.provider && record.model) {
+					// Passive online calibration + automatic CUSUM/staleness re-calibration on explicit verified runs.
+					const passiveCtx = buildSubagentPassiveRouteContext({
+						instruction: args.instruction,
+						role: args.role,
+						cwd: previewCwd,
+						hasWorktree: Boolean(args.worktree_root),
+						verifyCmd,
+						sessionDigest: passiveSnap?.sessionDigest,
+						priorFailedCount: passiveSnap?.priorFailedCount,
+					});
+					if (passiveCtx) {
+						const passiveOutcome = attempt.authFailed
+							? "auth_error"
+							: currentStatus === "aborted"
+								? "aborted"
+								: currentStatus === "done"
+									? "clean_pass"
+									: (verifyPass === false ? "silent_flaw" : "honest_fail");
+						const passiveVerified = !attempt.authFailed && currentStatus !== "aborted";
+						recordSubagentRouteOutcome({
+							runId: rid,
+							agentId: id,
+							armKey: `${record.provider}/${record.model}:${record.thinking ?? "off"}`,
+							routeResult: passiveCtx,
+							outcomeKind: passiveOutcome,
+							verified: passiveVerified,
+							costUsd: record.costUsd ?? 0,
+							wallMs: Math.max(0, nowMs() - attemptStart),
 							propensity: 1.0,
 							fleetHome: FLEET_HOME,
 						});

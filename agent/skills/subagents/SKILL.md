@@ -87,7 +87,8 @@ Optional:
   (context fill, tool/test error streaks, edit thrashing) plus Channel-2 static
   codebase inspection, with automatic provider auth preflight and failover. Attach
   `verify_cmd` to enable verified two-stage cascades and Stage-3 online Bayesian
-  updates; optional flags `budget_usd`, `explore`, `skip_recon`, and
+  updates (and also passively calibrates / re-calibrates posteriors via CUSUM
+  drift detection on explicit-model verified runs); optional flags `budget_usd`, `explore`, `skip_recon`, and
   `fallback_on_abstain` mirror `pi subagent run --model auto`.
 - `budget_usd` / `max_turns` / `max_error_streak` — live runaway kill switches
   enforced continuously on the child's JSONL event stream (`message_end`,

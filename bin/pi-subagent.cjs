@@ -35,6 +35,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 const { extractRouterFeatures } = require("./pi-router-features.cjs");
 const {
+  buildPassiveRouteContext,
   checkProviderAuth,
   covTrace,
   encodeTaskWasm,
@@ -524,12 +525,14 @@ async function runSingleChildInvocation({
   return { status, error, wallMs, summary };
 }
 
-function classifyOutcomeWithVerify(childStatus, verifyRes) {
+function classifyOutcomeWithVerify(childStatus, verifyRes, hasVerifyCmd = false) {
   if (childStatus === "auth_error" || childStatus === "aborted") {
     return { status: childStatus, outcomeKind: childStatus, verified: false };
   }
   if (childStatus !== "done") {
-    return { status: childStatus, outcomeKind: "honest_fail", verified: true };
+    // Symmetric verifier guard: only feed honest_fail into quality posteriors when
+    // a verifier is attached (so unverified runs never create failure-only selection bias).
+    return { status: childStatus, outcomeKind: "honest_fail", verified: Boolean(hasVerifyCmd) };
   }
   if (!verifyRes) {
     return { status: "done", outcomeKind: "unverified_done", verified: false };
@@ -784,7 +787,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
   if (opts.verifyCmd && execRes.status === "done") {
     verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
   }
-  let classified = classifyOutcomeWithVerify(execRes.status, verifyRes);
+  let classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
   if (classified.status === "verify_failed" && !execRes.error) {
     execRes.error = `verify command failed (exit ${verifyRes.exitCode}): ${verifyRes.outputTail}`;
   }
@@ -804,6 +807,35 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       agentDir,
       fleetHome,
     });
+  } else if (opts.verifyCmd) {
+    // Passive online calibration + CUSUM/staleness re-calibration on verified explicit-model runs.
+    const passiveCtx = buildPassiveRouteContext({
+      instruction,
+      role: opts.role,
+      cwd: baseCwd,
+      hasWorktree: Boolean(opts.worktreeRoot),
+      verifyCmd: opts.verifyCmd,
+      agentDir,
+    });
+    if (passiveCtx) {
+      try {
+        recordOutcomeAndUpdate({
+          runId,
+          agentId,
+          armKey: s1ArmKey,
+          routeResult: passiveCtx,
+          outcomeKind: classified.outcomeKind,
+          verified: classified.verified,
+          costUsd: execRes.summary.costUsd,
+          wallMs: execRes.wallMs,
+          propensity: 1.0,
+          agentDir,
+          fleetHome,
+        });
+      } catch {
+        /* best-effort passive calibration */
+      }
+    }
   }
 
   let totalCostUsd = execRes.summary.costUsd;
@@ -861,7 +893,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       if (opts.verifyCmd && execRes.status === "done") {
         verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
       }
-      classified = classifyOutcomeWithVerify(execRes.status, verifyRes);
+      classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
       if (classified.status === "verify_failed" && !execRes.error) {
         execRes.error = `verify command failed (exit ${verifyRes.exitCode}): ${verifyRes.outputTail}`;
       }

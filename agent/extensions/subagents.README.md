@@ -67,7 +67,7 @@ parent agent. Codex naming preserved where possible.
 | `max_turns` | integer | Optional live runaway turn cap (`1..500`). Sends `SIGTERM` before the child exceeds this turn count. |
 | `max_error_streak` | integer | Optional consecutive tool-error circuit breaker (`1..50`). Terminates a stalled child after this many consecutive tool errors. |
 | `budget_usd` | number | Optional max USD budget (`0.001..1000`): filters candidate models under `model: "auto"` and acts as a live runtime spend kill switch. |
-| `verify_cmd` | string | Optional verification command executed in the child cwd after exit. Under `model: "auto"`, enables verified two-stage cascades and Stage-3 online posterior updates. |
+| `verify_cmd` | string | Optional verification command executed in the child cwd after exit. Enables verified two-stage cascades under `model: "auto"` and passive Stage-3 online calibration / CUSUM drift re-calibration on both `auto` and explicit-model runs. |
 | `explore` | boolean | Allow safe verifier-gated UCB trial of uncalibrated models under `model: "auto"`. |
 | `allow_avoid` | boolean | Include models listed under `avoid` in `model-routing.json` under `model: "auto"`. |
 | `skip_recon` | boolean | Bypass Channel-4 `recon_then_reroute` on ambiguous write briefs under `model: "auto"`. |

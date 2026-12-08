@@ -554,6 +554,59 @@ function staticFallbackDecision(taskCtx, routing, providerFilter, reason) {
 	};
 }
 
+function computeSilentFlawInputs(encoder, phi, verifierStrength) {
+	const sfSpec = encoder.silentFlaw || {};
+	const sfIndices = Array.isArray(sfSpec.axisIndices)
+		? sfSpec.axisIndices
+		: Array.from({ length: encoder.dimensions.dSilent }, (_, i) => i);
+	const sfPhi = sfIndices.map((idx) => phi[idx] ?? 0);
+	const kappaVer = Number(sfSpec.kappaVerifier ?? 2.4);
+	let sfDiff = Number(sfSpec.bias ?? 0.8) + kappaVer * verifierStrength;
+	if (Array.isArray(sfSpec.wAxis)) {
+		for (let i = 0; i < Math.min(sfPhi.length, sfSpec.wAxis.length); i++) {
+			sfDiff -= sfSpec.wAxis[i] * sfPhi[i];
+		}
+	}
+	return { sfPhi, sfDiff };
+}
+
+/**
+ * Lightweight (~0.1ms) task encoder for passive Stage-3 online calibration and
+ * CUSUM/staleness drift re-calibration on explicit-model verified runs.
+ */
+function buildPassiveRouteContext(input) {
+	try {
+		const agentDir = input.agentDir || getAgentDir();
+		const wasm = loadWasmCore(agentDir);
+		if (!wasm) return null;
+		const artifacts = loadRouterArtifacts(agentDir);
+		if (!artifacts.ok) return null;
+		const { encoder } = artifacts;
+		const feat = extractRouterFeatures(input);
+		const encoded = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
+		const risk = classifyTaskRisk(feat.taskContext);
+		const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, encoded.phi, feat.taskContext.verifierStrength);
+		return {
+			mode: "wasm_irt",
+			packId: encoder.packId || "coding-agent-v1",
+			encoderId: encoder.encoderId,
+			decision: "explicit",
+			riskClass: risk.riskClass,
+			reason: "explicit model selection (passive verified calibration)",
+			selected: null,
+			cascade: null,
+			safestFallback: null,
+			difficulty: Number(encoded.difficulty.toFixed(3)),
+			phi: encoded.phi,
+			sfPhi,
+			sfDiff,
+			taskContext: feat.taskContext,
+		};
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Main pre-launch routing entry point.
  */
@@ -584,18 +637,7 @@ function routeTask(input) {
 
 	const encoded = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
 	const risk = classifyTaskRisk(feat.taskContext);
-	const sfSpec = encoder.silentFlaw || {};
-	const sfIndices = Array.isArray(sfSpec.axisIndices)
-		? sfSpec.axisIndices
-		: Array.from({ length: encoder.dimensions.dSilent }, (_, i) => i);
-	const sfPhi = sfIndices.map((idx) => encoded.phi[idx] ?? 0);
-	const kappaVer = Number(sfSpec.kappaVerifier ?? 2.4);
-	let sfDiff = Number(sfSpec.bias ?? 0.8) + kappaVer * feat.taskContext.verifierStrength;
-	if (Array.isArray(sfSpec.wAxis)) {
-		for (let i = 0; i < Math.min(sfPhi.length, sfSpec.wAxis.length); i++) {
-			sfDiff -= sfSpec.wAxis[i] * sfPhi[i];
-		}
-	}
+	const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, encoded.phi, feat.taskContext.verifierStrength);
 
 	const candidates = liveArms.map((entry) => {
 		const cScore = scoreVectorWasm(
@@ -1004,6 +1046,7 @@ module.exports = {
 	encodeTaskWasm,
 	scoreVectorWasm,
 	resolveArmPosterior,
+	buildPassiveRouteContext,
 	routeTask,
 	recordOutcomeAndUpdate,
 	parseArmKey,

@@ -11,6 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	buildModelsStoreFromRegistry,
+	buildSubagentPassiveRouteContext,
 	createSessionTrajectoryTracker,
 	evaluateSubagentRunawayLimit,
 	isSubagentAuthError,
@@ -170,7 +171,20 @@ try {
 	assert.equal(failover.ok, true, failover.ok ? "" : failover.message);
 	assert.equal(failover.provider, "google", `expected failover to google, got ${failover.provider}`);
 
-	console.log("✓ subagent-router bridge (Channel-3 trajectory, registry synthesis, WASM auto routing, auth failover, runaway helpers) passed");
+	// 5. buildSubagentPassiveRouteContext encodes explicit-model verified tasks without routing overhead
+	const passiveCtx = buildSubagentPassiveRouteContext({
+		instruction: "Fix off-by-one parsing bug in src/parser.ts",
+		role: "worker",
+		verifyCmd: "npm test",
+		agentDir,
+	});
+	assert.ok(passiveCtx);
+	assert.equal(passiveCtx.mode, "wasm_irt");
+	assert.equal(passiveCtx.decision, "explicit");
+	assert.ok(Array.isArray(passiveCtx.phi) && passiveCtx.phi.length === 16);
+	assert.ok(Array.isArray(passiveCtx.sfPhi) && passiveCtx.sfPhi.length === 8);
+
+	console.log("✓ subagent-router bridge (Channel-3 trajectory, registry synthesis, WASM auto routing, auth failover, passive calibration, runaway helpers) passed");
 } finally {
 	rmSync(root, { recursive: true, force: true });
 }

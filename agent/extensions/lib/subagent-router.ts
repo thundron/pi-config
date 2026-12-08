@@ -154,7 +154,7 @@ export interface RouterCandidateSummary {
 export interface RouterDecisionPayload {
 	mode: string;
 	encoderId?: string;
-	decision: "direct" | "cascade" | "abstain_or_split" | "recon_then_reroute";
+	decision: "direct" | "cascade" | "abstain_or_split" | "recon_then_reroute" | "explicit";
 	riskClass: string;
 	reason: string;
 	selected: string | null;
@@ -183,6 +183,7 @@ export interface LiveRunawayVerdict {
 }
 
 interface PiRouterModule {
+	buildPassiveRouteContext(input: Record<string, unknown>): RouterDecisionPayload | null;
 	routeTask(input: Record<string, unknown>): RouterDecisionPayload;
 	parseArmKey(armKey: string | null): { provider: string; model: string; thinking: string } | null;
 	recordOutcomeAndUpdate(input: Record<string, unknown>): { updated: boolean; reason?: string };
@@ -371,6 +372,35 @@ export function evaluateSubagentRunawayLimit(
 		return { stop: false };
 	}
 	return mods.policy.evaluateLiveRunawayLimit(state, limits);
+}
+
+export function buildSubagentPassiveRouteContext(input: {
+	instruction: string;
+	role?: string;
+	cwd?: string;
+	hasWorktree?: boolean;
+	verifyCmd?: string;
+	sessionDigest?: SessionDigestSnapshot;
+	priorFailedCount?: number;
+	agentDir?: string;
+}): RouterDecisionPayload | null {
+	const mods = loadRouterModules();
+	if (!mods || typeof mods.router.buildPassiveRouteContext !== "function") return null;
+	try {
+		const agentDir = input.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+		return mods.router.buildPassiveRouteContext({
+			instruction: input.instruction,
+			role: input.role,
+			cwd: input.cwd,
+			hasWorktree: Boolean(input.hasWorktree),
+			verifyCmd: input.verifyCmd,
+			sessionDigest: input.sessionDigest,
+			priorFailedCount: input.priorFailedCount ?? 0,
+			agentDir,
+		});
+	} catch {
+		return null;
+	}
 }
 
 export function previewSubagentRoute(

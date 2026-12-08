@@ -803,9 +803,87 @@ try {
 			assert.ok(Date.now() - t2 < 8_000, "stalled error streak must terminate quickly");
 			assert.equal(JSON.parse(rStreak.stdout).status, "stalled");
 		}
+
+		// 8j. Passive online calibration on explicit verified runs + symmetric unverified quarantine + CUSUM drift re-calibration
+		{
+			const passFleet = join(root, "fleet-passive-cal");
+			const rPass = spawnSync(
+				process.execPath,
+				[
+					wrapper, "subagent", "run",
+					"--model", "unknown-lab/passive-star:medium",
+					"--role", "worker",
+					"--verify-cmd", `"${process.execPath}" -e "process.exit(0)"`,
+					"--json",
+					"Fix off-by-one parsing bug in src/parser.ts",
+				],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: passFleet }, windowsHide: true },
+			);
+			assert.equal(rPass.status, 0, rPass.stderr);
+			const localAfterPassive = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"));
+			const passiveArm = localAfterPassive.arms["unknown-lab/passive-star:medium"];
+			assert.ok(passiveArm, "explicit verified run must passively create/update local arm posterior");
+			assert.equal(passiveArm.verifiedCount, 1);
+			assert.equal(passiveArm.source, "online");
+			const passLedger = readFileSync(join(passFleet, "router-ledger.jsonl"), "utf8");
+			assert.match(passLedger, /"decision":"explicit"/);
+			assert.equal(passLedger.includes("parser.ts"), false);
+
+			// Unverified failure (no --verify-cmd) must NOT mutate router-arms.local.json (no failure-only selection bias)
+			const beforeUnvFail = readFileSync(join(agentDir, "router-arms.local.json"), "utf8");
+			const rUnvFail = spawnSync(
+				process.execPath,
+				[
+					wrapper, "subagent", "run",
+					"--model", "openai-codex/gpt-6.2-sol:medium",
+					"--role", "worker",
+					"--max-turns", "1",
+					"--json",
+					"LOOP_MAX_TURNS",
+				],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: passFleet }, windowsHide: true },
+			);
+			assert.equal(rUnvFail.status, 1, rUnvFail.stderr);
+			assert.equal(
+				readFileSync(join(agentDir, "router-arms.local.json"), "utf8"),
+				beforeUnvFail,
+				"unverified failure must be quarantined symmetrically so quality posteriors are not biased",
+			);
+
+			// CUSUM drift re-calibration: unexpected verified failures on a confident arm trigger covariance inflation & re-adaptation
+			const driftCtx = router.buildPassiveRouteContext({
+				instruction: "Fix off-by-one parsing bug in src/parser.ts",
+				role: "worker",
+				verifyCmd: "npm test",
+				agentDir,
+			});
+			assert.ok(driftCtx && driftCtx.mode === "wasm_irt");
+			const beforeAlpha = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"))
+				.arms["openai-codex/gpt-6.2-sol:medium"].cleanMean[0];
+			let triggeredDrift = false;
+			for (let k = 0; k < 6; k++) {
+				const u = router.recordOutcomeAndUpdate({
+					runId: `drift-${k}`,
+					agentId: "sub-1",
+					armKey: "openai-codex/gpt-6.2-sol:medium",
+					routeResult: driftCtx,
+					outcomeKind: "silent_flaw",
+					verified: true,
+					costUsd: 0.05,
+					wallMs: 5000,
+					agentDir,
+					fleetHome: passFleet,
+				});
+				if (u.driftReason === "cusum_drift") triggeredDrift = true;
+			}
+			const afterAlpha = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"))
+				.arms["openai-codex/gpt-6.2-sol:medium"].cleanMean[0];
+			assert.equal(triggeredDrift, true, "unexpected verified failures must trigger CUSUM drift covariance inflation");
+			assert.ok(afterAlpha < beforeAlpha - 0.5, `expected alpha to drop sharply on drift (${beforeAlpha} -> ${afterAlpha})`);
+		}
 	}
 
-	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth preflight/failover, runaway kill switches, CLI route/auto/calibrate) passed");
+	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth preflight/failover, runaway kill switches, passive calibration + CUSUM drift, CLI route/auto/calibrate) passed");
 } finally {
 	rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
