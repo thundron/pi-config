@@ -134,6 +134,7 @@ $links = @(
     @("$PiHome\extensions\subagents.ts", "agent/extensions/subagents.ts"),
     @("$PiHome\extensions\lib\multi-agent-mode.ts", "agent/extensions/lib/multi-agent-mode.ts"),
     @("$PiHome\extensions\lib\subagent-safety.ts", "agent/extensions/lib/subagent-safety.ts"),
+    @("$PiHome\extensions\lib\subagent-router.ts", "agent/extensions/lib/subagent-router.ts"),
     @("$PiHome\extensions\lib\portfolio.ts", "agent/extensions/lib/portfolio.ts"),
     @("$PiHome\extensions\lib\portfolio-input.ts", "agent/extensions/lib/portfolio-input.ts"),
     @("$PiHome\extensions\lib\portfolio-acceptance.ts", "agent/extensions/lib/portfolio-acceptance.ts"),

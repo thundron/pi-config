@@ -71,6 +71,7 @@ case "$mode" in
     run_step "pi subagent policy MC/DC" $JS_RUNTIME tests/test-mcdc-pi-subagent-policy.mjs
     run_step "pi router policy MC/DC" $JS_RUNTIME tests/test-mcdc-pi-router-policy.mjs
     run_step "pi router runtime"      $JS_RUNTIME tests/test-pi-router.mjs
+    run_step "subagent auto router"   "$JS_RUNTIME" --experimental-strip-types tests/test-subagent-router.mjs
     run_step "routing benchmark self-test" $JS_RUNTIME benchmarks/routing/verify.mjs --self-test
     run_step "pi subagent CLI"        $JS_RUNTIME tests/test-pi-subagent-cli.mjs
     run_step "autocomplete contract"  $JS_RUNTIME tests/test-autocomplete.mjs
@@ -121,6 +122,7 @@ case "$mode" in
     run_step "pi subagent policy MC/DC" $JS_RUNTIME tests/test-mcdc-pi-subagent-policy.mjs
     run_step "pi router policy MC/DC" $JS_RUNTIME tests/test-mcdc-pi-router-policy.mjs
     run_step "pi router runtime"      $JS_RUNTIME tests/test-pi-router.mjs
+    run_step "subagent auto router"   "$JS_RUNTIME" --experimental-strip-types tests/test-subagent-router.mjs
     run_step "routing benchmark self-test" $JS_RUNTIME benchmarks/routing/verify.mjs --self-test
     run_step "pi subagent CLI"        $JS_RUNTIME tests/test-pi-subagent-cli.mjs
     run_step "autocomplete contract"  $JS_RUNTIME tests/test-autocomplete.mjs

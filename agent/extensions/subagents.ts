@@ -111,6 +111,13 @@ import { revisePortfolio } from "./lib/portfolio-revision.ts";
 import { readPortfolioProgress } from "./lib/portfolio-progress.ts";
 import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
 import { captureGoalWorkerUsage } from "./lib/goal-worker-usage.ts";
+import {
+	createSessionTrajectoryTracker,
+	recordSubagentRouteOutcome,
+	resolveAutoSubagentRoute,
+	type AutoRouteOutcome,
+	type LiveRegistryModel,
+} from "./lib/subagent-router.ts";
 
 // Use argv, not shell quoting (cmd.exe takes single quotes literally).
 // Isolate from the parent's Windows console and close stdin immediately so git
@@ -272,6 +279,18 @@ interface SpawnArgs {
 	role?: string;
 	/** Optional wall-clock limit, bounded to 1 second..24 hours. */
 	timeout_ms?: number;
+	/** Optional verification command for `model: "auto"` (enables verified cascades & Stage-3 learning). */
+	verify_cmd?: string;
+	/** Optional estimated cost ceiling in USD for `model: "auto"`. */
+	budget_usd?: number;
+	/** Allow safe verifier-gated UCB exploration of uncalibrated models under `model: "auto"`. */
+	explore?: boolean;
+	/** Include models listed under `avoid` in `model-routing.json` when using `model: "auto"`. */
+	allow_avoid?: boolean;
+	/** Bypass Channel-4 `recon_then_reroute` on ambiguous write briefs under `model: "auto"`. */
+	skip_recon?: boolean;
+	/** On `abstain_or_split`/`recon_then_reroute`, dispatch the safest eligible fallback instead of throwing. */
+	fallback_on_abstain?: boolean;
 	/** Extra raw pi CLI args. Use sparingly. */
 	extra_args?: string[];
 }
@@ -305,6 +324,11 @@ interface AgentRecord {
 	stopReason?: string;
 	baseCommit?: string;
 	deliveredCommit?: string;
+	routeDecision?: string;
+	routeMode?: string;
+	routeReason?: string;
+	verifyOk?: boolean;
+	escalatedFrom?: string;
 	extraArgs: string[];
 }
 
@@ -664,7 +688,7 @@ const SpawnParams = Type.Object({
 		minLength: 1,
 		maxLength: 512,
 		description:
-			"Required: choose a task-appropriate model (bare ID on active provider, or provider/id). " +
+			"Required: choose a task-appropriate model (bare ID on active provider, provider/id, or \"auto\" for the Zig/WASM Bayesian IRT router). " +
 			"Codex: gpt-6.2-sol (medium default workhorse, low for explorer/routine), gpt-6-luna (awaiter/non-code only), gpt-6.2-astra (hardest open-ended). " +
 			"Anthropic: claude-opus-5-5 (medium core), claude-sonnet-5-5 (low explorer/routine, medium standard), claude-haiku-5-5 (low awaiter/triage), claude-fable-5-2 (hardest open-ended).",
 	}),
@@ -686,6 +710,41 @@ const SpawnParams = Type.Object({
 			minimum: 1000,
 			maximum: 86_400_000,
 			description: "Optional child runtime limit in milliseconds. Omit for no runtime limit.",
+		}),
+	),
+	verify_cmd: Type.Optional(
+		Type.String({
+			minLength: 1,
+			maxLength: 2048,
+			description:
+				"Optional verification command run in the child cwd after exit. Under model: \"auto\", enables verified two-stage cascades and Stage-3 online posterior updates.",
+		}),
+	),
+	budget_usd: Type.Optional(
+		Type.Number({
+			minimum: 0.001,
+			maximum: 1000,
+			description: "Optional max estimated USD budget for model: \"auto\" routing.",
+		}),
+	),
+	explore: Type.Optional(
+		Type.Boolean({
+			description: "Allow safe verifier-gated UCB trial of uncalibrated models under model: \"auto\".",
+		}),
+	),
+	allow_avoid: Type.Optional(
+		Type.Boolean({
+			description: "Allow models listed under avoid in model-routing.json under model: \"auto\".",
+		}),
+	),
+	skip_recon: Type.Optional(
+		Type.Boolean({
+			description: "Skip Channel-4 recon_then_reroute check on ambiguous write briefs under model: \"auto\".",
+		}),
+	),
+	fallback_on_abstain: Type.Optional(
+		Type.Boolean({
+			description: "On abstain_or_split / recon_then_reroute under model: \"auto\", run the safest eligible fallback instead of throwing.",
 		}),
 	),
 	extra_args: Type.Optional(
@@ -751,6 +810,48 @@ export default function (pi: ExtensionAPI) {
 	let currentCap = DEFAULT_MAX_CONCURRENCY;
 	let sessionShuttingDown = false;
 	let multiAgentMode: MultiAgentMode = DEFAULT_MULTI_AGENT_MODE;
+	const trajectory = createSessionTrajectoryTracker();
+	const pendingToolMeta = new Map<string, { path?: string; command?: string }>();
+	const MAX_PENDING_TOOL_META = 128;
+
+	function runVerifyCmd(verifyCmd: string, cwd: string, timeoutMs = 120_000): Promise<{ ok: boolean; detail: string }> {
+		return new Promise((resolveVerify) => {
+			const child = spawnProc(verifyCmd, {
+				cwd,
+				shell: true,
+				stdio: ["ignore", "pipe", "pipe"],
+				detached: process.platform !== "win32",
+				windowsHide: true,
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			});
+			let tail = "";
+			let timedOut = false;
+			let forceKill: ReturnType<typeof setTimeout> | undefined;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				killChildTree(child, "SIGTERM");
+				forceKill = setTimeout(() => killChildTree(child, "SIGKILL"), 3_000);
+			}, timeoutMs);
+			const onData = (chunk: string) => { tail = (tail + chunk).slice(-2048); };
+			child.stdout?.setEncoding("utf8");
+			child.stderr?.setEncoding("utf8");
+			child.stdout?.on("data", onData);
+			child.stderr?.on("data", onData);
+			child.once("error", (err) => {
+				clearTimeout(timer);
+				if (forceKill) clearTimeout(forceKill);
+				resolveVerify({ ok: false, detail: err.message });
+			});
+			child.once("close", (code) => {
+				clearTimeout(timer);
+				if (forceKill) clearTimeout(forceKill);
+				resolveVerify({
+					ok: !timedOut && code === 0,
+					detail: timedOut ? `verify command exceeded ${timeoutMs}ms` : tail.trim() || `exit ${code ?? "null"}`,
+				});
+			});
+		});
+	}
 
 	function wakePortfolio(): void {
 		const armed = continuation;
@@ -862,8 +963,50 @@ export default function (pi: ExtensionAPI) {
 		for (const arg of args.extra_args ?? []) {
 			if (/^--(?:model|models|provider)(?:=|$)/.test(arg)) throw new Error("Choose the worker model through model and provider, not extra_args");
 		}
-		const { model, provider } = resolveChildModel({ ...args, model: args.model.trim() }, ctx.model, ctx.modelRegistry);
-		const thinking = resolveChildThinking(args.thinking, loadRoleSpec(args.role));
+		const sessionCwd = launch?.cwd ?? ctx.cwd;
+		const previewCwd = args.cwd ? (isAbsolute(args.cwd) ? args.cwd : resolve(sessionCwd, args.cwd)) : sessionCwd;
+
+		let model: string | undefined;
+		let provider: string | undefined;
+		let thinking: SubagentThinkingLevel | undefined;
+		let autoMeta: (Extract<AutoRouteOutcome, { ok: true }> & { verifyCmd?: string }) | undefined;
+
+		if (args.model.trim().toLowerCase() === "auto") {
+			const usage = ctx.getContextUsage?.();
+			const ctxFillRatio =
+				usage && typeof usage.tokens === "number" && typeof usage.contextWindow === "number" && usage.contextWindow > 0
+					? usage.tokens / usage.contextWindow
+					: 0;
+			const snap = trajectory.snapshot(ctxFillRatio);
+			const routed = resolveAutoSubagentRoute({
+				instruction: args.instruction,
+				role: args.role,
+				cwd: previewCwd,
+				hasWorktree: Boolean(args.worktree_root),
+				provider: args.provider,
+				thinking: args.thinking,
+				verifyCmd: args.verify_cmd,
+				budgetUsd: args.budget_usd,
+				explore: args.explore,
+				allowAvoid: args.allow_avoid,
+				skipRecon: args.skip_recon,
+				fallbackOnAbstain: args.fallback_on_abstain,
+				sessionDigest: snap.sessionDigest,
+				priorFailedCount: snap.priorFailedCount,
+				availableModels: ctx.modelRegistry?.getAvailable?.() as readonly LiveRegistryModel[] | undefined,
+			});
+			if (!routed.ok) throw new Error(routed.message);
+			model = routed.model;
+			provider = routed.provider;
+			thinking = routed.thinking ?? resolveChildThinking(args.thinking, loadRoleSpec(args.role));
+			autoMeta = { ...routed, verifyCmd: args.verify_cmd };
+		} else {
+			const resolved = resolveChildModel({ ...args, model: args.model.trim() }, ctx.model, ctx.modelRegistry);
+			model = resolved.model;
+			provider = resolved.provider;
+			thinking = resolveChildThinking(args.thinking, loadRoleSpec(args.role));
+		}
+
 		const rid = ensureRun(ctx);
 		const id = args.id?.trim() || `agent-${nextAutoId++}`;
 		if (live.has(id)) {
@@ -872,7 +1015,6 @@ export default function (pi: ExtensionAPI) {
 		const recordGoalUsage = captureGoalWorkerUsage(ctx, id);
 
 		// Resolve cwd / worktree.
-		const sessionCwd = launch?.cwd ?? ctx.cwd;
 		let cwd = args.cwd ?? sessionCwd;
 		let worktree: string | undefined;
 		if (args.worktree_root) {
@@ -906,6 +1048,9 @@ export default function (pi: ExtensionAPI) {
 			timedOut: false,
 			startedAt: nowMs(),
 			baseCommit: launch?.base,
+			routeDecision: autoMeta?.routeResult.decision,
+			routeMode: autoMeta?.routeResult.mode,
+			routeReason: autoMeta?.routeResult.reason,
 			extraArgs: args.extra_args ?? [],
 		};
 		persistAgent(record);
@@ -942,111 +1087,223 @@ export default function (pi: ExtensionAPI) {
 				if (!existsSync(GUARDIAN_EXTENSION_PATH)) {
 					throw new Error(`guardian extension not found: ${GUARDIAN_EXTENSION_PATH}`);
 				}
-				const argv = buildSubagentChildArgv({
-					instruction: record.instruction,
-					guardianPath: GUARDIAN_EXTENSION_PATH,
-					model: record.model,
-					thinking: record.thinking,
-					provider: record.provider,
-					extraArgs: record.extraArgs,
-				});
-				// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
-				const {
-					PI_GUARDIAN_LOADED: _drop,
-					PI_PORTFOLIO_PROGRESS_FILE: _progress,
-					PI_WRAPPER_HOPS: _hops,
-					...inheritedEnv
-				} = process.env;
-				void _drop;
-				void _progress;
-				void _hops;
-				const invocation = childPiInvocation(argv);
-				const child = spawnProc(invocation.command, invocation.args, {
-					cwd: record.cwd,
-					stdio: ["ignore", "pipe", "pipe"],
-					detached: process.platform !== "win32",
-					windowsHide: true,
-					env: {
-						...inheritedEnv,
-						PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
-						// guardian.ts (new codex-shaped name) picks these up
-						PI_GUARDIAN_RUN_ID: rid,
-						PI_GUARDIAN_AGENT_ID: id,
-						PI_GUARDIAN_RUN_DIR: runDir(rid),
-						PI_GUARDIAN_AGENT_DIR: ad,
-						...(launch ? { PI_PORTFOLIO_PROGRESS_FILE: join(ad, "portfolio-progress.json") } : {}),
-						...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
-						// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
-						// Python supervisor.
-						PI_FLEET_RUN_ID: rid,
-						PI_FLEET_AGENT_ID: id,
-						PI_FLEET_STATE_DIR: runDir(rid),
-						PI_FLEET_AGENT_DIR: ad,
-					},
-				});
-				record.pid = child.pid;
-				record.status = "streaming";
-				liveAgent.child = child;
-				persistAgent(record);
-				refreshFooter(ctx);
 
-				const eventsPath = join(ad, "events.jsonl");
-				const stderrPath = join(ad, "stderr.log");
-				attachStdoutWatcher(child, eventsPath, record, recordGoalUsage, stderrPath);
-				attachStderrWatcher(child, stderrPath);
-				// "close" follows exit and the end of stdout, so the log is final.
-				child.once("close", () => {
-					compressEventLog(eventsPath).catch((error) => {
-						safeAppendLine(stderrPath, `events compression failed: ${String(error)}`);
+				const runChildAttempt = async (
+					activeProvider: string | undefined,
+					activeModel: string | undefined,
+					activeThinking: string | undefined,
+					eventsPath: string,
+					stderrPath: string,
+				): Promise<{ exitCode: number | null; status: AgentStatus }> => {
+					const argv = buildSubagentChildArgv({
+						instruction: record.instruction,
+						guardianPath: GUARDIAN_EXTENSION_PATH,
+						model: activeModel,
+						thinking: activeThinking,
+						provider: activeProvider,
+						extraArgs: record.extraArgs,
 					});
-				});
-
-				let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-				let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
-				if (timeoutMs !== undefined) {
-					record.deadlineAt = nowMs() + timeoutMs;
+					// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
+					const {
+						PI_GUARDIAN_LOADED: _drop,
+						PI_PORTFOLIO_PROGRESS_FILE: _progress,
+						PI_WRAPPER_HOPS: _hops,
+						...inheritedEnv
+					} = process.env;
+					void _drop;
+					void _progress;
+					void _hops;
+					const invocation = childPiInvocation(argv);
+					const child = spawnProc(invocation.command, invocation.args, {
+						cwd: record.cwd,
+						stdio: ["ignore", "pipe", "pipe"],
+						detached: process.platform !== "win32",
+						windowsHide: true,
+						env: {
+							...inheritedEnv,
+							PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
+							// guardian.ts (new codex-shaped name) picks these up
+							PI_GUARDIAN_RUN_ID: rid,
+							PI_GUARDIAN_AGENT_ID: id,
+							PI_GUARDIAN_RUN_DIR: runDir(rid),
+							PI_GUARDIAN_AGENT_DIR: ad,
+							...(launch ? { PI_PORTFOLIO_PROGRESS_FILE: join(ad, "portfolio-progress.json") } : {}),
+							...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
+							// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
+							// Python supervisor.
+							PI_FLEET_RUN_ID: rid,
+							PI_FLEET_AGENT_ID: id,
+							PI_FLEET_STATE_DIR: runDir(rid),
+							PI_FLEET_AGENT_DIR: ad,
+						},
+					});
+					record.pid = child.pid;
+					record.status = "streaming";
+					liveAgent.child = child;
 					persistAgent(record);
-					deadlineTimer = setTimeout(() => {
-						if (!shouldTimeoutAgent(record.status)) return;
-						record.timedOut = true;
-						record.stopReason = "timeout";
-						record.errorMessage = `child exceeded ${timeoutMs}ms deadline`;
+					refreshFooter(ctx);
+
+					attachStdoutWatcher(child, eventsPath, record, recordGoalUsage, stderrPath);
+					attachStderrWatcher(child, stderrPath);
+					// "close" follows exit and the end of stdout, so the log is final.
+					child.once("close", () => {
+						compressEventLog(eventsPath).catch((error) => {
+							safeAppendLine(stderrPath, `events compression failed: ${String(error)}`);
+						});
+					});
+
+					let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+					let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+					if (timeoutMs !== undefined) {
+						record.deadlineAt = nowMs() + timeoutMs;
 						persistAgent(record);
-						killChildTree(child, "SIGTERM");
-						forceKillTimer = setTimeout(() => {
-							if (shouldTimeoutAgent(record.status)) killChildTree(child, "SIGKILL");
-						}, 5_000);
-					}, timeoutMs);
-				}
+						deadlineTimer = setTimeout(() => {
+							if (!shouldTimeoutAgent(record.status)) return;
+							record.timedOut = true;
+							record.stopReason = "timeout";
+							record.errorMessage = `child exceeded ${timeoutMs}ms deadline`;
+							persistAgent(record);
+							killChildTree(child, "SIGTERM");
+							forceKillTimer = setTimeout(() => {
+								if (shouldTimeoutAgent(record.status)) killChildTree(child, "SIGKILL");
+							}, 5_000);
+						}, timeoutMs);
+					}
 
-				const exitCode: number | null = await new Promise((res) => {
-					const finish = (code: number | null) => {
-						liveAgent.processExited = true;
-						liveAgent.exitCode = code;
-						res(code);
-					};
-					child.once("exit", finish);
-					child.once("error", () => finish(null));
-				});
-				clearTimeout(deadlineTimer);
-				if (forceKillTimer) clearTimeout(forceKillTimer);
+					const code: number | null = await new Promise((res) => {
+						const finish = (c: number | null) => {
+							liveAgent.processExited = true;
+							liveAgent.exitCode = c;
+							res(c);
+						};
+						child.once("exit", finish);
+						child.once("error", () => finish(null));
+					});
+					clearTimeout(deadlineTimer);
+					if (forceKillTimer) clearTimeout(forceKillTimer);
 
-				// Timeout wins over a late graceful agent_end emitted during SIGTERM.
-				if (record.timedOut) {
-					record.status = "error";
-					record.stopReason = "timeout";
-					record.errorMessage = `child exceeded ${record.timeoutMs}ms deadline`;
-				// If we didn't already learn the result from events, fall back to exit code.
-				} else if (record.status === "streaming") {
-					if (exitCode === 0) {
-						record.status = "done";
-					} else {
+					// Timeout wins over a late graceful agent_end emitted during SIGTERM.
+					if (record.timedOut) {
 						record.status = "error";
-						record.errorMessage =
-							record.errorMessage ?? `child exited with code ${exitCode ?? "?"}`;
+						record.stopReason = "timeout";
+						record.errorMessage = `child exceeded ${record.timeoutMs}ms deadline`;
+					// If we didn't already learn the result from events, fall back to exit code.
+					} else if (record.status === "streaming") {
+						if (code === 0) {
+							record.status = "done";
+						} else {
+							record.status = "error";
+							record.errorMessage =
+								record.errorMessage ?? `child exited with code ${code ?? "?"}`;
+						}
+					}
+					return { exitCode: code, status: record.status };
+				};
+
+				const attemptStart = nowMs();
+				let attempt = await runChildAttempt(
+					record.provider,
+					record.model,
+					record.thinking,
+					join(ad, "events.jsonl"),
+					join(ad, "stderr.log"),
+				);
+				let exitCode = attempt.exitCode;
+				let currentStatus: AgentStatus = attempt.status;
+
+				// Optional verification command + verified two-stage cascade escalation under `model: "auto"`.
+				const verifyCmd = args.verify_cmd;
+				let verifyPass: boolean | undefined;
+				if (verifyCmd && currentStatus === "done") {
+					const vr = await runVerifyCmd(verifyCmd, record.cwd, timeoutMs ?? 120_000);
+					verifyPass = vr.ok;
+					record.verifyOk = vr.ok;
+					if (!vr.ok) {
+						record.status = "error";
+						currentStatus = "error";
+						record.errorMessage = `verify_cmd failed: ${vr.detail}`;
 					}
 				}
-				if (launch && record.status === "done" && exitCode === 0) {
+
+				if (autoMeta) {
+					const s1Outcome =
+						currentStatus === "done"
+							? (verifyCmd ? "clean_pass" : "unverified_done")
+							: (verifyPass === false ? "silent_flaw" : "honest_fail");
+					recordSubagentRouteOutcome({
+						runId: rid,
+						agentId: autoMeta.cascadeStage2 ? `${id}-s1` : id,
+						armKey: autoMeta.armKey,
+						routeResult: autoMeta.routeResult,
+						outcomeKind: s1Outcome,
+						verified: Boolean(verifyCmd) || currentStatus !== "done",
+						costUsd: record.costUsd ?? 0,
+						wallMs: Math.max(0, nowMs() - attemptStart),
+						propensity: autoMeta.explored ? 0.5 : 1.0,
+						fleetHome: FLEET_HOME,
+					});
+
+					if (autoMeta.cascadeStage2 && currentStatus !== "done" && !sessionShuttingDown) {
+						trajectory.onEscalation();
+						const s2 = autoMeta.cascadeStage2;
+						record.escalatedFrom = autoMeta.armKey;
+						record.provider = s2.provider;
+						record.model = s2.model;
+						record.thinking = s2.thinking;
+						record.timedOut = false;
+						record.errorMessage = undefined;
+						record.stopReason = undefined;
+						record.verifyOk = undefined;
+						liveAgent.processExited = false;
+						if (record.worktree && ownedWorktrees.has(record.worktree)) {
+							try {
+								await worktreeGit(["reset", "--hard", "HEAD"], record.worktree);
+								await worktreeGit(["clean", "-fd"], record.worktree);
+							} catch {
+								/* best-effort worktree reset before Stage 2 */
+							}
+						}
+						const s2Start = nowMs();
+						const s1Cost = record.costUsd ?? 0;
+						attempt = await runChildAttempt(
+							s2.provider,
+							s2.model,
+							s2.thinking,
+							join(ad, "events-s2.jsonl"),
+							join(ad, "stderr-s2.log"),
+						);
+						exitCode = attempt.exitCode;
+						currentStatus = attempt.status;
+						let s2VerifyPass: boolean | undefined;
+						if (verifyCmd && currentStatus === "done") {
+							const vr2 = await runVerifyCmd(verifyCmd, record.cwd, timeoutMs ?? 120_000);
+							s2VerifyPass = vr2.ok;
+							record.verifyOk = vr2.ok;
+							if (!vr2.ok) {
+								record.status = "error";
+								currentStatus = "error";
+								record.errorMessage = `verify_cmd failed on stage 2: ${vr2.detail}`;
+							}
+						}
+						const s2Outcome =
+							currentStatus === "done"
+								? (verifyCmd ? "clean_pass" : "unverified_done")
+								: (s2VerifyPass === false ? "silent_flaw" : "honest_fail");
+						recordSubagentRouteOutcome({
+							runId: rid,
+							agentId: `${id}-s2`,
+							armKey: s2.armKey,
+							routeResult: autoMeta.routeResult,
+							outcomeKind: s2Outcome,
+							verified: Boolean(verifyCmd) || currentStatus !== "done",
+							costUsd: Math.max(0, (record.costUsd ?? 0) - s1Cost),
+							wallMs: Math.max(0, nowMs() - s2Start),
+							propensity: 1.0,
+							fleetHome: FLEET_HOME,
+						});
+					}
+				}
+				if (launch && currentStatus === "done" && exitCode === 0) {
 					const head = await portfolioCommit(record.cwd);
 					const branch = (await git(["symbolic-ref", "--quiet", "HEAD"], record.cwd)).stdout.trim();
 					if (branch !== `refs/heads/fleet-mode/${rid}/${id}`) throw new Error("Portfolio worker did not deliver on its assigned fleet branch");
@@ -1067,6 +1324,7 @@ export default function (pi: ExtensionAPI) {
 				persistAgent(record);
 				refreshFooter(ctx);
 			} finally {
+				trajectory.onSubagentSettled(record.status);
 				semaphore.release();
 				liveAgent.settled = true;
 				completeFn(record);
@@ -1252,6 +1510,7 @@ export default function (pi: ExtensionAPI) {
 							type: "text",
 							text:
 								`Spawned subagent ${rec.id} (status: ${rec.status})\n` +
+								`  model:   ${formatModelTag(rec)}${rec.routeDecision ? ` [auto:${rec.routeDecision}]` : ""}\n` +
 								`  cwd:     ${rec.cwd}\n` +
 								(rec.worktree ? `  worktree: ${rec.worktree}\n` : "") +
 								`  events:  ${join(agentDir(rec.runId, rec.id), "events.jsonl")} (events.jsonl.zst after exit: zstd -dc or rg -z)`,
@@ -1261,6 +1520,10 @@ export default function (pi: ExtensionAPI) {
 						agent_id: rec.id,
 						run_id: rec.runId,
 						status: rec.status,
+						model: rec.model,
+						thinking: rec.thinking,
+						route_decision: rec.routeDecision,
+						route_mode: rec.routeMode,
 						cwd: rec.cwd,
 						worktree: rec.worktree,
 					},
@@ -2027,6 +2290,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		// Resume the plan, never the processes. A restored active item is
 		// interrupted, not a lease on a possibly reused OS process ID.
+		trajectory.reset();
+		pendingToolMeta.clear();
 		recomputeMode(ctx);
 		refreshFooter(ctx);
 		// Only an interactive parent sweeps, so short print-mode runs never start one.
@@ -2064,6 +2329,43 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			if (ctx.hasUI) ctx.ui.notify(`Portfolio not restored: ${error instanceof Error ? error.message : String(error)}`, "warning");
 		}
+	});
+
+	pi.on("turn_end", async () => {
+		trajectory.onTurnEnd();
+	});
+
+	pi.on("tool_call", async (event) => {
+		const input = event.input as { path?: unknown; command?: unknown } | undefined;
+		if (!input) return;
+		const path = typeof input.path === "string" ? input.path : undefined;
+		const command = typeof input.command === "string" ? input.command : undefined;
+		if (path || command) {
+			pendingToolMeta.set(event.toolCallId, { path, command });
+			while (pendingToolMeta.size > MAX_PENDING_TOOL_META) {
+				const oldest = pendingToolMeta.keys().next().value;
+				if (oldest === undefined) break;
+				pendingToolMeta.delete(oldest);
+			}
+		}
+	});
+
+	pi.on("tool_result", async (event) => {
+		const meta = pendingToolMeta.get(event.toolCallId);
+		pendingToolMeta.delete(event.toolCallId);
+		const errorText = event.isError
+			? (event.content ?? [])
+				.filter((c): c is { type: "text"; text: string } => c.type === "text" && typeof (c as { text?: unknown }).text === "string")
+				.map((c) => c.text)
+				.join("\n")
+			: "";
+		trajectory.onToolEnd({
+			toolName: event.toolName,
+			isError: event.isError,
+			path: meta?.path,
+			command: meta?.command,
+			errorText,
+		});
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {

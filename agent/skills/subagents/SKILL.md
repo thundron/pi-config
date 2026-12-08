@@ -82,6 +82,12 @@ Optional:
 - `thinking` — optional child thinking level (`off | minimal | low | medium | high | xhigh | max`).
   When omitted, uses the role's default thinking (`awaiter`/`explorer`: `low`,
   `worker`: `medium`), otherwise `settings.json`'s `defaultThinkingLevel`.
+- `model: "auto"` — delegates model & thinking selection to the Zig/WASM Bayesian
+  IRT router (`pi-router.cjs`), feeding live Channel-3 session trajectory signals
+  (context fill, tool/test error streaks, edit thrashing) plus Channel-2 static
+  codebase inspection. Attach `verify_cmd` to enable verified two-stage cascades
+  and Stage-3 online Bayesian updates; optional flags `budget_usd`, `explore`,
+  `skip_recon`, and `fallback_on_abstain` mirror `pi subagent run --model auto`.
 - `role` — optional agent role (`"explorer"` read-only `read`/`grep`/`find`/`ls`,
   default thinking `low`; `"awaiter"` `read`/`bash`, default thinking `low`;
   `"worker"` full implementation tools, default thinking `medium`).
