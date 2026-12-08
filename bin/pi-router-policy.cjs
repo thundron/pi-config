@@ -16,6 +16,8 @@ const EXPLORE_MAX_VERIFIED = 12;
 const EXPLORE_MAX_COST_RATIO = 0.5;
 const DRIFT_SURPRISE_PROB_MIN = 0.75;
 const DRIFT_CUSUM_THRESHOLD = 3.5;
+const SQRT_2PI = Math.sqrt(2 * Math.PI);
+const PROBIT_LOGIT_SCALE = 1.702;
 
 const RISK_PROFILES = {
 	mechanical: {
@@ -266,6 +268,18 @@ function computeDirectUtility(score, risk, lambdaCost, lambdaTimePerMin, pCleanE
 	);
 }
 
+function condCascadePassProb(p1, p2, latentCorr) {
+	const q1 = Math.min(1 - 1e-6, Math.max(1e-6, p1));
+	const q2 = Math.min(1 - 1e-6, Math.max(1e-6, p2));
+	const z1 = Math.log(q1 / (1 - q1)) / PROBIT_LOGIT_SCALE;
+	const z2 = Math.log(q2 / (1 - q2)) / PROBIT_LOGIT_SCALE;
+	const mills = (Math.exp(-0.5 * z1 * z1) / SQRT_2PI) / Math.max(1e-6, 1 - q1);
+	const r = Math.min(0.95, Math.max(0, latentCorr));
+	const delta = Math.min(0.99, Math.max(0, mills * (mills - z1)));
+	const zCond = (PROBIT_LOGIT_SCALE * (z2 - r * mills)) / Math.sqrt(Math.max(1e-6, 1 - r * r * delta));
+	return Math.min(q2, 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, zCond)))));
+}
+
 function compareCandidateOrder(aKey, aVal, bKey, bVal) {
 	if (aVal !== bVal) return aVal > bVal ? -1 : 1;
 	return aKey < bKey ? -1 : 1;
@@ -346,8 +360,12 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 			const pEsc1 = verifierEscapeRate * c1.score.pSilentUcb;
 			const r1 = Math.max(0, 1 - p1 - pEsc1);
 			const c2 = bestDirect.score;
+			const latentCorr = c1.arm.provider === bestDirect.arm.provider
+				? opts.cascadeCorrSameLab
+				: opts.cascadeCorrCrossLab;
+			const p2Cond = condCascadePassProb(p1, c2.pCleanLcb, latentCorr);
 			const uCasc =
-				risk.V * (p1 + r1 * c2.pCleanLcb) -
+				risk.V * (p1 + r1 * p2Cond) -
 				risk.L_honest * r1 * c2.pHonest -
 				risk.L_silent * (pEsc1 + r1 * c2.pSilentUcb) -
 				lambdaCost * (c1.score.estCostUsd + r1 * c2.estCostUsd) -
@@ -465,6 +483,7 @@ module.exports = {
 	classifyTaskRisk,
 	evaluateArmEligibility,
 	shouldRecommendReconFirst,
+	condCascadePassProb,
 	computeDirectUtility,
 	selectRoutingAction,
 	shouldUpdateQualityPosterior,

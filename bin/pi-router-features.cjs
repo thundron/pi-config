@@ -24,10 +24,10 @@ const RE_CONCURRENCY = /\b(mutex|atomic|lock-free|deadlock|race\s+condition|asyn
 const RE_GPU_ALGO = /\b(wgsl|cuda|spir-v|shader|kernel|simd|avx|fft|proof|formal|smt|sat\s+solver|myers|interval\s+analysis|dynamic\s+programming|eigen|tensor)\b/i;
 const RE_SECURITY = /\b(auth|crypto|cipher|sandbox|permission|privilege|injection|escape|trust\s+boundary|secret|token|csrf|xss|audit)\b/i;
 const RE_PARSER_TYPE = /\b(parser|parse|ast|lexer|grammar|rfc\s*\d+|generic|template|compiler|macro|schema|type\s+system|semver)\b/i;
-const RE_MECHANICAL = /\b(poll|wait\s+for|watch|ci\s+status|tail\s+log|rename|format|lint|boilerplate|triage|extract\s+lines|normalize\s+csv|\.env\.example)\b/i;
+const RE_MECHANICAL = /\b(ci\s+status|tail\s+log|wait\s+for\s+ci|poll\s+status|boilerplate|normalize\s+csv|\.env\.example|run\s+formatter|auto-format|triage|extract\s+lines)\b/i;
 const RE_RECON = /\b(read-only|find\s+all\s+callers|call\s+graph|trace|summarize|list\s+every|inspect|explain|where\s+is|audit\s+only|do\s+not\s+modify)\b/i;
 const RE_AMBIGUOUS = /\b(improve|better|clean\s+up|redesign|architecture|investigate|something|figure\s+out|optimize\s+overall|make\s+it\s+faster)\b/i;
-const RE_PATH_CANDIDATE = /(?:^|[\s`"'(])([A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|c|h|cc|cpp|hpp|zig|go|java|rb|php|sh|ps1|wgsl|cu|json|toml|yaml|yml|md|csv|log))\b/g;
+const RE_PATH_CANDIDATE = /(?:^|[\s`"'(])([A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|c|h|cc|cpp|hpp|zig|go|java|kt|scala|rb|php|sh|ps1|wgsl|cu|json|toml|yaml|yml|md|csv|log))\b/g;
 
 const RE_CODE_BRANCH = /\b(if|else|match|switch|for|while|loop|catch|except)\b/g;
 const RE_CODE_IMPORT = /^\s*(?:import\b|from\s+\S+\s+import\b|use\s+[A-Za-z_]|#include\b|const\s+.*require\(|@import\()/gm;
@@ -81,6 +81,7 @@ function extToLanguage(ext) {
 	if (e === ".js" || e === ".jsx" || e === ".mjs" || e === ".cjs") return "javascript";
 	if (e === ".py") return "python";
 	if (e === ".go") return "go";
+	if (e === ".java" || e === ".kt" || e === ".scala") return "jvm";
 	if (e === ".wgsl" || e === ".cu" || e === ".glsl" || e === ".hlsl") return "gpu_shader";
 	if (e === ".sh" || e === ".ps1" || e === ".bash") return "shell";
 	return "other";
@@ -149,6 +150,7 @@ function scanCodebaseDigest(cwd, mentionedPaths) {
 			else if (name === "package.json") { digest.hasManifest = true; voteLang("javascript", 2); }
 			else if (name === "pyproject.toml" || name === "setup.py") { digest.hasManifest = true; voteLang("python", 3); }
 			else if (name === "go.mod") { digest.hasManifest = true; voteLang("go", 3); }
+			else if (name === "pom.xml" || name === "build.gradle" || name === "build.gradle.kts" || name === "build.sbt") { digest.hasManifest = true; voteLang("jvm", 3); }
 			else if (name === "CMakeLists.txt" || name === "Makefile") { digest.hasManifest = true; voteLang("c", 1); }
 			else if (name === "tests" || name === "test" || name === "__tests__") { digest.hasTestDir = true; }
 		}
@@ -329,7 +331,7 @@ function extractRouterFeatures(input) {
 	structured[25] = lang === "typescript" || lang === "javascript" ? 1 : 0;
 	structured[26] = lang === "python" ? 1 : 0;
 	structured[27] = lang === "go" || lang === "shell" ? 1 : 0;
-	structured[28] = lang === "gpu_shader" ? 1 : 0;
+	structured[28] = lang === "jvm" || lang === "gpu_shader" ? 1 : 0;
 	// Channel 3: Streaming Session Trajectory Digest (29..31)
 	structured[29] = session.ctxFillRatio;
 	structured[30] = Math.log1p(session.toolErrorStreak + session.testFailStreak + session.guardianBlockCount);

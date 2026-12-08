@@ -780,6 +780,8 @@ function routeTask(input) {
 		lambdaCost: Number(pd.lambdaCost ?? 1.0),
 		lambdaTimePerMin: Number(pd.lambdaTimePerMin ?? 0.15),
 		verifierEscapeRate: Number(pd.verifierEscapeRate ?? 0.03),
+		cascadeCorrSameLab: Number(pd.cascadeLatentCorrSameLab ?? 0.80),
+		cascadeCorrCrossLab: Number(pd.cascadeLatentCorrCrossLab ?? 0.66),
 		explore: Boolean(input.explore),
 		skipReconCheck: Boolean(input.skipReconCheck),
 	});

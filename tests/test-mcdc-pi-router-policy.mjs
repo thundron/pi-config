@@ -186,6 +186,8 @@ const baseOpts = {
 	lambdaCost: 1.0,
 	lambdaTimePerMin: 0.15,
 	verifierEscapeRate: 0.03,
+	cascadeCorrSameLab: 0.80,
+	cascadeCorrCrossLab: 0.66,
 	explore: false,
 	skipReconCheck: false,
 };
@@ -339,6 +341,24 @@ const cascCompare = p.selectRoutingAction(
 	{ ...baseOpts, lambdaCost: 2.0, explore: true },
 );
 assert.equal(cascCompare.cascade.stage1, "a/darkhorse:med");
+
+// Cross-lab diversity preference: identical Stage-1 arms where one shares Stage-2's provider vs another lab -> cross-lab wins!
+const sameLabCheap = {
+	arm: { ...baseArm, key: "a/same-cheap:low", provider: baseArm.provider, verifiedCount: 25 },
+	score: { ...cheapCalibrated.score },
+};
+const crossLabCheap = {
+	arm: { ...baseArm, key: "c/cross-cheap:low", provider: "other-lab", verifiedCount: 25 },
+	score: { ...cheapCalibrated.score },
+};
+const cascCrossPref = p.selectRoutingAction(
+	[expensiveStrong, sameLabCheap, crossLabCheap],
+	verifiedTask,
+	{ ...baseOpts, lambdaCost: 2.0, explore: false },
+);
+assert.equal(cascCrossPref.decision, "cascade");
+assert.equal(cascCrossPref.cascade.stage1, "c/cross-cheap:low");
+assert.ok(p.condCascadePassProb(0.5, 0.85, 0.66) > p.condCascadePassProb(0.5, 0.85, 0.80));
 
 // Verified task where no cheap cascade beats direct => stays direct
 const directVerified = p.selectRoutingAction(
