@@ -363,7 +363,7 @@ git diff agent/settings.json
 
 For independently owned project lanes, `/portfolio start <design.json>` opts
 into graph-based dispatch, snapshot-bound acceptance, and checkpoint recovery.
-See [the design and usage](ORCHESTRATION-DESIGN.md). Normal subagent use is
+See [`examples/portfolio/README.md`](examples/portfolio/README.md) for a sample design. Normal subagent use is
 unchanged unless you open a portfolio.
 
 ## Engineering and tests

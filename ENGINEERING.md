@@ -51,10 +51,9 @@ current work, not to create extra gates. Converge on one
 contract and test the real parts together; apply the coverage policy below to
 consequential decisions. This is guidance, not a required artifact or runtime gate.
 
-For larger projects with multiple owned areas, see the proposed
-[portfolio orchestration design](ORCHESTRATION-DESIGN.md). The design builds on
-shape contracts with opt-in admission, snapshot-bound acceptance, and checkpoint
-recovery. See the design for session and evidence limits.
+For larger projects with multiple owned areas, `/portfolio start <design.json>` adds
+opt-in admission, snapshot-bound acceptance, and checkpoint recovery on top of
+shape contracts (see [`examples/portfolio/README.md`](examples/portfolio/README.md)).
 
 ## Strict MC/DC standard
 
