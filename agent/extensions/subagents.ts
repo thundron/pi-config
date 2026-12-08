@@ -633,7 +633,14 @@ const SpawnParams = Type.Object({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
 		}),
 	),
-	model: Type.String({ minLength: 1, maxLength: 512, description: "Required: choose a task-appropriate model. A bare ID uses the session provider; provider/id can select another provider deliberately." }),
+	model: Type.String({
+		minLength: 1,
+		maxLength: 512,
+		description:
+			"Required: choose a task-appropriate model (bare ID on active provider, or provider/id). " +
+			"Codex: gpt-6.2-sol (medium default workhorse, low for explorer/routine), gpt-6-luna (awaiter/non-code only), gpt-6.2-astra (hardest open-ended). " +
+			"Anthropic: claude-opus-5-5 (medium core), claude-sonnet-5-5 (low explorer/routine, medium standard), claude-haiku-5-5 (low awaiter/triage), claude-fable-5-2 (hardest open-ended).",
+	}),
 	thinking: Type.Optional(
 		StringEnum(SUBAGENT_THINKING_LEVELS, {
 			description:
@@ -1455,7 +1462,14 @@ export default function (pi: ExtensionAPI) {
 			item_ids: Type.Array(Type.String({ maxLength: 64 }), { minItems: 1, maxItems: 64 }),
 			model_overrides: Type.Array(Type.Object({
 				id: Type.String({ maxLength: 64 }),
-				model: Type.String({ minLength: 1, maxLength: 512, description: "Bare model ID on the session provider, or provider/id for a deliberate provider switch." }),
+				model: Type.String({
+					minLength: 1,
+					maxLength: 512,
+					description:
+						"Bare model ID on session provider, or provider/id. " +
+						"Codex: gpt-6.2-sol (medium core, low routine/explorer), gpt-6-luna (awaiter/non-code), gpt-6.2-astra (hardest). " +
+						"Anthropic: claude-opus-5-5 (medium core), claude-sonnet-5-5 (low/medium routine/explorer), claude-haiku-5-5 (low awaiter), claude-fable-5-2 (hardest).",
+				}),
 				thinking: Type.Optional(StringEnum(SUBAGENT_THINKING_LEVELS, {
 					description: "Optional thinking level for this item. Omit to use the item's role default (explorer: low, worker: medium).",
 				})),
@@ -1684,7 +1698,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available). Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available). Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants; claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. On Anthropic, use claude-opus-5-5 with thinking "medium" for core/complex implementation and review, claude-sonnet-5-5 with thinking "low" for explorer lookups and well-specified routine modules (or "medium" for standard work), claude-haiku-5-5 with thinking "low" for non-code/mechanical tasks (awaiter, polling, log triage), and reserve claude-fable-5-2 ("medium"/"high") for the hardest open-ended frontier problems. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}

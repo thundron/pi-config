@@ -54,18 +54,27 @@ Optional:
   worktree, and remove it as soon as that need ends.
 - `parent_ref` — git ref the worktree branches from. Defaults to `HEAD`.
 - Choose `model` and `thinking` per task, not per wave. Prefer the active
-  provider and newest generation (e.g. `gpt-6.2-*` over older `6.1`/`6` variants),
+  provider and newest generation (e.g. `gpt-6.2-*` over `6.1`/`6`/`5.6`;
+  `claude-*-5-5` / `claude-fable-5-2` over older `4-*`/`5` variants),
   and check available models rather than guessing from catalog order.
-  On OpenAI Codex, use `gpt-6.2-sol` with `thinking: "medium"` as the default
-  coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy
-  modules), and `gpt-6.2-sol` with `thinking: "low"` for well-specified routine
-  modules and `explorer` lookups. Reserve Luna strictly for non-code/mechanical
-  tasks (`awaiter`, log triage, tiny glue) — do not use Luna for core
-  implementation even at `high` thinking. Reserve `gpt-6.2-astra` for genuinely
-  hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not
-  standard implementation modules. Reuse the session model when it fits or there
-  is no better choice. Use a bare ID on the active provider, or `provider/model`
-  for a deliberate, authorized provider switch with a concrete benefit.
+  - **OpenAI Codex (`openai-codex`):** use `gpt-6.2-sol` with `thinking: "medium"`
+    as the default coding workhorse (core, parsing, unsafe/FFI, concurrency,
+    edge-case-heavy modules), and `gpt-6.2-sol` with `thinking: "low"` for
+    well-specified routine modules and `explorer` lookups. Reserve `gpt-6-luna`
+    strictly for non-code/mechanical tasks (`awaiter`, log triage, tiny glue) —
+    do not use Luna for core implementation even at `high` thinking. Reserve
+    `gpt-6.2-astra` for genuinely hard open-ended problems (GPU kernels, tough
+    algorithmic or proof bugs), not standard implementation modules.
+  - **Anthropic (`anthropic`):** use `claude-opus-5-5` with `thinking: "medium"`
+    for core/complex implementation and review; `claude-sonnet-5-5` with
+    `thinking: "low"` for `explorer` lookups and well-specified routine modules
+    (or `"medium"` for standard work); `claude-haiku-5-5` with `thinking: "low"`
+    for mechanical/non-code tasks (`awaiter`, polling, log triage); and reserve
+    `claude-fable-5-2` (`"medium"`/`"high"`) for the hardest open-ended frontier
+    problems.
+  Reuse the session model when it fits or there is no better choice. Use a bare
+  ID on the active provider, or `provider/model` for a deliberate, authorized
+  provider switch with a concrete benefit.
   In a portfolio wave, use `model_overrides: [{id, model, thinking?}]` with one
   explicit model per item. `pi --list-models` shows catalog availability and
   capabilities such as context size and thinking support; it does not rank coding

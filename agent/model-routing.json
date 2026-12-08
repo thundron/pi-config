@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "providers": {
+    "openai-codex": {
+      "label": "OpenAI Codex",
+      "prefer": "gpt-6.2-* over older 6.1/6/5.6 variants",
+      "tiers": [
+        {
+          "tier": "core",
+          "role": "worker",
+          "model": "gpt-6.2-sol",
+          "thinking": "medium",
+          "use": "Default coding workhorse: core modules, parsing, unsafe/FFI, concurrency, edge-case-heavy refactors"
+        },
+        {
+          "tier": "routine",
+          "role": "worker",
+          "model": "gpt-6.2-sol",
+          "thinking": "low",
+          "use": "Well-specified routine modules, tests, and boilerplate with explicit acceptance criteria"
+        },
+        {
+          "tier": "explore",
+          "role": "explorer",
+          "model": "gpt-6.2-sol",
+          "thinking": "low",
+          "use": "Read-only codebase recon, symbol/call-graph tracing, fast lookups"
+        },
+        {
+          "tier": "mechanical",
+          "role": "awaiter",
+          "model": "gpt-6-luna",
+          "thinking": "low",
+          "use": "Non-code/mechanical tasks ONLY (awaiter, build watch, log triage, tiny glue); never for core code even at high thinking"
+        },
+        {
+          "tier": "frontier",
+          "role": "worker",
+          "model": "gpt-6.2-astra",
+          "thinking": "medium",
+          "use": "Hardest open-ended problems ONLY (GPU kernels, tough algorithmic or proof bugs); not standard modules"
+        }
+      ],
+      "avoid": ["gpt-6.1-terra", "gpt-5.6-*", "gpt-6-sol", "gpt-6-astra", "gpt-6.1-sol"]
+    },
+    "anthropic": {
+      "label": "Anthropic",
+      "prefer": "claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants",
+      "tiers": [
+        {
+          "tier": "core",
+          "role": "worker",
+          "model": "claude-opus-5-5",
+          "thinking": "medium",
+          "use": "Core/complex implementation, architecture, and high-stakes review"
+        },
+        {
+          "tier": "routine",
+          "role": "worker",
+          "model": "claude-sonnet-5-5",
+          "thinking": "medium",
+          "use": "Standard implementation modules (or thinking low for well-specified routine work)"
+        },
+        {
+          "tier": "explore",
+          "role": "explorer",
+          "model": "claude-sonnet-5-5",
+          "thinking": "low",
+          "use": "Read-only codebase recon and well-specified lookups"
+        },
+        {
+          "tier": "mechanical",
+          "role": "awaiter",
+          "model": "claude-haiku-5-5",
+          "thinking": "low",
+          "use": "Non-code/mechanical tasks (awaiter, polling, log triage)"
+        },
+        {
+          "tier": "frontier",
+          "role": "worker",
+          "model": "claude-fable-5-2",
+          "thinking": "medium",
+          "use": "Hardest open-ended frontier problems (medium/high); not routine modules"
+        }
+      ],
+      "avoid": [
+        "claude-opus-4-*",
+        "claude-opus-5",
+        "claude-sonnet-4-6",
+        "claude-sonnet-5",
+        "claude-haiku-4-*",
+        "claude-fable-5",
+        "claude-fable-5-1"
+      ]
+    }
+  },
+  "roles": {
+    "explorer": { "defaultThinking": "low", "tools": ["read", "grep", "find", "ls"] },
+    "awaiter": { "defaultThinking": "low", "tools": ["read", "bash"] },
+    "worker": { "defaultThinking": "medium", "tools": ["read", "bash", "edit", "write", "grep", "find", "ls"] }
+  }
+}

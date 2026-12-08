@@ -119,6 +119,7 @@ console.log("\n=== default proactive mode and attribution ===");
 	ok("hook adds no synthetic message", results.every((result) => result === undefined), JSON.stringify(results));
 	ok("real user prompt remains unchanged", event.prompt === "real user instruction", event.prompt);
 	ok("Codex routing guidance steers coding to gpt-6.2-sol medium/low and keeps Luna off core code", text.includes("gpt-6.2-sol") && text.includes("medium") && text.includes("low") && text.includes("non-code/mechanical") && text.includes("gpt-6.2-astra"), text);
+	ok("Anthropic routing guidance covers opus-5-5, sonnet-5-5, haiku-5-5, and fable-5-2", text.includes("claude-opus-5-5") && text.includes("claude-sonnet-5-5") && text.includes("claude-haiku-5-5") && text.includes("claude-fable-5-2"), text);
 }
 
 console.log("\n=== deliberate explicit mode changes current session ===");
