@@ -1059,9 +1059,7 @@ export default function (pi: ExtensionAPI) {
 			if (!auth.ready) {
 				throw new Error(auth.reason || `Provider "${provider}" auth is ${auth.status}; run "pi auth login ${provider}".`);
 			}
-			if (args.verify_cmd) {
-				passiveSnap = captureTrajectorySnapshot();
-			}
+			passiveSnap = captureTrajectorySnapshot();
 		}
 
 		const rid = ensureRun(ctx);
@@ -1379,6 +1377,10 @@ export default function (pi: ExtensionAPI) {
 						verified: s1Verified,
 						costUsd: record.costUsd ?? 0,
 						wallMs: Math.max(0, nowMs() - attemptStart),
+						turns: record.turns,
+						toolCalls: record.toolCalls,
+						stage: 1,
+						stopReason: record.stopReason,
 						propensity: autoMeta.explored ? 0.5 : 1.0,
 						fleetHome: FLEET_HOME,
 					});
@@ -1462,6 +1464,11 @@ export default function (pi: ExtensionAPI) {
 							verified: s2Verified,
 							costUsd: Math.max(0, (record.costUsd ?? 0) - s1Cost),
 							wallMs: Math.max(0, nowMs() - s2Start),
+							turns: record.turns,
+							toolCalls: record.toolCalls,
+							stage: 2,
+							stopReason: record.stopReason,
+							escalatedFrom: autoMeta.armKey,
 							propensity: 1.0,
 							fleetHome: FLEET_HOME,
 						});
@@ -1553,21 +1560,31 @@ export default function (pi: ExtensionAPI) {
 								verified: foVerified,
 								costUsd: Math.max(0, (record.costUsd ?? 0) - priorCost),
 								wallMs: Math.max(0, nowMs() - foStart),
+								turns: record.turns,
+								toolCalls: record.toolCalls,
+								stage: "failover",
+								stopReason: record.stopReason,
+								escalatedFrom: autoMeta.armKey,
 								propensity: 1.0,
 								fleetHome: FLEET_HOME,
 							});
 						}
 					}
-				} else if (verifyCmd && record.provider && record.model) {
-					// Passive online calibration + automatic CUSUM/staleness re-calibration on explicit verified runs.
+				} else if (record.provider && record.model) {
+					// Privacy-clean counterfactual telemetry on ALL explicit runs; Stage-3 calibration
+					// & CUSUM/staleness re-calibration only fires when verifyCmd is attached.
+					const expArmKey = `${record.provider}/${record.model}:${record.thinking ?? "off"}`;
 					const passiveCtx = buildSubagentPassiveRouteContext({
 						instruction: args.instruction,
 						role: args.role,
 						cwd: previewCwd,
 						hasWorktree: Boolean(args.worktree_root),
 						verifyCmd,
+						armKey: expArmKey,
+						provider: record.provider,
 						sessionDigest: passiveSnap?.sessionDigest,
 						priorFailedCount: passiveSnap?.priorFailedCount,
+						availableModels: ctx.modelRegistry?.getAvailable?.() as readonly LiveRegistryModel[] | undefined,
 					});
 					if (passiveCtx) {
 						const passiveOutcome = attempt.authFailed
@@ -1577,18 +1594,22 @@ export default function (pi: ExtensionAPI) {
 								: currentStatus === "aborted"
 									? "aborted"
 									: currentStatus === "done"
-										? "clean_pass"
+										? (verifyCmd ? "clean_pass" : "unverified_done")
 										: (verifyPass === false ? "silent_flaw" : "honest_fail");
-						const passiveVerified = !attempt.authFailed && !attempt.policyRefused && currentStatus !== "aborted";
+						const passiveVerified = !attempt.authFailed && !attempt.policyRefused && currentStatus !== "aborted" && Boolean(verifyCmd);
 						recordSubagentRouteOutcome({
 							runId: rid,
 							agentId: id,
-							armKey: `${record.provider}/${record.model}:${record.thinking ?? "off"}`,
+							armKey: expArmKey,
 							routeResult: passiveCtx,
 							outcomeKind: passiveOutcome,
 							verified: passiveVerified,
 							costUsd: record.costUsd ?? 0,
 							wallMs: Math.max(0, nowMs() - attemptStart),
+							turns: record.turns,
+							toolCalls: record.toolCalls,
+							stage: 1,
+							stopReason: record.stopReason,
 							propensity: 1.0,
 							fleetHome: FLEET_HOME,
 						});

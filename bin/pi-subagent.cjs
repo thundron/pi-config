@@ -808,18 +808,26 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       verified: classified.verified,
       costUsd: execRes.summary.costUsd,
       wallMs: execRes.wallMs,
+      turns: execRes.summary.turns,
+      toolCalls: execRes.summary.toolCalls,
+      stage: 1,
+      stopReason: execRes.status !== "done" ? execRes.status : execRes.summary.stopReason,
       propensity: cascadePlan && cascadePlan.raw.explored ? 0.5 : 1.0,
       agentDir,
       fleetHome,
     });
-  } else if (opts.verifyCmd) {
-    // Passive online calibration + CUSUM/staleness re-calibration on verified explicit-model runs.
+  } else {
+    // Log privacy-clean counterfactual telemetry on ALL explicit runs; Stage-3 posterior
+    // updates only fire when classified.verified === true (i.e. --verify-cmd attached).
     const passiveCtx = buildPassiveRouteContext({
       instruction,
       role: opts.role,
       cwd: baseCwd,
       hasWorktree: Boolean(opts.worktreeRoot),
       verifyCmd: opts.verifyCmd,
+      armKey: s1ArmKey,
+      provider: activeModel.provider,
+      routing,
       agentDir,
     });
     if (passiveCtx) {
@@ -833,12 +841,16 @@ async function executeSubagentRun(parsed, agentDir, routing) {
           verified: classified.verified,
           costUsd: execRes.summary.costUsd,
           wallMs: execRes.wallMs,
+          turns: execRes.summary.turns,
+          toolCalls: execRes.summary.toolCalls,
+          stage: 1,
+          stopReason: execRes.status !== "done" ? execRes.status : execRes.summary.stopReason,
           propensity: 1.0,
           agentDir,
           fleetHome,
         });
       } catch {
-        /* best-effort passive calibration */
+        /* best-effort passive calibration & telemetry */
       }
     }
   }
@@ -913,6 +925,11 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         verified: classified.verified,
         costUsd: execRes.summary.costUsd,
         wallMs: execRes.wallMs,
+        turns: execRes.summary.turns,
+        toolCalls: execRes.summary.toolCalls,
+        stage: 2,
+        stopReason: execRes.status !== "done" ? execRes.status : execRes.summary.stopReason,
+        escalatedFrom: s1ArmKey,
         propensity: 1.0,
         agentDir,
         fleetHome,
@@ -1026,6 +1043,11 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         verified: classified.verified,
         costUsd: execRes.summary.costUsd,
         wallMs: execRes.wallMs,
+        turns: execRes.summary.turns,
+        toolCalls: execRes.summary.toolCalls,
+        stage: "failover",
+        stopReason: execRes.status !== "done" ? execRes.status : execRes.summary.stopReason,
+        escalatedFrom: s1ArmKey,
         propensity: 1.0,
         agentDir,
         fleetHome,

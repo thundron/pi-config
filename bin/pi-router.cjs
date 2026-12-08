@@ -570,9 +570,71 @@ function computeSilentFlawInputs(encoder, phi, verifierStrength) {
 	return { sfPhi, sfDiff };
 }
 
+function scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, taskCtx, armKey, arms, store) {
+	const parts = parseArmKey(armKey);
+	if (!parts) return null;
+	const post = resolveArmPosterior(armKey, parts.provider, parts.model, parts.thinking, arms, encoder);
+	const cScore = scoreVectorWasm(
+		wasm,
+		encoded.phi,
+		encoded.difficulty,
+		post.cleanMean,
+		post.cleanCovUpper,
+		risk.betaLcb,
+		risk.gammaUcb,
+	);
+	const sScore = scoreVectorWasm(
+		wasm,
+		sfPhi,
+		sfDiff,
+		post.silentMean,
+		post.silentCovUpper,
+		risk.betaLcb,
+		risk.betaLcb,
+	);
+	const pSilentPred = (1 - cScore.pPred) * sScore.pPred;
+	const pSilentUcb = (1 - cScore.pLcb) * sScore.pUcb;
+	const pHonest = Math.max(0, 1 - cScore.pPred - pSilentPred);
+	const models = Array.isArray(store?.[parts.provider]?.models) ? store[parts.provider].models : [];
+	const modelMeta = models.find((m) => m && m.id === parts.model) || {};
+	const econ = estimateCostAndWall(modelMeta, parts.thinking, taskCtx, post.resourceOffsets, encoder);
+	return {
+		zMean: cScore.zMean,
+		sigma: cScore.sigma,
+		pCleanPred: cScore.pPred,
+		pCleanLcb: cScore.pLcb,
+		pCleanUcb: cScore.pUcb,
+		pHonest,
+		pSilentPred,
+		pSilentUcb,
+		estCostUsd: econ.estCostUsd,
+		estWallMs: econ.estWallMs,
+	};
+}
+
+function selectCounterfactualBaseline(ranked, taskCtx, routing, providerFilter) {
+	const staticKey = staticFallbackDecision(taskCtx, routing, providerFilter, "baseline").selected;
+	let picked = staticKey ? ranked.find((c) => c.arm.key === staticKey) : null;
+	if (!picked) {
+		for (const c of ranked) {
+			if (!c.arm.available) continue;
+			if (!picked || c.score.estCostUsd > picked.score.estCostUsd) picked = c;
+		}
+	}
+	if (!picked) return null;
+	return {
+		arm: picked.arm.key,
+		estCostUsd: picked.score.estCostUsd,
+		estWallMs: picked.score.estWallMs,
+		pCleanPred: picked.score.pCleanPred,
+		pCleanLcb: picked.score.pCleanLcb,
+		pSilentUcb: picked.score.pSilentUcb,
+	};
+}
+
 /**
- * Lightweight (~0.1ms) task encoder for passive Stage-3 online calibration and
- * CUSUM/staleness drift re-calibration on explicit-model verified runs.
+ * Lightweight (~0.1ms) task encoder for passive Stage-3 online calibration,
+ * CUSUM/staleness drift re-calibration, and counterfactual telemetry on explicit-model runs.
  */
 function buildPassiveRouteContext(input) {
 	try {
@@ -581,19 +643,41 @@ function buildPassiveRouteContext(input) {
 		if (!wasm) return null;
 		const artifacts = loadRouterArtifacts(agentDir);
 		if (!artifacts.ok) return null;
-		const { encoder } = artifacts;
+		const { encoder, arms } = artifacts;
 		const feat = extractRouterFeatures(input);
 		const encoded = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
 		const risk = classifyTaskRisk(feat.taskContext);
 		const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, encoded.phi, feat.taskContext.verifierStrength);
+		const store = input.modelsStore || readJsonChecked(join(agentDir, "models-store.json")) || {};
+		const selectedScore = input.armKey
+			? scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, feat.taskContext, input.armKey, arms, store)
+			: null;
+		const baselineKey = input.routing
+			? staticFallbackDecision(feat.taskContext, input.routing, input.provider, "baseline").selected
+			: null;
+		const baselineScore = baselineKey
+			? scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, feat.taskContext, baselineKey, arms, store)
+			: null;
+		const baseline = baselineKey && baselineScore
+			? {
+				arm: baselineKey,
+				estCostUsd: baselineScore.estCostUsd,
+				estWallMs: baselineScore.estWallMs,
+				pCleanPred: baselineScore.pCleanPred,
+				pCleanLcb: baselineScore.pCleanLcb,
+				pSilentUcb: baselineScore.pSilentUcb,
+			}
+			: null;
 		return {
 			mode: "wasm_irt",
 			packId: encoder.packId || "coding-agent-v1",
 			encoderId: encoder.encoderId,
 			decision: "explicit",
 			riskClass: risk.riskClass,
-			reason: "explicit model selection (passive verified calibration)",
-			selected: null,
+			reason: "explicit model selection (passive calibration & telemetry)",
+			selected: input.armKey || null,
+			selectedScore,
+			baseline,
 			cascade: null,
 			safestFallback: null,
 			difficulty: Number(encoded.difficulty.toFixed(3)),
@@ -713,6 +797,8 @@ function routeTask(input) {
 			return b.utility - a.utility;
 		});
 
+	const baseline = selectCounterfactualBaseline(ranked, feat.taskContext, routing, input.provider);
+
 	return {
 		mode: "wasm_irt",
 		packId: encoder.packId || "coding-agent-v1",
@@ -723,6 +809,7 @@ function routeTask(input) {
 		selected: decision.selected,
 		cascade: decision.cascade,
 		safestFallback: decision.safestFallback,
+		baseline,
 		difficulty: Number(encoded.difficulty.toFixed(3)),
 		phi: encoded.phi,
 		sfPhi,
@@ -763,14 +850,26 @@ function recordOutcomeAndUpdate({
 	verified,
 	costUsd,
 	wallMs,
+	turns = null,
+	toolCalls = null,
+	stage = null,
+	stopReason = null,
+	escalatedFrom = null,
 	propensity = 1.0,
 	agentDir = getAgentDir(),
 	fleetHome = getFleetHome(),
 }) {
-	// 1. Append privacy-clean ledger record (opaque IDs + numeric summary ONLY)
+	// 1. Append privacy-clean ledger record (opaque IDs + numeric/counterfactual summary ONLY)
 	try {
 		const ledgerPath = join(fleetHome, "router-ledger.jsonl");
 		mkdirSync(dirname(ledgerPath), { recursive: true });
+		const armScore =
+			(Array.isArray(routeResult?.candidates)
+				? routeResult.candidates.find((c) => c && c.arm && c.arm.key === armKey)?.score
+				: null) ||
+			routeResult?.selectedScore ||
+			null;
+		const baseline = routeResult?.baseline || null;
 		const entry = {
 			ts: new Date().toISOString(),
 			run_id: runId || null,
@@ -780,11 +879,27 @@ function recordOutcomeAndUpdate({
 			decision: routeResult?.decision || null,
 			risk_class: routeResult?.riskClass || null,
 			arm: armKey,
+			stage: stage ?? null,
+			escalated_from: escalatedFrom || null,
 			propensity,
 			outcome: outcomeKind,
 			verified: Boolean(verified),
+			stop_reason: stopReason || null,
 			cost_usd: Number(costUsd || 0),
 			wall_ms: Number(wallMs || 0),
+			turns: typeof turns === "number" ? turns : null,
+			tool_calls: typeof toolCalls === "number" ? toolCalls : null,
+			difficulty: typeof routeResult?.difficulty === "number" ? routeResult.difficulty : null,
+			pred_p_clean: armScore && Number.isFinite(armScore.pCleanPred) ? Number(armScore.pCleanPred.toFixed(4)) : null,
+			pred_p_lcb: armScore && Number.isFinite(armScore.pCleanLcb) ? Number(armScore.pCleanLcb.toFixed(4)) : null,
+			pred_p_sil_ucb: armScore && Number.isFinite(armScore.pSilentUcb) ? Number(armScore.pSilentUcb.toFixed(4)) : null,
+			pred_sigma: armScore && Number.isFinite(armScore.sigma) ? Number(armScore.sigma.toFixed(4)) : null,
+			est_cost_usd: armScore && Number.isFinite(armScore.estCostUsd) ? Number(armScore.estCostUsd.toFixed(6)) : null,
+			est_wall_ms: armScore && Number.isFinite(armScore.estWallMs) ? Math.round(armScore.estWallMs) : null,
+			baseline_arm: baseline ? baseline.arm : null,
+			baseline_est_cost_usd: baseline && Number.isFinite(baseline.estCostUsd) ? Number(baseline.estCostUsd.toFixed(6)) : null,
+			baseline_est_wall_ms: baseline && Number.isFinite(baseline.estWallMs) ? Math.round(baseline.estWallMs) : null,
+			baseline_pred_p_clean: baseline && Number.isFinite(baseline.pCleanPred) ? Number(baseline.pCleanPred.toFixed(4)) : null,
 			action_mode: routeResult?.taskContext?.actionMode || null,
 			verifier_strength: routeResult?.taskContext?.verifierStrength ?? null,
 			target_loc: routeResult?.taskContext?.targetLoc ?? 0,

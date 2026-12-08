@@ -387,20 +387,31 @@ export function buildSubagentPassiveRouteContext(input: {
 	cwd?: string;
 	hasWorktree?: boolean;
 	verifyCmd?: string;
+	armKey?: string;
+	provider?: string;
 	sessionDigest?: SessionDigestSnapshot;
 	priorFailedCount?: number;
 	agentDir?: string;
+	availableModels?: readonly LiveRegistryModel[];
 }): RouterDecisionPayload | null {
 	const mods = loadRouterModules();
 	if (!mods || typeof mods.router.buildPassiveRouteContext !== "function") return null;
 	try {
 		const agentDir = input.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+		const routing = loadRoutingGuide(mods.policy, agentDir);
+		const modelsStore = existsSync(join(agentDir, "models-store.json"))
+			? undefined
+			: buildModelsStoreFromRegistry(input.availableModels);
 		return mods.router.buildPassiveRouteContext({
 			instruction: input.instruction,
 			role: input.role,
 			cwd: input.cwd,
 			hasWorktree: Boolean(input.hasWorktree),
 			verifyCmd: input.verifyCmd,
+			armKey: input.armKey,
+			provider: input.provider,
+			routing,
+			modelsStore,
 			sessionDigest: input.sessionDigest,
 			priorFailedCount: input.priorFailedCount ?? 0,
 			agentDir,
@@ -594,6 +605,11 @@ export function recordSubagentRouteOutcome(input: {
 	verified: boolean;
 	costUsd: number;
 	wallMs: number;
+	turns?: number;
+	toolCalls?: number;
+	stage?: number | string;
+	stopReason?: string;
+	escalatedFrom?: string;
 	propensity?: number;
 	agentDir?: string;
 	fleetHome?: string;

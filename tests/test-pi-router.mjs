@@ -919,10 +919,36 @@ try {
 			const afterDhCount = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"))
 				.arms["unknown-lab/dark-horse-v1:medium"].verifiedCount;
 			assert.equal(afterDhCount, beforeDhCount, "policy_refusal must be quarantined from quality posteriors");
+
+			// 8l. Verify enriched counterfactual & calibration ledger fields + scripts/router-report.mjs SVG export
+			const polLedgerPath = join(polFleet, "router-ledger.jsonl");
+			const polRows = readFileSync(polLedgerPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+			assert.equal(polRows.length, 2);
+			assert.equal(polRows[0].stage, 1);
+			assert.equal(polRows[1].stage, "failover");
+			assert.equal(typeof polRows[0].pred_p_clean, "number");
+			assert.equal(typeof polRows[0].baseline_est_cost_usd, "number");
+			assert.ok(polRows[0].baseline_arm, "baseline_arm must be logged for counterfactual comparison");
+
+			const reportOutDir = join(root, "report-svgs");
+			const rRep = spawnSync(
+				process.execPath,
+				[resolve(repoRoot, "scripts", "router-report.mjs"), "--input", polLedgerPath, "--out-dir", reportOutDir, "--json"],
+				{ encoding: "utf8", windowsHide: true },
+			);
+			assert.equal(rRep.status, 0, rRep.stderr);
+			const repJson = JSON.parse(rRep.stdout);
+			assert.equal(repJson.totalRuns, 2);
+			assert.equal(repJson.failovers, 1);
+			assert.equal(repJson.matchedBaselineRows, 2);
+			for (const f of ["live-summary.json", "live-cost-comparison.svg", "live-calibration.svg", "live-outcomes.svg"]) {
+				assert.equal(existsSync(join(reportOutDir, f)), true, `missing report output ${f}`);
+			}
+			assert.match(readFileSync(join(reportOutDir, "live-cost-comparison.svg"), "utf8"), /^<svg /);
 		}
 	}
 
-	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth + policy_refusal failover, default auto, runaway kill switches, passive calibration + CUSUM drift, CLI route/auto/calibrate) passed");
+	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth + policy_refusal failover, default auto, runaway kill switches, passive calibration + CUSUM drift, counterfactual ledger + report SVGs, CLI route/auto/calibrate) passed");
 } finally {
 	rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
