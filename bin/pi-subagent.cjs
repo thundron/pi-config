@@ -92,23 +92,45 @@ function gitRun(args, cwd) {
 }
 
 function killTree(child, signal) {
-  if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+  const pid = typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+  const fallbackKill = () => {
     try {
-      const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
-      const killer = spawn(taskkill, ["/F", "/T", "/PID", String(child.pid)], {
+      child.kill(signal);
+    } catch {
+      /* already exited */
+    }
+  };
+  if (process.platform === "win32" && pid) {
+    try {
+      const sysRoot = process.env.SystemRoot || "C:\\Windows";
+      const taskkill = join(sysRoot, "System32", "taskkill.exe");
+      // Do not race child.kill() against taskkill /T: terminating the parent
+      // first can cause taskkill to miss grandchildren. Use cwd=sysRoot so
+      // taskkill never pins a worktree or temp directory handle.
+      const killer = spawn(taskkill, ["/F", "/T", "/PID", String(pid)], {
+        cwd: sysRoot,
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.once("error", () => { /* best-effort tree kill */ });
+      killer.once("error", fallbackKill);
+      killer.once("exit", (code) => {
+        if (code !== 0) fallbackKill();
+      });
+      return;
     } catch {
-      /* best-effort tree kill */
+      /* fall through to direct kill */
+    }
+  } else if (process.platform !== "win32" && pid) {
+    // On POSIX, child is spawned detached into its own process group (PGID === pid),
+    // so signaling -pid terminates the wrapper, grandchild pi, and any tool children.
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      /* process group already gone or unavailable; fall through to direct kill */
     }
   }
-  try {
-    child.kill(signal);
-  } catch {
-    /* already exited */
-  }
+  fallbackKill();
 }
 
 function readStdinAll() {
@@ -270,10 +292,12 @@ async function executeSubagentRun(parsed, agentDir) {
   const {
     PI_GUARDIAN_LOADED: _dropLoaded,
     PI_PORTFOLIO_PROGRESS_FILE: _dropProgress,
+    PI_WRAPPER_HOPS: _dropHops,
     ...inheritedEnv
   } = process.env;
   void _dropLoaded;
   void _dropProgress;
+  void _dropHops;
 
   const wrapperPath = join(__dirname, "pi-wrapper.cjs");
   const eventsPath = join(agentDirOut, "events.jsonl");
@@ -283,6 +307,7 @@ async function executeSubagentRun(parsed, agentDir) {
   const child = spawn(process.execPath, [wrapperPath, ...childArgv], {
     cwd: effectiveCwd,
     stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
     windowsHide: true,
     env: {
       ...inheritedEnv,
@@ -309,8 +334,13 @@ async function executeSubagentRun(parsed, agentDir) {
   let forceKillTimer;
 
   const onParentSignal = () => {
+    const alreadyAborted = aborted;
     aborted = true;
-    killTree(child, "SIGTERM");
+    killTree(child, alreadyAborted ? "SIGKILL" : "SIGTERM");
+    if (!alreadyAborted && !forceKillTimer) {
+      forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
+      forceKillTimer.unref?.();
+    }
   };
   const signals = process.platform === "win32" ? ["SIGINT", "SIGBREAK", "SIGTERM"] : ["SIGINT", "SIGTERM"];
   for (const sig of signals) process.on(sig, onParentSignal);

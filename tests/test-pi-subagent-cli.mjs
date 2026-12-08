@@ -3,7 +3,7 @@
 // `pi --list-models` / `pi --help` model-routing stderr hints.
 
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -68,6 +68,7 @@ try {
 		join(realDir, "pi-launcher.js"),
 		[
 			"const fs = require('node:fs');",
+			"const { spawn } = require('node:child_process');",
 			"const args = process.argv.slice(2);",
 			"if (args.includes('--list-models')) {",
 			"  process.stdout.write('provider  model\\nopenai-codex  gpt-6.2-sol\\n');",
@@ -76,6 +77,14 @@ try {
 			"if (args.includes('--help') || args.includes('-h')) {",
 			"  process.stdout.write('pi - mock help\\n');",
 			"  process.exit(0);",
+			"}",
+			"if (args.some((a) => a.includes('SPAWN_GRANDCHILD_HANG'))) {",
+			"  const grand = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });",
+			"  if (process.env.TEST_GRANDCHILD_PID_FILE && grand.pid) {",
+			"    fs.writeFileSync(process.env.TEST_GRANDCHILD_PID_FILE, String(grand.pid));",
+			"  }",
+			"  setTimeout(() => {}, 30000);",
+			"  return;",
 			"}",
 			"if (args.some((a) => a.includes('MAKE_DIRTY'))) {",
 			"  fs.writeFileSync('dirty.txt', 'uncommitted\\n');",
@@ -251,7 +260,44 @@ try {
 		assert.match(help.stderr, /pi subagent --help/);
 	}
 
+	// 8. `--timeout-ms` kills the entire child/grandchild process tree so orphaned
+	//    grandchildren holding stdout open cannot stall exit (Windows taskkill /T
+	//    and POSIX detached process-group -pid kill).
+	{
+		const pidFile = join(root, "grandchild.pid");
+		const started = Date.now();
+		const res = runWrapper(
+			[
+				"subagent", "run",
+				"--model", "gpt-6.2-sol",
+				"--role", "explorer",
+				"--timeout-ms", "1000",
+				"--json",
+				"SPAWN_GRANDCHILD_HANG",
+			],
+			{ env: { TEST_GRANDCHILD_PID_FILE: pidFile } },
+		);
+		const elapsedMs = Date.now() - started;
+		assert.equal(res.status, 1, `expected timeout exit 1, got ${res.status} (${res.stderr})`);
+		assert.ok(elapsedMs < 10_000, `timed-out subagent hung waiting on grandchild (${elapsedMs}ms)`);
+		const out = JSON.parse(res.stdout);
+		assert.equal(out.status, "timeout");
+		assert.match(out.error, /1000ms timeout/);
+		if (existsSync(pidFile)) {
+			const grandPid = Number(readFileSync(pidFile, "utf8").trim());
+			assert.ok(Number.isInteger(grandPid) && grandPid > 0);
+			let alive = false;
+			try {
+				process.kill(grandPid, 0);
+				alive = true;
+			} catch {
+				alive = false;
+			}
+			assert.equal(alive, false, `grandchild PID ${grandPid} survived --timeout-ms`);
+		}
+	}
+
 	console.log("✓ pi subagent CLI (run, models, --help, worktrees) and --list-models routing hints passed");
 } finally {
-	rmSync(root, { recursive: true, force: true });
+	rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }

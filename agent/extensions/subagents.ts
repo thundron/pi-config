@@ -135,16 +135,43 @@ function git(args: string[], cwd: string): Promise<{ stdout: string; stderr: str
 }
 
 function killChildTree(child: ChildProcess, signal: NodeJS.Signals): boolean {
-	if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0 && typeof child.spawnfile === "string") {
+	const pid =
+		typeof child.pid === "number" && child.pid > 0 && typeof child.spawnfile === "string"
+			? child.pid
+			: undefined;
+	if (process.platform === "win32" && pid) {
 		try {
-			const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
-			const killer = spawnProc(taskkill, ["/F", "/T", "/PID", String(child.pid)], {
+			const sysRoot = process.env.SystemRoot || "C:\\Windows";
+			const taskkill = join(sysRoot, "System32", "taskkill.exe");
+			// Do not race child.kill() against taskkill /T: terminating the parent
+			// first can cause taskkill to miss grandchildren. Use cwd=sysRoot so
+			// taskkill never pins a worktree directory handle.
+			const killer = spawnProc(taskkill, ["/F", "/T", "/PID", String(pid)], {
+				cwd: sysRoot,
 				stdio: "ignore",
 				windowsHide: true,
 			});
-			killer.once("error", () => { /* best-effort tree kill; fall back to child.kill below */ });
+			const fallback = () => {
+				try {
+					child.kill(signal);
+				} catch {
+					/* already exited */
+				}
+			};
+			killer.once("error", fallback);
+			killer.once("exit", (code) => {
+				if (code !== 0) fallback();
+			});
+			return true;
 		} catch {
 			/* best-effort tree kill; fall back to child.kill below */
+		}
+	} else if (process.platform !== "win32" && pid) {
+		try {
+			process.kill(-pid, signal);
+			return true;
+		} catch {
+			/* process group already gone or unavailable; fall back to child.kill below */
 		}
 	}
 	return child.kill(signal);
@@ -924,13 +951,20 @@ export default function (pi: ExtensionAPI) {
 					extraArgs: record.extraArgs,
 				});
 				// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
-				const { PI_GUARDIAN_LOADED: _drop, PI_PORTFOLIO_PROGRESS_FILE: _progress, ...inheritedEnv } = process.env;
+				const {
+					PI_GUARDIAN_LOADED: _drop,
+					PI_PORTFOLIO_PROGRESS_FILE: _progress,
+					PI_WRAPPER_HOPS: _hops,
+					...inheritedEnv
+				} = process.env;
 				void _drop;
 				void _progress;
+				void _hops;
 				const invocation = childPiInvocation(argv);
 				const child = spawnProc(invocation.command, invocation.args, {
 					cwd: record.cwd,
 					stdio: ["ignore", "pipe", "pipe"],
+					detached: process.platform !== "win32",
 					windowsHide: true,
 					env: {
 						...inheritedEnv,

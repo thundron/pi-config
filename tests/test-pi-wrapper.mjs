@@ -9,7 +9,7 @@
 //   - exercises PowerShell pi.ps1 (on Windows) and Git Bash/POSIX bin/pi
 
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -298,6 +298,45 @@ try {
 		});
 		assert.equal(bashPiped.status, 0, bashPiped.stderr);
 		assert.equal(JSON.parse(bashPiped.stdout).stdin, "hello-via-bash");
+	}
+
+	// 10. Symlinked ~/.local/bin/pi -> <repo>/bin/pi ahead of realDir on PATH must
+	//     NOT be mistaken for real pi (regression for macOS/Linux fork-loop bug)
+	{
+		const symlinkBin = join(root, "local-bin-symlink");
+		mkdirSync(symlinkBin, { recursive: true });
+		const linkName = process.platform === "win32" ? "pi.cmd" : "pi";
+		const targetFile = process.platform === "win32" ? join(wrapperDir, "pi.cmd") : join(wrapperDir, "pi");
+		if (process.platform === "win32") {
+			cpSync(resolve(repoRoot, "bin", "pi.cmd"), targetFile);
+		}
+		let symlinkCreated = false;
+		try {
+			symlinkSync(targetFile, join(symlinkBin, linkName));
+			symlinkCreated = true;
+		} catch {
+			// On Windows without Developer Mode/elevation, symlink creation may fail.
+		}
+		if (symlinkCreated) {
+			const res = await spawnAsync(process.execPath, [wrapper, "-p", "symlink-check"], {
+				env: baseEnv({
+					PATH: symlinkBin + delimiter + realDir + delimiter + (process.env.PATH ?? ""),
+					PI_STDIN_TIMEOUT_MS: "60",
+				}),
+			});
+			assert.equal(res.status, 0, res.stderr);
+			const parsed = JSON.parse(res.stdout);
+			assert.deepEqual(parsed.argv, ["-e", hook, "-p", "symlink-check"]);
+		}
+	}
+
+	// 11. Wrapper recursion guard fails closed when PI_WRAPPER_HOPS reaches cap
+	{
+		const loopRes = await spawnAsync(process.execPath, [wrapper, "--version"], {
+			env: baseEnv({ PI_WRAPPER_HOPS: "6" }),
+		});
+		assert.equal(loopRes.status, 127);
+		assert.match(loopRes.stderr, /recursion loop/);
 	}
 
 	console.log("✓ pi-wrapper, pi.ps1, and bin/pi preserve argv, load managed cli.js in-process, and prevent open-pipe stdin hangs");

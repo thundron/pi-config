@@ -26,6 +26,7 @@ const VALUE_FLAGS = new Set([
 const DEFAULT_STDIN_GRACE_MS = 250;
 const MIN_STDIN_GRACE_MS = 10;
 const MAX_STDIN_GRACE_MS = 10_000;
+const MAX_WRAPPER_HOPS = 6;
 const MANAGED_PACKAGE_SEGMENTS = ["@earendil-works", "pi-coding-agent"];
 const MANAGED_VERSION_RE = /^[0-9A-Za-z._+-]+$/;
 
@@ -179,6 +180,49 @@ function resolveCliHintMode(args) {
   return sawHelp ? { kind: "help" } : undefined;
 }
 
+function canonicalPath(p, realpathSync) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function pathsEqual(a, b, caseInsensitive) {
+  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isSelfWrapperCandidate(candidate, selfFile, deps) {
+  const realCandidate = canonicalPath(candidate, deps.realpathSync);
+  const realSelf = canonicalPath(selfFile, deps.realpathSync);
+  const ci = deps.caseInsensitive;
+
+  if (pathsEqual(realCandidate, realSelf, ci)) return true;
+
+  // Resolve symlink targets before taking dirname() so ~/.local/bin/pi ->
+  // <repo>/bin/pi is recognized as our own wrapper beside <repo>/bin/pi-wrapper.cjs.
+  const ownDir = canonicalPath(path.dirname(selfFile), deps.realpathSync);
+  const realOwnDir = path.dirname(realSelf);
+  const candidateDir = canonicalPath(path.dirname(candidate), deps.realpathSync);
+  const realCandidateDir = path.dirname(realCandidate);
+
+  if (pathsEqual(candidateDir, ownDir, ci) || pathsEqual(realCandidateDir, realOwnDir, ci)) {
+    return true;
+  }
+
+  // Handle mixed installs where ~/.local/bin/pi.cmd is a hard link or copy
+  // while ~/.local/bin/pi-wrapper.cjs is a symlink into <repo>/bin.
+  const siblingWrapper = path.join(path.dirname(candidate), "pi-wrapper.cjs");
+  return deps.existsSync(siblingWrapper) && pathsEqual(canonicalPath(siblingWrapper, deps.realpathSync), realSelf, ci);
+}
+
+function parseWrapperHops(raw) {
+  if (raw === undefined || raw === "") return 0;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) return 0;
+  return parsed;
+}
+
 function formatDetachedStdinError() {
   return [
     "pi (wrapper): stdin is not a TTY (open pipe with no input), so interactive mode cannot start.",
@@ -191,6 +235,7 @@ module.exports = {
   DEFAULT_STDIN_GRACE_MS,
   MIN_STDIN_GRACE_MS,
   MAX_STDIN_GRACE_MS,
+  MAX_WRAPPER_HOPS,
   inspectCliArgs,
   shouldBypassPromptHook,
   classifyStdinHandle,
@@ -201,5 +246,7 @@ module.exports = {
   resolveManagedCliPath,
   isSubagentCliInvocation,
   resolveCliHintMode,
+  isSelfWrapperCandidate,
+  parseWrapperHops,
   formatDetachedStdinError,
 };

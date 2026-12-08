@@ -268,7 +268,126 @@ assert.deepEqual(policy.resolveCliHintMode(["--model", "gpt-6.2-sol", "-h"]), { 
 assert.equal(policy.resolveCliHintMode(["--model"]), undefined);
 assert.equal(policy.resolveCliHintMode(["--continue"]), undefined);
 
-// ── 10. formatDetachedStdinError ─────────────────────────────────────────────
+// ── 10. isSelfWrapperCandidate ───────────────────────────────────────────────
+
+{
+	const repoBin = path.resolve(path.sep, "repo", "bin");
+	const localBin = path.resolve(path.sep, "home", "user", ".local", "bin");
+	const brewBin = path.resolve(path.sep, "opt", "homebrew", "bin");
+	const brewCellar = path.resolve(path.sep, "opt", "homebrew", "Cellar", "pi", "bin");
+	const otherDir = path.resolve(path.sep, "other", "bin");
+
+	const selfFile = path.join(repoBin, "pi-wrapper.cjs");
+	const symlinkPi = path.join(localBin, "pi");
+	const repoPi = path.join(repoBin, "pi");
+	const localWrapper = path.join(localBin, "pi-wrapper.cjs");
+	const localPiHardlink = path.join(localBin, "pi.cmd");
+	const brewPi = path.join(brewBin, "pi");
+	const brewTarget = path.join(brewCellar, "pi");
+	const otherPi = path.join(otherDir, "pi");
+	const otherWrapper = path.join(otherDir, "pi-wrapper.cjs");
+
+	function makeFsDeps(realMap, existing = new Set(), caseInsensitive = false) {
+		return {
+			caseInsensitive,
+			existsSync: (p) => existing.has(p),
+			realpathSync: (p) => {
+				if (Object.prototype.hasOwnProperty.call(realMap, p)) return realMap[p];
+				throw new Error(`ENOENT: ${p}`);
+			},
+		};
+	}
+
+	// Direct self file match (exact + case-insensitive)
+	assert.equal(
+		policy.isSelfWrapperCandidate(selfFile, selfFile, makeFsDeps({ [selfFile]: selfFile }, new Set(), false)),
+		true,
+	);
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			selfFile.toUpperCase(),
+			selfFile,
+			makeFsDeps({ [selfFile.toUpperCase()]: selfFile.toUpperCase(), [selfFile]: selfFile }, new Set(), true),
+		),
+		true,
+	);
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			selfFile.toUpperCase(),
+			selfFile,
+			makeFsDeps({ [selfFile.toUpperCase()]: selfFile.toUpperCase(), [selfFile]: selfFile }, new Set(), false),
+		),
+		false,
+	);
+
+	// Same directory candidate (canonicalPath falls back to path.resolve when realpath throws)
+	assert.equal(
+		policy.isSelfWrapperCandidate(repoPi, selfFile, makeFsDeps({}, new Set(), false)),
+		true,
+	);
+
+	// Symlink ~/.local/bin/pi -> <repo>/bin/pi while selfFile is <repo>/bin/pi-wrapper.cjs:
+	// dirname(candidate) != dirname(selfFile), but dirname(realpath(candidate)) === dirname(realpath(selfFile)).
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			symlinkPi,
+			selfFile,
+			makeFsDeps({ [symlinkPi]: repoPi, [selfFile]: selfFile, [localBin]: localBin, [repoBin]: repoBin }, new Set(), false),
+		),
+		true,
+	);
+
+	// Mixed install: ~/.local/bin/pi.cmd is a hard link/copy (realpath stays in ~/.local/bin)
+	// while ~/.local/bin/pi-wrapper.cjs is a symlink into <repo>/bin/pi-wrapper.cjs.
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			localPiHardlink,
+			selfFile,
+			makeFsDeps(
+				{ [localPiHardlink]: localPiHardlink, [selfFile]: selfFile, [localWrapper]: selfFile },
+				new Set([localWrapper]),
+				true,
+			),
+		),
+		true,
+	);
+
+	// Unrelated directory that happens to contain a different pi-wrapper.cjs
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			otherPi,
+			selfFile,
+			makeFsDeps(
+				{ [otherPi]: otherPi, [selfFile]: selfFile, [otherWrapper]: otherWrapper },
+				new Set([otherWrapper]),
+				false,
+			),
+		),
+		false,
+	);
+
+	// Real Homebrew / external symlink pi -> Cellar/pi must NOT be treated as self
+	assert.equal(
+		policy.isSelfWrapperCandidate(
+			brewPi,
+			selfFile,
+			makeFsDeps({ [brewPi]: brewTarget, [selfFile]: selfFile, [brewBin]: brewBin, [repoBin]: repoBin }, new Set(), false),
+		),
+		false,
+	);
+}
+
+// ── 11. parseWrapperHops ─────────────────────────────────────────────────────
+
+assert.equal(policy.parseWrapperHops(undefined), 0);
+assert.equal(policy.parseWrapperHops(""), 0);
+assert.equal(policy.parseWrapperHops("abc"), 0);
+assert.equal(policy.parseWrapperHops("1.5"), 0);
+assert.equal(policy.parseWrapperHops("-1"), 0);
+assert.equal(policy.parseWrapperHops("0"), 0);
+assert.equal(policy.parseWrapperHops("3"), 3);
+
+// ── 12. formatDetachedStdinError ─────────────────────────────────────────────
 
 const msg = policy.formatDetachedStdinError();
 assert.match(msg, /stdin is not a TTY/);

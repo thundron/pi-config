@@ -7,26 +7,29 @@
 // readPipedStdin() hanging indefinitely on detached/idle open stdin pipes.
 
 const { existsSync, fstatSync, readFileSync, realpathSync, statSync, writeSync } = require("node:fs");
-const { delimiter, dirname, join, resolve } = require("node:path");
+const { delimiter, dirname, join } = require("node:path");
 const { spawn } = require("node:child_process");
 const { PassThrough, Readable } = require("node:stream");
 const { pathToFileURL } = require("node:url");
 const {
+  MAX_WRAPPER_HOPS,
   classifyStdinHandle,
   decideAfterPipeProbe,
   decideInitialStdinStrategy,
   formatDetachedStdinError,
   inspectCliArgs,
+  isSelfWrapperCandidate,
   isSubagentCliInvocation,
   parseStdinGraceMs,
+  parseWrapperHops,
   resolveCliHintMode,
   resolveManagedCliPath,
   shouldBypassPromptHook,
 } = require("./pi-wrapper-policy.cjs");
 
-function samePath(a, b) {
-  try { return realpathSync(a).toLowerCase() === realpathSync(b).toLowerCase(); }
-  catch { return resolve(a).toLowerCase() === resolve(b).toLowerCase(); }
+function isFileSafe(p) {
+  try { return statSync(p).isFile(); }
+  catch { return false; }
 }
 
 function jsLauncherBeside(shim) {
@@ -43,13 +46,17 @@ function jsLauncherBeside(shim) {
 function findRealPi() {
   if (process.env.PI_REAL) return process.env.PI_REAL;
 
-  const ownDir = dirname(__filename);
+  const selfDeps = {
+    existsSync,
+    realpathSync,
+    caseInsensitive: process.platform === "win32",
+  };
   const names = process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi"] : ["pi"];
   for (const dir of (process.env.PATH || "").split(delimiter)) {
     if (!dir) continue;
     for (const name of names) {
       const candidate = join(dir.replace(/^"|"$/g, ""), name);
-      if (!existsSync(candidate) || samePath(candidate, __filename) || samePath(dirname(candidate), ownDir)) continue;
+      if (!isFileSafe(candidate) || isSelfWrapperCandidate(candidate, __filename, selfDeps)) continue;
       return jsLauncherBeside(candidate) || candidate;
     }
   }
@@ -173,7 +180,7 @@ async function runInProcess(entry, args, stdinPlan) {
   await import(pathToFileURL(entry.cliPath).href);
 }
 
-function runSubprocess(target, args, stdinPlan) {
+function runSubprocess(target, args, stdinPlan, nextHops) {
   const isJs = /\.[cm]?js$/i.test(target);
   const isBatch = /\.(cmd|bat)$/i.test(target);
   const command = isJs ? process.execPath : target;
@@ -185,17 +192,24 @@ function runSubprocess(target, args, stdinPlan) {
 
   const child = spawn(command, commandArgs, {
     stdio: [stdinOpt, "inherit", "inherit"],
-    env: process.env,
+    env: { ...process.env, PI_WRAPPER_HOPS: String(nextHops) },
     shell: isBatch,
   });
 
   // Do not let console Ctrl+C / Ctrl+Break kill the wrapper while the child
   // owns the terminal (which would hand stdin back to the parent shell early).
+  // Forward termination signals so stopping the wrapper also stops realPi.
   const ignoreSignal = () => {};
+  const forwardTerminate = (sig) => {
+    try { child.kill(sig); } catch { /* already exited */ }
+  };
   const guardedSignals = process.platform === "win32" ? ["SIGINT", "SIGBREAK"] : ["SIGINT"];
+  const forwardedSignals = process.platform === "win32" ? ["SIGTERM"] : ["SIGTERM", "SIGHUP"];
   for (const sig of guardedSignals) process.on(sig, ignoreSignal);
+  for (const sig of forwardedSignals) process.on(sig, forwardTerminate);
   const cleanupSignals = () => {
     for (const sig of guardedSignals) process.off(sig, ignoreSignal);
+    for (const sig of forwardedSignals) process.off(sig, forwardTerminate);
   };
 
   if (stdinPlan.action === "forward-buffered" && child.stdin) {
@@ -259,6 +273,12 @@ async function main() {
     process.exit(code);
   }
 
+  const wrapperHops = parseWrapperHops(process.env.PI_WRAPPER_HOPS);
+  if (wrapperHops >= MAX_WRAPPER_HOPS) {
+    console.error(`pi (wrapper): detected wrapper recursion loop (hops=${wrapperHops}); check PATH or set PI_REAL explicitly.`);
+    process.exit(127);
+  }
+
   const realPi = findRealPi();
   if (!realPi) {
     console.error("pi (wrapper): real binary not found on PATH. Set PI_REAL explicitly.");
@@ -318,7 +338,7 @@ async function main() {
     return;
   }
 
-  runSubprocess(realPi, finalArgs, stdinPlan);
+  runSubprocess(realPi, finalArgs, stdinPlan, wrapperHops + 1);
 }
 
 main().catch((err) => {
