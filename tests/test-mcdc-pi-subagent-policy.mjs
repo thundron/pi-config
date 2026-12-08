@@ -68,7 +68,7 @@ for (const flag of ["-e", "--extension", "--no-extensions", "-ne"]) {
 // Missing values for every value-taking flag
 for (const flag of [
 	"--model", "-m", "--provider", "--thinking", "-t", "--role", "-r",
-	"--cwd", "--worktree-root", "--parent-ref", "--id", "--timeout-ms", "--instruction-file",
+	"--cwd", "--worktree-root", "--parent-ref", "--id", "--timeout-ms", "--max-turns", "--max-error-streak", "--instruction-file",
 	"--verify-cmd", "--budget-usd", "--max-wall-ms",
 ]) {
 	assert.equal(p.parseSubagentCliArgs(["run", flag]).action, "error");
@@ -83,6 +83,10 @@ assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--id", "b
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "abc", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "500", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "999999999", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-turns", "0", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-turns", "999", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-error-streak", "0", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-error-streak", "99", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--verify-cmd", "   ", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "abc", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "0", "hi"]).action, "error");
@@ -114,6 +118,8 @@ const fullRun = p.parseSubagentCliArgs([
 	"--skip-recon",
 	"--id", "task-1",
 	"--timeout-ms", "5000",
+	"--max-turns", "25",
+	"--max-error-streak", "4",
 	"--json",
 	"--",
 	"-dash-prompt",
@@ -131,6 +137,8 @@ assert.equal(fullRun.opts.allowAvoid, true);
 assert.equal(fullRun.opts.skipRecon, true);
 assert.equal(fullRun.opts.json, true);
 assert.equal(fullRun.opts.timeoutMs, 5000);
+assert.equal(fullRun.opts.maxTurns, 25);
+assert.equal(fullRun.opts.maxErrorStreak, 4);
 assert.equal(fullRun.opts.parentRef, "main");
 assert.equal(fullRun.opts.id, "task-1");
 
@@ -424,6 +432,62 @@ assert.match(p.formatSubagentHelp({ providers: {} }), /pi subagent run/);
 assert.match(
 	p.formatSubagentHelp({ providers: { bare: { label: "Bare", prefer: "latest", tiers: [], avoid: [] } } }),
 	/Bare/,
+);
+
+// ── 9. Auth error classification, health cache TTL, and live runaway limits ──
+
+assert.equal(p.isAuthErrorText(null), false);
+assert.equal(p.isAuthErrorText("syntax error in parser.ts"), false);
+assert.equal(p.isAuthErrorText("HTTP 401 Unauthorized: token expired"), true);
+
+assert.deepEqual(p.parseAuthCheckJson(null), { status: "unknown" });
+assert.deepEqual(p.parseAuthCheckJson("   "), { status: "unknown" });
+assert.deepEqual(p.parseAuthCheckJson("{bad"), { status: "unknown" });
+assert.deepEqual(p.parseAuthCheckJson("null"), { status: "unknown" });
+assert.deepEqual(p.parseAuthCheckJson("42"), { status: "unknown" });
+assert.deepEqual(p.parseAuthCheckJson(JSON.stringify({ status: "weird" })), {
+	status: "unknown",
+	provider: undefined,
+	authType: undefined,
+	reason: undefined,
+});
+assert.deepEqual(
+	p.parseAuthCheckJson(JSON.stringify({ status: "ready", provider: "openai-codex", authType: "oauth" })),
+	{ status: "ready", provider: "openai-codex", authType: "oauth", reason: undefined },
+);
+assert.deepEqual(
+	p.parseAuthCheckJson(JSON.stringify({ status: "not_ready", provider: "anthropic", reason: "credentials_not_configured" })),
+	{ status: "not_ready", provider: "anthropic", authType: undefined, reason: "credentials_not_configured" },
+);
+assert.deepEqual(
+	p.parseAuthCheckJson(JSON.stringify({ status: "invalid", reason: 42 })),
+	{ status: "invalid", provider: undefined, authType: undefined, reason: undefined },
+);
+
+assert.equal(p.isProviderHealthFresh(null, 10_000, 5_000, 8_000), false);
+assert.equal(p.isProviderHealthFresh("bad", 10_000, 5_000, 8_000), false);
+assert.equal(p.isProviderHealthFresh({ status: "ready" }, 10_000, 5_000, 8_000), false);
+assert.equal(p.isProviderHealthFresh({ status: "ready", checkedAt: 6_000 }, 10_000, 5_000, 8_000), true);
+assert.equal(p.isProviderHealthFresh({ status: "ready", checkedAt: 4_000 }, 10_000, 5_000, 8_000), false);
+assert.equal(p.isProviderHealthFresh({ status: "not_ready", checkedAt: 3_000 }, 10_000, 5_000, 8_000), true);
+assert.equal(p.isProviderHealthFresh({ status: "not_ready", checkedAt: 1_000 }, 10_000, 5_000, 8_000), false);
+
+assert.deepEqual(p.evaluateLiveRunawayLimit({ costUsd: 0.5, turns: 5, errorStreak: 1 }, {}), { stop: false });
+assert.deepEqual(
+	p.evaluateLiveRunawayLimit({ costUsd: 0.5, turns: 5, errorStreak: 1 }, { budgetUsd: 1.0, maxTurns: 10, maxErrorStreak: 3 }),
+	{ stop: false },
+);
+assert.equal(
+	p.evaluateLiveRunawayLimit({ costUsd: 1.0, turns: 2, errorStreak: 0 }, { budgetUsd: 1.0 }).status,
+	"budget_exceeded",
+);
+assert.equal(
+	p.evaluateLiveRunawayLimit({ costUsd: 0.1, turns: 10, errorStreak: 0 }, { maxTurns: 10 }).status,
+	"turn_limit",
+);
+assert.equal(
+	p.evaluateLiveRunawayLimit({ costUsd: 0.1, turns: 3, errorStreak: 3 }, { maxErrorStreak: 3 }).status,
+	"stalled",
 );
 
 console.log("✓ pi-subagent-policy MC/DC vectors passed");

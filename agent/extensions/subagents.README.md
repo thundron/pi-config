@@ -59,11 +59,19 @@ parent agent. Codex naming preserved where possible.
 | `cwd` | string | Working directory for the sub-agent. Defaults to parent's cwd. |
 | `worktree_root` | string | If set, auto-creates a git worktree at `<root>/<runId>-<id>` and runs the sub-agent there. |
 | `parent_ref` | string | Git ref to base the worktree on. Defaults to `HEAD`. |
-| `model` | string (required) | Choose per task. There is no automatic model fallback. A bare ID stays on the active provider; `provider/id` can deliberately select another provider. |
+| `model` | string (required) | Choose per task, or pass `"auto"` to invoke the calibrated Bayesian IRT task router (`CDEngine` `coding-agent-v1` WASM pack). A bare ID stays on the active provider; `provider/id` selects another provider. |
 | `thinking` | enum | Set the child's thinking level (`off \| minimal \| low \| medium \| high \| xhigh \| max`). When omitted, falls back to the role's default thinking (`awaiter`/`explorer`: `low`, `worker`: `medium`) or `settings.json`. |
-| `provider` | string | Explicit provider override paired with `model`. If omitted, a bare model ID uses the active session provider. |
+| `provider` | string | Explicit provider override paired with `model`. If omitted, a bare model ID uses the active session provider (or allows cross-provider selection/failover under `model: "auto"`). |
 | `role` | string | Load a role, apply its default thinking (when `thinking` is omitted), and enforce its executable tool allowlist. Bundled roles: `explorer` (`low`), `awaiter` (`low`), `worker` (`medium`). |
 | `timeout_ms` | integer | Optional child runtime limit, from 1 second to 24 hours. Omit for no runtime limit. |
+| `max_turns` | integer | Optional live runaway turn cap (`1..500`). Sends `SIGTERM` before the child exceeds this turn count. |
+| `max_error_streak` | integer | Optional consecutive tool-error circuit breaker (`1..50`). Terminates a stalled child after this many consecutive tool errors. |
+| `budget_usd` | number | Optional max USD budget (`0.001..1000`): filters candidate models under `model: "auto"` and acts as a live runtime spend kill switch. |
+| `verify_cmd` | string | Optional verification command executed in the child cwd after exit. Under `model: "auto"`, enables verified two-stage cascades and Stage-3 online posterior updates. |
+| `explore` | boolean | Allow safe verifier-gated UCB trial of uncalibrated models under `model: "auto"`. |
+| `allow_avoid` | boolean | Include models listed under `avoid` in `model-routing.json` under `model: "auto"`. |
+| `skip_recon` | boolean | Bypass Channel-4 `recon_then_reroute` on ambiguous write briefs under `model: "auto"`. |
+| `fallback_on_abstain` | boolean | On `abstain_or_split`/`recon_then_reroute` under `model: "auto"`, run the safest eligible fallback instead of throwing. |
 | `extra_args` | string[] | Additional pi CLI flags. Extension-loading flags are rejected. |
 
 Compatibility aliases accepted before validation (Codex MultiAgentV2-ish callers):
@@ -99,6 +107,7 @@ Compatibility aliases accepted before validation (Codex MultiAgentV2-ish callers
 ```text
 /subagents                         show status of all sub-agents in this session
 /subagents ls                      list (alias for the above)
+/subagents route [opts] <brief>    preview calibrated Bayesian IRT router decision
 /subagents mode                    show Codex MultiAgentV2 mode
 /subagents mode explicit           only spawn when the user explicitly asks
 /subagents mode proactive          allow proactive delegation when useful
@@ -201,6 +210,18 @@ error even if the child emits a late graceful result while shutting down.
 - **Worktree isolation**: when `worktree_root` is set, sub-agents work
   in separate git worktrees, so they can't trample each other's
   uncommitted changes.
+- **Provider auth preflight & circuit breaker**: before spawning (and
+  before probe 1 of `pi subagent calibrate`), providers are validated via
+  `pi auth check --provider <p> --json` and cached in
+  `~/.pi/fleet/provider-health.json` (5 min ready TTL, 10 min failure TTL).
+  Under `model: "auto"`, stale/unauthenticated providers automatically fail
+  over to the next healthy provider. Mid-run auth failures (`401`/`403` /
+  expired token) trip the circuit breaker immediately and are quarantined
+  (`verified: false`) so they never corrupt Bayesian quality posteriors.
+- **Live runaway kill switches**: optional `budget_usd`, `max_turns`, and
+  `max_error_streak` limits are evaluated continuously on the child's JSONL
+  event stream (`message_end`, `tool_execution_end`), terminating runaway
+  loops immediately via process-tree `SIGTERM` -> `SIGKILL`.
 - **fleet-citizen guardrails**: banned-phrase scanner, dangerous-bash
   blocker, `/done` + `/halt` ritual commands are all still active in
   each spawned sub-agent.

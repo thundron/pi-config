@@ -666,6 +666,44 @@ console.log("\n=== child runtime limits are opt-in ===");
 		await finish(pIntId);
 		await portfolioCommand("abandon");
 		ok("role thinking defaults, portfolio thinking overrides, and wait/list telemetry work end-to-end", true);
+
+		console.log("\n=== live runaway kill switches (max_turns, budget_usd, max_error_streak) and /subagents route ===");
+		// max_turns: kills child immediately when turn 2 requests toolUse
+		const mtChild = await start("cap-turns", { max_turns: 2 });
+		mtChild.stdout.emit("data", JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { cost: { total: 0.01 } } } }) + "\n");
+		assert.equal(mtChild.signals.length, 0);
+		mtChild.stdout.emit("data", JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { cost: { total: 0.01 } } } }) + "\n");
+		assert.deepEqual(mtChild.signals, ["SIGTERM"]);
+		const mtWait = await execute("subagent_wait", { agent_ids: ["cap-turns"] });
+		assert.equal(mtWait.details.agents[0].status, "error");
+		assert.equal(mtWait.details.agents[0].stopReason, "turn_limit");
+
+		// budget_usd: kills child immediately when live spend reaches budget_usd
+		const budChild = await start("cap-budget", { budget_usd: 0.025 });
+		budChild.stdout.emit("data", JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { cost: { total: 0.015 } } } }) + "\n");
+		assert.equal(budChild.signals.length, 0);
+		budChild.stdout.emit("data", JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { cost: { total: 0.015 } } } }) + "\n");
+		assert.deepEqual(budChild.signals, ["SIGTERM"]);
+		const budWait = await execute("subagent_wait", { agent_ids: ["cap-budget"] });
+		assert.equal(budWait.details.agents[0].status, "error");
+		assert.equal(budWait.details.agents[0].stopReason, "budget_exceeded");
+
+		// max_error_streak: kills child after N consecutive tool errors (and resets on success)
+		const errChild = await start("cap-streak", { max_error_streak: 2 });
+		errChild.stdout.emit("data", JSON.stringify({ type: "tool_execution_end", isError: true }) + "\n");
+		errChild.stdout.emit("data", JSON.stringify({ type: "tool_execution_end", isError: false }) + "\n");
+		errChild.stdout.emit("data", JSON.stringify({ type: "tool_execution_end", isError: true }) + "\n");
+		assert.equal(errChild.signals.length, 0);
+		errChild.stdout.emit("data", JSON.stringify({ type: "tool_execution_end", isError: true }) + "\n");
+		assert.deepEqual(errChild.signals, ["SIGTERM"]);
+		const errWait = await execute("subagent_wait", { agent_ids: ["cap-streak"] });
+		assert.equal(errWait.details.agents[0].status, "error");
+		assert.equal(errWait.details.agents[0].stopReason, "stalled");
+
+		// /subagents route previews router decision in TUI notify
+		await localCommands.get("subagents").handler("route --role worker --verify-cmd npm_test Fix src/parser.ts", ctx);
+		assert.match(ctx.notifications.at(-1).message, /Decision:/);
+		ok("live runaway kill switches and /subagents route work in subagents extension", true);
 	} finally {
 		mock.timers.reset();
 		childProcess.spawn = originalSpawn;

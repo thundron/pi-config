@@ -112,11 +112,17 @@ import { readPortfolioProgress } from "./lib/portfolio-progress.ts";
 import { verifyPortfolioDiff } from "./lib/portfolio-diff.ts";
 import { captureGoalWorkerUsage } from "./lib/goal-worker-usage.ts";
 import {
+	checkSubagentProviderAuth,
 	createSessionTrajectoryTracker,
+	evaluateSubagentRunawayLimit,
+	isSubagentAuthError,
+	previewSubagentRoute,
+	recordSubagentProviderHealth,
 	recordSubagentRouteOutcome,
 	resolveAutoSubagentRoute,
 	type AutoRouteOutcome,
 	type LiveRegistryModel,
+	type LiveRunawayVerdict,
 } from "./lib/subagent-router.ts";
 
 // Use argv, not shell quoting (cmd.exe takes single quotes literally).
@@ -279,9 +285,13 @@ interface SpawnArgs {
 	role?: string;
 	/** Optional wall-clock limit, bounded to 1 second..24 hours. */
 	timeout_ms?: number;
+	/** Optional live runaway turn cap (1..500). */
+	max_turns?: number;
+	/** Optional live consecutive tool-error circuit breaker (1..50). */
+	max_error_streak?: number;
 	/** Optional verification command for `model: "auto"` (enables verified cascades & Stage-3 learning). */
 	verify_cmd?: string;
-	/** Optional estimated cost ceiling in USD for `model: "auto"`. */
+	/** Optional cost ceiling in USD (routing filter under `model: "auto"` + live runtime spend kill switch). */
 	budget_usd?: number;
 	/** Allow safe verifier-gated UCB exploration of uncalibrated models under `model: "auto"`. */
 	explore?: boolean;
@@ -311,6 +321,9 @@ interface AgentRecord {
 	provider?: string;
 	role?: string;
 	timeoutMs?: number;
+	budgetUsd?: number;
+	maxTurns?: number;
+	maxErrorStreak?: number;
 	deadlineAt?: number;
 	timedOut: boolean;
 	pid?: number;
@@ -712,6 +725,20 @@ const SpawnParams = Type.Object({
 			description: "Optional child runtime limit in milliseconds. Omit for no runtime limit.",
 		}),
 	),
+	max_turns: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 500,
+			description: "Optional live runaway turn cap (1..500). Terminates the sub-agent before exceeding this turn count.",
+		}),
+	),
+	max_error_streak: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 50,
+			description: "Optional consecutive tool-error circuit breaker (1..50). Terminates a stalled sub-agent after this many consecutive tool errors.",
+		}),
+	),
 	verify_cmd: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -724,7 +751,7 @@ const SpawnParams = Type.Object({
 		Type.Number({
 			minimum: 0.001,
 			maximum: 1000,
-			description: "Optional max estimated USD budget for model: \"auto\" routing.",
+			description: "Optional max USD budget: filters routing candidates under model: \"auto\" and enforces a live runtime spend kill switch.",
 		}),
 	),
 	explore: Type.Optional(
@@ -959,6 +986,21 @@ export default function (pi: ExtensionAPI) {
 	): Promise<AgentRecord> => {
 		// Validate before creating run state or a worktree.
 		const timeoutMs = normalizeSubagentTimeoutMs(args.timeout_ms);
+		if (args.max_turns !== undefined && (!Number.isInteger(args.max_turns) || args.max_turns < 1 || args.max_turns > 500)) {
+			throw new Error("max_turns must be an integer between 1 and 500");
+		}
+		if (
+			args.max_error_streak !== undefined &&
+			(!Number.isInteger(args.max_error_streak) || args.max_error_streak < 1 || args.max_error_streak > 50)
+		) {
+			throw new Error("max_error_streak must be an integer between 1 and 50");
+		}
+		if (
+			args.budget_usd !== undefined &&
+			(typeof args.budget_usd !== "number" || !Number.isFinite(args.budget_usd) || args.budget_usd < 0.001 || args.budget_usd > 1000)
+		) {
+			throw new Error("budget_usd must be a number between 0.001 and 1000");
+		}
 		if (typeof args.model !== "string" || !args.model.trim()) throw new Error("Choose a model explicitly before spawning a subagent");
 		for (const arg of args.extra_args ?? []) {
 			if (/^--(?:model|models|provider)(?:=|$)/.test(arg)) throw new Error("Choose the worker model through model and provider, not extra_args");
@@ -993,6 +1035,7 @@ export default function (pi: ExtensionAPI) {
 				fallbackOnAbstain: args.fallback_on_abstain,
 				sessionDigest: snap.sessionDigest,
 				priorFailedCount: snap.priorFailedCount,
+				fleetHome: FLEET_HOME,
 				availableModels: ctx.modelRegistry?.getAvailable?.() as readonly LiveRegistryModel[] | undefined,
 			});
 			if (!routed.ok) throw new Error(routed.message);
@@ -1005,6 +1048,10 @@ export default function (pi: ExtensionAPI) {
 			model = resolved.model;
 			provider = resolved.provider;
 			thinking = resolveChildThinking(args.thinking, loadRoleSpec(args.role));
+			const auth = checkSubagentProviderAuth(provider, { fleetHome: FLEET_HOME });
+			if (!auth.ready) {
+				throw new Error(auth.reason || `Provider "${provider}" auth is ${auth.status}; run "pi auth login ${provider}".`);
+			}
 		}
 
 		const rid = ensureRun(ctx);
@@ -1045,6 +1092,9 @@ export default function (pi: ExtensionAPI) {
 			provider,
 			role: args.role,
 			timeoutMs,
+			budgetUsd: args.budget_usd,
+			maxTurns: args.max_turns,
+			maxErrorStreak: args.max_error_streak,
 			timedOut: false,
 			startedAt: nowMs(),
 			baseCommit: launch?.base,
@@ -1094,7 +1144,8 @@ export default function (pi: ExtensionAPI) {
 					activeThinking: string | undefined,
 					eventsPath: string,
 					stderrPath: string,
-				): Promise<{ exitCode: number | null; status: AgentStatus }> => {
+					limits: { budgetUsd?: number; maxTurns?: number; maxErrorStreak?: number },
+				): Promise<{ exitCode: number | null; status: AgentStatus; authFailed: boolean; stopReason?: string }> => {
 					const argv = buildSubagentChildArgv({
 						instruction: record.instruction,
 						guardianPath: GUARDIAN_EXTENSION_PATH,
@@ -1143,8 +1194,59 @@ export default function (pi: ExtensionAPI) {
 					persistAgent(record);
 					refreshFooter(ctx);
 
-					attachStdoutWatcher(child, eventsPath, record, recordGoalUsage, stderrPath);
-					attachStderrWatcher(child, stderrPath);
+					let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+					let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+					let runawayTrigger: LiveRunawayVerdict | undefined;
+					let stderrTail = "";
+					let liveTurns = 0;
+					let liveCostUsd = 0;
+					let liveErrorStreak = 0;
+					const hasLiveLimits =
+						limits.budgetUsd !== undefined || limits.maxTurns !== undefined || limits.maxErrorStreak !== undefined;
+
+					const checkRunaway = (state: { costUsd: number; turns: number; errorStreak: number }) => {
+						if (!hasLiveLimits || runawayTrigger || record.timedOut || record.status === "aborted") return;
+						const verdict = evaluateSubagentRunawayLimit(state, limits);
+						if (verdict.stop) {
+							runawayTrigger = verdict;
+							record.stopReason = verdict.status;
+							record.errorMessage = verdict.reason;
+							persistAgent(record);
+							killChildTree(child, "SIGTERM");
+							if (!forceKillTimer) {
+								forceKillTimer = setTimeout(() => {
+									if (shouldTimeoutAgent(record.status)) killChildTree(child, "SIGKILL");
+								}, 5_000);
+							}
+						}
+					};
+
+					attachStdoutWatcher(child, eventsPath, record, recordGoalUsage, stderrPath, (ev) => {
+						if (!hasLiveLimits || runawayTrigger) return;
+						if (ev.type === "message_end" && ev.message?.role === "assistant") {
+							liveTurns += 1;
+							const totalCost = ev.message.usage?.cost?.total;
+							if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
+								liveCostUsd += totalCost;
+							}
+							const willContinue = ev.message.stopReason === "toolUse";
+							checkRunaway({
+								costUsd: liveCostUsd,
+								turns: willContinue ? liveTurns : Math.max(0, liveTurns - 1),
+								errorStreak: liveErrorStreak,
+							});
+						} else if (ev.type === "tool_execution_start" || ev.type === "turn_start") {
+							if (liveTurns > 0) {
+								checkRunaway({ costUsd: liveCostUsd, turns: liveTurns, errorStreak: liveErrorStreak });
+							}
+						} else if (ev.type === "tool_execution_end") {
+							liveErrorStreak = ev.isError ? liveErrorStreak + 1 : 0;
+							checkRunaway({ costUsd: liveCostUsd, turns: liveTurns, errorStreak: liveErrorStreak });
+						}
+					});
+					attachStderrWatcher(child, stderrPath, (chunk) => {
+						stderrTail = (stderrTail + chunk).slice(-4096);
+					});
 					// "close" follows exit and the end of stdout, so the log is final.
 					child.once("close", () => {
 						compressEventLog(eventsPath).catch((error) => {
@@ -1152,8 +1254,6 @@ export default function (pi: ExtensionAPI) {
 						});
 					});
 
-					let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-					let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
 					if (timeoutMs !== undefined) {
 						record.deadlineAt = nowMs() + timeoutMs;
 						persistAgent(record);
@@ -1164,9 +1264,11 @@ export default function (pi: ExtensionAPI) {
 							record.errorMessage = `child exceeded ${timeoutMs}ms deadline`;
 							persistAgent(record);
 							killChildTree(child, "SIGTERM");
-							forceKillTimer = setTimeout(() => {
-								if (shouldTimeoutAgent(record.status)) killChildTree(child, "SIGKILL");
-							}, 5_000);
+							if (!forceKillTimer) {
+								forceKillTimer = setTimeout(() => {
+									if (shouldTimeoutAgent(record.status)) killChildTree(child, "SIGKILL");
+								}, 5_000);
+							}
 						}, timeoutMs);
 					}
 
@@ -1182,8 +1284,12 @@ export default function (pi: ExtensionAPI) {
 					clearTimeout(deadlineTimer);
 					if (forceKillTimer) clearTimeout(forceKillTimer);
 
-					// Timeout wins over a late graceful agent_end emitted during SIGTERM.
-					if (record.timedOut) {
+					// Runaway cap or timeout wins over a late graceful agent_end emitted during SIGTERM.
+					if (runawayTrigger) {
+						record.status = "error";
+						record.stopReason = runawayTrigger.status;
+						record.errorMessage = runawayTrigger.reason;
+					} else if (record.timedOut) {
 						record.status = "error";
 						record.stopReason = "timeout";
 						record.errorMessage = `child exceeded ${record.timeoutMs}ms deadline`;
@@ -1197,7 +1303,14 @@ export default function (pi: ExtensionAPI) {
 								record.errorMessage ?? `child exited with code ${code ?? "?"}`;
 						}
 					}
-					return { exitCode: code, status: record.status };
+
+					let authFailed = false;
+					if (record.status === "error" && isSubagentAuthError(`${record.errorMessage ?? ""}\n${stderrTail}`)) {
+						authFailed = true;
+						record.stopReason = "auth_error";
+						recordSubagentProviderHealth(activeProvider, "auth_failed", record.errorMessage ?? stderrTail, FLEET_HOME);
+					}
+					return { exitCode: code, status: record.status, authFailed, stopReason: record.stopReason };
 				};
 
 				const attemptStart = nowMs();
@@ -1207,6 +1320,11 @@ export default function (pi: ExtensionAPI) {
 					record.thinking,
 					join(ad, "events.jsonl"),
 					join(ad, "stderr.log"),
+					{
+						budgetUsd: args.budget_usd,
+						maxTurns: args.max_turns,
+						maxErrorStreak: args.max_error_streak,
+					},
 				);
 				let exitCode = attempt.exitCode;
 				let currentStatus: AgentStatus = attempt.status;
@@ -1226,24 +1344,36 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				if (autoMeta) {
-					const s1Outcome =
-						currentStatus === "done"
-							? (verifyCmd ? "clean_pass" : "unverified_done")
-							: (verifyPass === false ? "silent_flaw" : "honest_fail");
+					const s1Outcome = attempt.authFailed
+						? "auth_error"
+						: currentStatus === "aborted"
+							? "aborted"
+							: currentStatus === "done"
+								? (verifyCmd ? "clean_pass" : "unverified_done")
+								: (verifyPass === false ? "silent_flaw" : "honest_fail");
+					const s1Verified = !attempt.authFailed && currentStatus !== "aborted" && (Boolean(verifyCmd) || currentStatus !== "done");
 					recordSubagentRouteOutcome({
 						runId: rid,
 						agentId: autoMeta.cascadeStage2 ? `${id}-s1` : id,
 						armKey: autoMeta.armKey,
 						routeResult: autoMeta.routeResult,
 						outcomeKind: s1Outcome,
-						verified: Boolean(verifyCmd) || currentStatus !== "done",
+						verified: s1Verified,
 						costUsd: record.costUsd ?? 0,
 						wallMs: Math.max(0, nowMs() - attemptStart),
 						propensity: autoMeta.explored ? 0.5 : 1.0,
 						fleetHome: FLEET_HOME,
 					});
 
-					if (autoMeta.cascadeStage2 && currentStatus !== "done" && !sessionShuttingDown) {
+					const canEscalate =
+						Boolean(autoMeta.cascadeStage2)
+						&& currentStatus !== "done"
+						&& currentStatus !== "aborted"
+						&& attempt.stopReason !== "budget_exceeded"
+						&& !(attempt.authFailed && autoMeta.cascadeStage2?.provider === record.provider)
+						&& !sessionShuttingDown;
+
+					if (canEscalate && autoMeta.cascadeStage2 && checkSubagentProviderAuth(autoMeta.cascadeStage2.provider, { fleetHome: FLEET_HOME }).ready) {
 						trajectory.onEscalation();
 						const s2 = autoMeta.cascadeStage2;
 						record.escalatedFrom = autoMeta.armKey;
@@ -1265,12 +1395,19 @@ export default function (pi: ExtensionAPI) {
 						}
 						const s2Start = nowMs();
 						const s1Cost = record.costUsd ?? 0;
+						const remainingBudgetUsd =
+							args.budget_usd !== undefined ? Math.max(0.0001, args.budget_usd - s1Cost) : undefined;
 						attempt = await runChildAttempt(
 							s2.provider,
 							s2.model,
 							s2.thinking,
 							join(ad, "events-s2.jsonl"),
 							join(ad, "stderr-s2.log"),
+							{
+								budgetUsd: remainingBudgetUsd,
+								maxTurns: args.max_turns,
+								maxErrorStreak: args.max_error_streak,
+							},
 						);
 						exitCode = attempt.exitCode;
 						currentStatus = attempt.status;
@@ -1285,17 +1422,21 @@ export default function (pi: ExtensionAPI) {
 								record.errorMessage = `verify_cmd failed on stage 2: ${vr2.detail}`;
 							}
 						}
-						const s2Outcome =
-							currentStatus === "done"
-								? (verifyCmd ? "clean_pass" : "unverified_done")
-								: (s2VerifyPass === false ? "silent_flaw" : "honest_fail");
+						const s2Outcome = attempt.authFailed
+							? "auth_error"
+							: currentStatus === "aborted"
+								? "aborted"
+								: currentStatus === "done"
+									? (verifyCmd ? "clean_pass" : "unverified_done")
+									: (s2VerifyPass === false ? "silent_flaw" : "honest_fail");
+						const s2Verified = !attempt.authFailed && currentStatus !== "aborted" && (Boolean(verifyCmd) || currentStatus !== "done");
 						recordSubagentRouteOutcome({
 							runId: rid,
 							agentId: `${id}-s2`,
 							armKey: s2.armKey,
 							routeResult: autoMeta.routeResult,
 							outcomeKind: s2Outcome,
-							verified: Boolean(verifyCmd) || currentStatus !== "done",
+							verified: s2Verified,
 							costUsd: Math.max(0, (record.costUsd ?? 0) - s1Cost),
 							wallMs: Math.max(0, nowMs() - s2Start),
 							propensity: 1.0,
@@ -1355,6 +1496,12 @@ export default function (pi: ExtensionAPI) {
 		record: AgentRecord,
 		recordGoalUsage: ((event: unknown) => void) | undefined,
 		stderrPath: string,
+		onEvent?: (ev: {
+			type?: string;
+			isError?: boolean;
+			messages?: unknown[];
+			message?: { role?: string; stopReason?: string; usage?: { cost?: { total?: unknown } } };
+		}) => void,
 	): void {
 		ensureDir(dirname(eventsPath));
 		const admit = createEventLogFilter();
@@ -1377,6 +1524,7 @@ export default function (pi: ExtensionAPI) {
 					obj[EVENT_TIMESTAMP_FIELD] = Date.now() / 1000;
 					stamped = JSON.stringify(obj);
 					handleChildEvent(obj, record);
+					onEvent?.(obj);
 				} catch {
 					/* malformed JSON — store raw line, ignore */
 				}
@@ -1420,10 +1568,15 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	function attachStderrWatcher(child: ChildProcess, stderrPath: string): void {
+	function attachStderrWatcher(
+		child: ChildProcess,
+		stderrPath: string,
+		onChunk?: (chunk: string) => void,
+	): void {
 		ensureDir(dirname(stderrPath));
 		child.stderr?.setEncoding("utf8");
 		child.stderr?.on("data", (chunk: string) => {
+			onChunk?.(chunk);
 			safeAppendLine(stderrPath, chunk.replace(/\n$/, ""));
 		});
 	}
@@ -1763,13 +1916,18 @@ export default function (pi: ExtensionAPI) {
 					minLength: 1,
 					maxLength: 512,
 					description:
-						"Bare model ID on session provider, or provider/id. " +
+						"Bare model ID on session provider, provider/id, or \"auto\" (calibrated Bayesian IRT task router). " +
 						"Codex: gpt-6.2-sol (medium core, low routine/explorer), gpt-6-luna (awaiter/non-code), gpt-6.2-astra (hardest). " +
 						"Anthropic: claude-opus-5-5 (medium core), claude-sonnet-5-5 (low/medium routine/explorer), claude-haiku-5-5 (low awaiter), claude-fable-5-2 (hardest).",
 				}),
 				thinking: Type.Optional(StringEnum(SUBAGENT_THINKING_LEVELS, {
 					description: "Optional thinking level for this item. Omit to use the item's role default (explorer: low, worker: medium).",
 				})),
+				verify_cmd: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
+				budget_usd: Type.Optional(Type.Number({ minimum: 0.001, maximum: 1000 })),
+				max_turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
+				max_error_streak: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+				fallback_on_abstain: Type.Optional(Type.Boolean()),
 			}, { additionalProperties: false }), { minItems: 1, maxItems: 64 }),
 		}, { additionalProperties: false }),
 		async execute(_id, args, signal, _update, ctx) {
@@ -1777,21 +1935,29 @@ export default function (pi: ExtensionAPI) {
 			if (!current || sessionShuttingDown) throw new Error("No active portfolio");
 			if (!pi.getActiveTools().includes("subagent_spawn")) throw new Error("Dispatch requires subagent_spawn to be enabled");
 			if (signal?.aborted) throw new Error("Dispatch cancelled before admission");
-			const { revision, item_ids, model_overrides = [] } = args as {
-				revision: number; item_ids: string[]; model_overrides?: { id: string; model: string; thinking?: SubagentThinkingLevel }[];
+			type PortfolioModelOverride = {
+				id: string;
+				model: string;
+				thinking?: SubagentThinkingLevel;
+				verify_cmd?: string;
+				budget_usd?: number;
+				max_turns?: number;
+				max_error_streak?: number;
+				fallback_on_abstain?: boolean;
 			};
-			const models = new Map<string, string>();
-			const thinkings = new Map<string, SubagentThinkingLevel | undefined>();
-			for (const { id, model, thinking } of model_overrides) {
-				if (!item_ids.includes(id)) throw new Error(`Model override is outside the wave: ${id}`);
-				if (models.has(id)) throw new Error(`Duplicate model override for ${id}`);
-				if (!model.trim()) throw new Error(`Blank model override for ${id}`);
-				models.set(id, model.trim());
-				thinkings.set(id, thinking);
+			const { revision, item_ids, model_overrides = [] } = args as {
+				revision: number; item_ids: string[]; model_overrides?: PortfolioModelOverride[];
+			};
+			const overrides = new Map<string, PortfolioModelOverride>();
+			for (const entry of model_overrides) {
+				if (!item_ids.includes(entry.id)) throw new Error(`Model override is outside the wave: ${entry.id}`);
+				if (overrides.has(entry.id)) throw new Error(`Duplicate model override for ${entry.id}`);
+				if (!entry.model.trim()) throw new Error(`Blank model override for ${entry.id}`);
+				overrides.set(entry.id, { ...entry, model: entry.model.trim() });
 			}
 			const admitted = dispatch(current.state, revision, item_ids);
 			for (const id of item_ids) {
-				if (!models.has(id)) throw new Error(`Choose a model explicitly for portfolio item ${id}`);
+				if (!overrides.has(id)) throw new Error(`Choose a model explicitly for portfolio item ${id}`);
 			}
 			const briefs = item_ids.map((id) => {
 				const item = admitted.design.items.find((candidate) => candidate.id === id)!;
@@ -1830,10 +1996,16 @@ export default function (pi: ExtensionAPI) {
 					if (!parentRef) throw new Error(preflightError ?? "Could not resolve worker baseline");
 					if (sessionShuttingDown || signal?.aborted) throw new Error("Dispatch cancelled before launch");
 					const agentId = `portfolio-${portfolioGeneration}-${sequence}-${id}`;
+					const ov = overrides.get(id)!;
 					const record = await spawnAgent(ctx, {
 						id: agentId, role: item.writes.length === 0 ? "explorer" : "worker", parent_ref: parentRef,
-						model: models.get(id),
-						thinking: thinkings.get(id),
+						model: ov.model,
+						thinking: ov.thinking,
+						verify_cmd: ov.verify_cmd,
+						budget_usd: ov.budget_usd,
+						max_turns: ov.max_turns,
+						max_error_streak: ov.max_error_streak,
+						fallback_on_abstain: ov.fallback_on_abstain,
 						worktree_root: join(tmpdir(), "pi-portfolio-worktrees"),
 						instruction: `${instruction}\nPinned Git base: ${parentRef}`,
 					}, { cwd: current.cwd, signal, base: parentRef, claims: item.writes });
@@ -1995,14 +2167,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, _ctx) => {
 		// Use Pi's extension-owned system section rather than a synthetic user
 		// message, so mode policy cannot be mistaken for text authored by the user.
-		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available). Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants; claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. On Anthropic, use claude-opus-5-5 with thinking "medium" for core/complex implementation and review, claude-sonnet-5-5 with thinking "low" for explorer lookups and well-specified routine modules (or "medium" for standard work), claude-haiku-5-5 with thinking "low" for non-code/mechanical tasks (awaiter, polling, log triage), and reserve claude-fable-5-2 ("medium"/"high") for the hardest open-ended frontier problems. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
+		event.systemPromptOptions.sections.multi_agent_mode = `${multiAgentModeText(multiAgentMode)}\nChoose every subagent's model and thinking level explicitly based on the task and available model capabilities (check pi --list-models when unsure what is available), or pass model "auto" (ideally with verify_cmd and optional budget_usd/max_turns/max_error_streak runaway caps) to invoke the calibrated Bayesian IRT task router with automatic provider auth failover and verified cascades. Prefer the active provider and newest generation (e.g. gpt-6.2-* over older 6.1/6 variants; claude-*-5-5 and claude-fable-5-2 over older 4-*/5 variants). On OpenAI Codex, use gpt-6.2-sol with thinking "medium" as the default coding workhorse (core, parsing, unsafe, concurrency, or edge-case-heavy modules) and gpt-6.2-sol with thinking "low" for well-specified routine modules and explorer lookups; reserve Luna strictly for non-code/mechanical tasks (awaiter, log triage, tiny glue) and avoid Luna for core implementation even at high thinking; reserve gpt-6.2-astra for genuinely hard open-ended problems (GPU kernels, tough algorithmic or proof bugs), not routine modules. On Anthropic, use claude-opus-5-5 with thinking "medium" for core/complex implementation and review, claude-sonnet-5-5 with thinking "low" for explorer lookups and well-specified routine modules (or "medium" for standard work), claude-haiku-5-5 with thinking "low" for non-code/mechanical tasks (awaiter, polling, log triage), and reserve claude-fable-5-2 ("medium"/"high") for the hardest open-ended frontier problems. When thinking is omitted, role defaults apply (awaiter/explorer: low, worker: medium). Reuse the session model when it fits. Switch providers deliberately when there is a concrete benefit and it is authorized. Do not assign one model to an entire wave without considering the individual tasks.`;
 		if (portfolio) {
 			event.systemPromptOptions.sections.portfolio = `${portfolioStatus()}\nDispatch ready work with portfolio_dispatch and collect it with subagent_wait. Keep unrelated ready lanes moving. Report verification evidence for /portfolio verify; do not claim closure until /portfolio close succeeds.`;
 		}
 	});
 
 	pi.registerCommand("subagents", {
-		description: "Manage parallel sub-agents (codex /subagents port). /subagents, /subagents ls, /subagents mode [explicit|proactive], /subagents abort [id|all], /subagents fire <manifest.json>",
+		description: "Manage parallel sub-agents (codex /subagents port). /subagents, /subagents ls, /subagents route [--role worker|explorer] [--provider <p>] [--verify-cmd <cmd>] [--explain] <brief>, /subagents mode [explicit|proactive], /subagents abort [id|all], /subagents fire <manifest.json>",
 		handler: async (rawArgs: string, ctx: ExtensionCommandContext) => {
 			const args = rawArgs.trim();
 			if (!args || args === "ls" || args === "status") {
@@ -2035,6 +2207,65 @@ export default function (pi: ExtensionAPI) {
 
 			const [sub, ...rest] = args.split(/\s+/);
 			const tail = rest.join(" ").trim();
+
+			if (sub === "route") {
+				if (!tail) {
+					ctx.ui.notify(
+						"Usage: /subagents route [--role worker|explorer|awaiter] [--provider <p>] [--verify-cmd <cmd>] [--explain] <brief>",
+						"warning",
+					);
+					return;
+				}
+				const tokens = rest.slice();
+				let role: string | undefined;
+				let provider: string | undefined;
+				let verifyCmd: string | undefined;
+				let explain = false;
+				const briefParts: string[] = [];
+				for (let i = 0; i < tokens.length; i++) {
+					const tok = tokens[i];
+					if (tok === "--explain") {
+						explain = true;
+					} else if (tok === "--role" && i + 1 < tokens.length) {
+						role = tokens[++i];
+					} else if (tok === "--provider" && i + 1 < tokens.length) {
+						provider = tokens[++i];
+					} else if ((tok === "--verify-cmd" || tok === "--verify") && i + 1 < tokens.length) {
+						verifyCmd = tokens[++i];
+					} else {
+						briefParts.push(tok);
+					}
+				}
+				const brief = briefParts.join(" ").trim();
+				if (!brief) {
+					ctx.ui.notify("Usage: /subagents route [--role worker|explorer] [--provider <p>] [--explain] <brief>", "warning");
+					return;
+				}
+				const usage = ctx.getContextUsage?.();
+				const ctxFillRatio =
+					usage && typeof usage.tokens === "number" && typeof usage.contextWindow === "number" && usage.contextWindow > 0
+						? usage.tokens / usage.contextWindow
+						: 0;
+				const snap = trajectory.snapshot(ctxFillRatio);
+				const preview = previewSubagentRoute({
+					instruction: brief,
+					role,
+					provider,
+					verifyCmd,
+					cwd: ctx.cwd,
+					explain,
+					sessionDigest: snap.sessionDigest,
+					priorFailedCount: snap.priorFailedCount,
+					fleetHome: FLEET_HOME,
+					availableModels: ctx.modelRegistry?.getAvailable?.() as readonly LiveRegistryModel[] | undefined,
+				});
+				if (!preview.ok) {
+					ctx.ui.notify(preview.message, "warning");
+					return;
+				}
+				ctx.ui.notify(preview.text.trimEnd(), "info");
+				return;
+			}
 
 			if (sub === "mode") {
 				if (!tail) {
@@ -2137,7 +2368,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			ctx.ui.notify(
-				`Unknown subcommand: ${sub}\n\nUsage:\n  /subagents               show status\n  /subagents ls            list sub-agents\n  /subagents mode [explicit|proactive]\n  /subagents abort [id|all]\n  /subagents fire <manifest.json>\n  /subagents cap <N>       set concurrency`,
+				`Unknown subcommand: ${sub}\n\nUsage:\n  /subagents               show status\n  /subagents ls            list sub-agents\n  /subagents route [opts] <brief>\n  /subagents mode [explicit|proactive]\n  /subagents abort [id|all]\n  /subagents fire <manifest.json>\n  /subagents cap <N>       set concurrency`,
 				"warning",
 			);
 		},
@@ -2145,6 +2376,7 @@ export default function (pi: ExtensionAPI) {
 		getArgumentCompletions: (prefix: string) => {
 			const subs = [
 				{ value: "ls", description: "list sub-agents" },
+				{ value: "route", description: "preview Bayesian IRT router decision for a brief" },
 				{ value: "mode", description: "show/set Codex multi-agent mode" },
 				{ value: "abort", description: "SIGTERM sub-agent(s)" },
 				{ value: "fire", description: "dispatch from a manifest.json" },

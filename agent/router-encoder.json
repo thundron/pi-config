@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "packId": "coding-agent-v1",
-  "encoderId": "coding-agent-v1-public-2026",
+  "encoderId": "coding-agent-v1-public-2026-r2",
   "provenance": "100% public benchmarks (SWE-bench Verified+Multilingual, Terminal-Bench 2.0, Multi-SWE-bench); zero private or personal data",
   "axes": ["reasoning_depth", "systems_unsafe", "concurrency_state", "multi_file_coupling", "repo_nav_scale", "tool_discipline", "spec_ambiguity", "algo_math_gpu", "lang_rust_zig", "lang_c_cpp_asm", "lang_ts_js", "lang_python", "read_only_recon", "mechanical_ops", "verifier_weakness", "retry_hardness"],
   "dimensions": { "d": 16, "dSilent": 8, "structuredCount": 32, "hashBuckets": 2048 },
@@ -36,9 +36,9 @@
   },
   "neutralPrior": {
     "cleanMean": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
-    "cleanCovUpper": [2.25,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0.12,0,0,0,0,0,0.12,0,0,0,0,0.12,0,0,0,0.12,0,0,0.12,0,0.12],
-    "silentMean": [-0.35,0,0,0,0,0,0,0,0],
-    "silentCovUpper": [1.5,0,0,0,0,0,0,0,0,0.15,0,0,0,0,0,0,0,0.15,0,0,0,0,0,0,0.15,0,0,0,0,0,0.15,0,0,0,0,0.15,0,0,0,0.15,0,0,0.15,0,0.15],
+    "cleanCovUpper": [2.25,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0.03,0,0,0,0,0,0.03,0,0,0,0,0.03,0,0,0,0.03,0,0,0.03,0,0.03],
+    "silentMean": [-0.75,0,0,0,0,0,0,0,0],
+    "silentCovUpper": [0.55,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0.03,0,0,0,0,0,0.03,0,0,0,0,0.03,0,0,0,0.03,0,0,0.03,0,0.03],
     "effortShifts": {
       "off": { "delta": -0.35, "varAdd": 0.35 },
       "minimal": { "delta": -0.25, "varAdd": 0.30 },

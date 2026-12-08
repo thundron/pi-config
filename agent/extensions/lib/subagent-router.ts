@@ -169,16 +169,39 @@ export interface RouterDecisionPayload {
 	candidates?: RouterCandidateSummary[];
 }
 
+export interface ProviderAuthStatus {
+	ready: boolean;
+	cached: boolean;
+	status: string;
+	reason: string;
+}
+
+export interface LiveRunawayVerdict {
+	stop: boolean;
+	status?: "budget_exceeded" | "turn_limit" | "stalled";
+	reason?: string;
+}
+
 interface PiRouterModule {
 	routeTask(input: Record<string, unknown>): RouterDecisionPayload;
 	parseArmKey(armKey: string | null): { provider: string; model: string; thinking: string } | null;
 	recordOutcomeAndUpdate(input: Record<string, unknown>): { updated: boolean; reason?: string };
 	formatRouteExplanation(res: RouterDecisionPayload, verbose?: boolean): string;
+	checkProviderAuth(
+		provider: string | undefined,
+		opts?: { fleetHome?: string; forceRefresh?: boolean; wrapperPath?: string },
+	): ProviderAuthStatus;
+	recordProviderHealth(provider: string | undefined, status: string, reason?: string, fleetHome?: string): void;
 }
 
 interface PiSubagentPolicyModule {
 	DEFAULT_MODEL_ROUTING: Record<string, unknown>;
 	parseModelRoutingJson(raw: string): Record<string, unknown>;
+	isAuthErrorText(text: unknown): boolean;
+	evaluateLiveRunawayLimit(
+		state: { costUsd: number; turns: number; errorStreak: number },
+		limits: { budgetUsd?: number; maxTurns?: number; maxErrorStreak?: number },
+	): LiveRunawayVerdict;
 }
 
 const cjsRequire = createRequire(import.meta.url);
@@ -273,6 +296,9 @@ export interface AutoRouteInput {
 	sessionDigest?: SessionDigestSnapshot;
 	priorFailedCount?: number;
 	agentDir?: string;
+	fleetHome?: string;
+	unhealthyProviders?: readonly string[];
+	skipAuthCheck?: boolean;
 	availableModels?: readonly LiveRegistryModel[];
 }
 
@@ -298,12 +324,63 @@ function toThinking(raw: string | undefined): SubagentThinkingLevel | undefined 
 	return raw && THINKING_SET.has(raw) ? (raw as SubagentThinkingLevel) : undefined;
 }
 
-export function resolveAutoSubagentRoute(input: AutoRouteInput): AutoRouteOutcome {
+export function checkSubagentProviderAuth(
+	provider: string | undefined,
+	opts?: { fleetHome?: string; forceRefresh?: boolean },
+): ProviderAuthStatus {
+	if (!provider) return { ready: true, cached: false, status: "unknown", reason: "" };
+	const mods = loadRouterModules();
+	if (!mods || typeof mods.router.checkProviderAuth !== "function") {
+		return { ready: true, cached: false, status: "unknown", reason: "" };
+	}
+	try {
+		return mods.router.checkProviderAuth(provider, opts);
+	} catch {
+		return { ready: true, cached: false, status: "unknown", reason: "" };
+	}
+}
+
+export function recordSubagentProviderHealth(
+	provider: string | undefined,
+	status: string,
+	reason?: string,
+	fleetHome?: string,
+): void {
+	if (!provider) return;
+	const mods = loadRouterModules();
+	if (!mods || typeof mods.router.recordProviderHealth !== "function") return;
+	try {
+		mods.router.recordProviderHealth(provider, status, reason, fleetHome);
+	} catch {
+		/* best-effort local health cache */
+	}
+}
+
+export function isSubagentAuthError(text: unknown): boolean {
+	const mods = loadRouterModules();
+	if (!mods || typeof mods.policy.isAuthErrorText !== "function") return false;
+	return Boolean(mods.policy.isAuthErrorText(text));
+}
+
+export function evaluateSubagentRunawayLimit(
+	state: { costUsd: number; turns: number; errorStreak: number },
+	limits: { budgetUsd?: number; maxTurns?: number; maxErrorStreak?: number },
+): LiveRunawayVerdict {
+	const mods = loadRouterModules();
+	if (!mods || typeof mods.policy.evaluateLiveRunawayLimit !== "function") {
+		return { stop: false };
+	}
+	return mods.policy.evaluateLiveRunawayLimit(state, limits);
+}
+
+export function previewSubagentRoute(
+	input: AutoRouteInput & { explain?: boolean },
+): { ok: true; text: string; routeResult: RouterDecisionPayload } | { ok: false; message: string } {
 	const mods = loadRouterModules();
 	if (!mods) {
 		return {
 			ok: false,
-			message: "Router module pi-router.cjs not found; re-run install script or specify an explicit model.",
+			message: "Router module pi-router.cjs not found; re-run install script.",
 		};
 	}
 	const agentDir = input.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
@@ -326,76 +403,148 @@ export function resolveAutoSubagentRoute(input: AutoRouteInput): AutoRouteOutcom
 		skipReconCheck: Boolean(input.skipRecon),
 		sessionDigest: input.sessionDigest,
 		priorFailedCount: input.priorFailedCount ?? 0,
+		unhealthyProviders: input.unhealthyProviders,
 		agentDir,
+		fleetHome: input.fleetHome,
 		routing,
 		modelsStore,
 	});
+	return {
+		ok: true,
+		text: mods.router.formatRouteExplanation(routeResult, Boolean(input.explain)),
+		routeResult,
+	};
+}
 
-	if (routeResult.decision === "abstain_or_split" || routeResult.decision === "recon_then_reroute") {
-		if (input.fallbackOnAbstain && routeResult.safestFallback) {
-			const fb = mods.router.parseArmKey(routeResult.safestFallback);
-			if (fb) {
-				const thinking = input.thinking ?? toThinking(fb.thinking);
+export function resolveAutoSubagentRoute(input: AutoRouteInput): AutoRouteOutcome {
+	const mods = loadRouterModules();
+	if (!mods) {
+		return {
+			ok: false,
+			message: "Router module pi-router.cjs not found; re-run install script or specify an explicit model.",
+		};
+	}
+	const agentDir = input.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	const routing = loadRoutingGuide(mods.policy, agentDir);
+	const modelsStore = existsSync(join(agentDir, "models-store.json"))
+		? undefined
+		: buildModelsStoreFromRegistry(input.availableModels);
+
+	const blockedProviders = [...(input.unhealthyProviders ?? [])];
+
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const routeResult = mods.router.routeTask({
+			instruction: input.instruction,
+			role: input.role,
+			cwd: input.cwd,
+			hasWorktree: Boolean(input.hasWorktree),
+			verifyCmd: input.verifyCmd,
+			provider: input.provider,
+			budgetUsd: input.budgetUsd,
+			maxWallMs: input.maxWallMs,
+			explore: Boolean(input.explore),
+			allowAvoid: Boolean(input.allowAvoid),
+			skipReconCheck: Boolean(input.skipRecon),
+			sessionDigest: input.sessionDigest,
+			priorFailedCount: input.priorFailedCount ?? 0,
+			unhealthyProviders: blockedProviders,
+			agentDir,
+			fleetHome: input.fleetHome,
+			routing,
+			modelsStore,
+		});
+
+		let candidate: Extract<AutoRouteOutcome, { ok: true }> | undefined;
+
+		if (routeResult.decision === "abstain_or_split" || routeResult.decision === "recon_then_reroute") {
+			if (input.fallbackOnAbstain && routeResult.safestFallback) {
+				const fb = mods.router.parseArmKey(routeResult.safestFallback);
+				if (fb) {
+					const thinking = input.thinking ?? toThinking(fb.thinking);
+					candidate = {
+						ok: true,
+						provider: fb.provider,
+						model: fb.model,
+						thinking,
+						armKey: `${fb.provider}/${fb.model}:${thinking ?? fb.thinking}`,
+						usedFallback: true,
+						routeResult,
+					};
+				}
+			}
+			if (!candidate) {
+				const hint =
+					routeResult.decision === "recon_then_reroute"
+						? "Run a read-only explorer recon subagent first, pass skip_recon: true, or specify an explicit model."
+						: "Pass verify_cmd, split the task, specify an explicit model, calibrate your live models (`pi subagent calibrate`), or pass fallback_on_abstain: true.";
+				const fbNote = routeResult.safestFallback ? ` Safest fallback: ${routeResult.safestFallback}.` : "";
 				return {
-					ok: true,
-					provider: fb.provider,
-					model: fb.model,
-					thinking,
-					armKey: `${fb.provider}/${fb.model}:${thinking ?? fb.thinking}`,
-					usedFallback: true,
+					ok: false,
+					message: `Router ${routeResult.decision} (${routeResult.reason}).${fbNote} ${hint}`,
 					routeResult,
 				};
 			}
+		} else if (routeResult.decision === "cascade" && routeResult.cascade) {
+			const s1 = mods.router.parseArmKey(routeResult.cascade.stage1);
+			const s2 = mods.router.parseArmKey(routeResult.cascade.stage2);
+			if (!s1 || !s2) {
+				return { ok: false, message: "Router returned malformed cascade arm keys.", routeResult };
+			}
+			const s1Thinking = input.thinking ?? toThinking(s1.thinking);
+			const s2Thinking = toThinking(s2.thinking);
+			candidate = {
+				ok: true,
+				provider: s1.provider,
+				model: s1.model,
+				thinking: s1Thinking,
+				armKey: `${s1.provider}/${s1.model}:${s1Thinking ?? s1.thinking}`,
+				cascadeStage2: {
+					provider: s2.provider,
+					model: s2.model,
+					thinking: s2Thinking,
+					armKey: `${s2.provider}/${s2.model}:${s2Thinking ?? s2.thinking}`,
+				},
+				explored: Boolean(routeResult.cascade.explored),
+				routeResult,
+			};
+		} else {
+			const sel = mods.router.parseArmKey(routeResult.selected);
+			if (!sel) {
+				return { ok: false, message: "Router did not select a runnable arm.", routeResult };
+			}
+			const thinking = input.thinking ?? toThinking(sel.thinking);
+			candidate = {
+				ok: true,
+				provider: sel.provider,
+				model: sel.model,
+				thinking,
+				armKey: `${sel.provider}/${sel.model}:${thinking ?? sel.thinking}`,
+				routeResult,
+			};
 		}
-		const hint =
-			routeResult.decision === "recon_then_reroute"
-				? "Run a read-only explorer recon subagent first, pass skip_recon: true, or specify an explicit model."
-				: "Pass verify_cmd, split the task, specify an explicit model, calibrate your live models (`pi subagent calibrate`), or pass fallback_on_abstain: true.";
-		const fbNote = routeResult.safestFallback ? ` Safest fallback: ${routeResult.safestFallback}.` : "";
-		return {
-			ok: false,
-			message: `Router ${routeResult.decision} (${routeResult.reason}).${fbNote} ${hint}`,
-			routeResult,
-		};
+
+		if (input.skipAuthCheck) {
+			return candidate;
+		}
+		const auth = checkSubagentProviderAuth(candidate.provider, { fleetHome: input.fleetHome });
+		if (auth.ready) {
+			return candidate;
+		}
+		if (input.provider || attempt === 2 || blockedProviders.includes(candidate.provider)) {
+			return {
+				ok: false,
+				message:
+					auth.reason ||
+					`Provider "${candidate.provider}" auth is ${auth.status}; run "pi auth login ${candidate.provider}".`,
+				routeResult,
+			};
+		}
+		blockedProviders.push(candidate.provider);
 	}
 
-	if (routeResult.decision === "cascade" && routeResult.cascade) {
-		const s1 = mods.router.parseArmKey(routeResult.cascade.stage1);
-		const s2 = mods.router.parseArmKey(routeResult.cascade.stage2);
-		if (!s1 || !s2) {
-			return { ok: false, message: "Router returned malformed cascade arm keys.", routeResult };
-		}
-		const s1Thinking = input.thinking ?? toThinking(s1.thinking);
-		const s2Thinking = toThinking(s2.thinking);
-		return {
-			ok: true,
-			provider: s1.provider,
-			model: s1.model,
-			thinking: s1Thinking,
-			armKey: `${s1.provider}/${s1.model}:${s1Thinking ?? s1.thinking}`,
-			cascadeStage2: {
-				provider: s2.provider,
-				model: s2.model,
-				thinking: s2Thinking,
-				armKey: `${s2.provider}/${s2.model}:${s2Thinking ?? s2.thinking}`,
-			},
-			explored: Boolean(routeResult.cascade.explored),
-			routeResult,
-		};
-	}
-
-	const sel = mods.router.parseArmKey(routeResult.selected);
-	if (!sel) {
-		return { ok: false, message: "Router did not select a runnable arm.", routeResult };
-	}
-	const thinking = input.thinking ?? toThinking(sel.thinking);
 	return {
-		ok: true,
-		provider: sel.provider,
-		model: sel.model,
-		thinking,
-		armKey: `${sel.provider}/${sel.model}:${thinking ?? sel.thinking}`,
-		routeResult,
+		ok: false,
+		message: "No authenticated provider was available for model: \"auto\" routing.",
 	};
 }
 
@@ -404,7 +553,7 @@ export function recordSubagentRouteOutcome(input: {
 	agentId: string;
 	armKey: string;
 	routeResult: RouterDecisionPayload;
-	outcomeKind: "clean_pass" | "honest_fail" | "silent_flaw" | "unverified_done";
+	outcomeKind: "clean_pass" | "honest_fail" | "silent_flaw" | "unverified_done" | "auth_error" | "aborted";
 	verified: boolean;
 	costUsd: number;
 	wallMs: number;

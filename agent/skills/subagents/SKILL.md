@@ -85,9 +85,14 @@ Optional:
 - `model: "auto"` — delegates model & thinking selection to the Zig/WASM Bayesian
   IRT router (`pi-router.cjs`), feeding live Channel-3 session trajectory signals
   (context fill, tool/test error streaks, edit thrashing) plus Channel-2 static
-  codebase inspection. Attach `verify_cmd` to enable verified two-stage cascades
-  and Stage-3 online Bayesian updates; optional flags `budget_usd`, `explore`,
-  `skip_recon`, and `fallback_on_abstain` mirror `pi subagent run --model auto`.
+  codebase inspection, with automatic provider auth preflight and failover. Attach
+  `verify_cmd` to enable verified two-stage cascades and Stage-3 online Bayesian
+  updates; optional flags `budget_usd`, `explore`, `skip_recon`, and
+  `fallback_on_abstain` mirror `pi subagent run --model auto`.
+- `budget_usd` / `max_turns` / `max_error_streak` — live runaway kill switches
+  enforced continuously on the child's JSONL event stream (`message_end`,
+  `tool_execution_end`) to stop looping or overspending subagents before they
+  hit a long wall timeout.
 - `role` — optional agent role (`"explorer"` read-only `read`/`grep`/`find`/`ls`,
   default thinking `low`; `"awaiter"` `read`/`bash`, default thinking `low`;
   `"worker"` full implementation tools, default thinking `medium`).

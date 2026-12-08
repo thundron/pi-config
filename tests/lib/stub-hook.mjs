@@ -104,7 +104,11 @@ export function resolveSync(specifier, context, next) {
 	if (isStubbed(specifier)) {
 		return { url: `pi-stub:${specifier}`, shortCircuit: true, format: "module" };
 	}
-	if (/^[A-Za-z]:[\\/]/.test(specifier)) return next(windowsPathToUrl(specifier), context);
+	// Only normalize bare Windows paths to file:// URLs for ESM resolution;
+	// Node 24 also routes CJS require() through registerHooks, where CJS expects a file path.
+	if (/^[A-Za-z]:[\\/]/.test(specifier) && !context?.conditions?.includes("require")) {
+		return next(windowsPathToUrl(specifier), context);
+	}
 	return next(specifier, context);
 }
 

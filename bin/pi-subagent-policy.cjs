@@ -9,10 +9,18 @@ const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_ROLE_RE = /^[A-Za-z0-9_-]+$/;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 86_400_000;
+const DEFAULT_CALIBRATE_TIMEOUT_MS = 180_000;
 const MIN_BUDGET_USD = 0.001;
 const MAX_BUDGET_USD = 1_000;
 const MIN_PROBES = 1;
 const MAX_PROBES = 64;
+const MIN_MAX_TURNS = 1;
+const MAX_MAX_TURNS = 500;
+const MIN_ERROR_STREAK = 1;
+const MAX_ERROR_STREAK = 50;
+const AUTH_READY_TTL_MS = 5 * 60 * 1000;
+const AUTH_FAILED_TTL_MS = 10 * 60 * 1000;
+const AUTH_ERROR_RE = /\b(?:401|403|unauthorized|invalid_api_key|invalid api key|token expired|expired token|re-authenticate|authentication failed|not_ready|pi auth login|oauth[^\n]{0,30}expired|credentials[^\n]{0,30}(?:missing|expired|invalid))\b/i;
 
 const DEFAULT_MODEL_ROUTING = {
   version: 1,
@@ -295,6 +303,8 @@ function parseRunSubcommand(rest) {
     retainWorktree: false,
     id: undefined,
     timeoutMs: undefined,
+    maxTurns: undefined,
+    maxErrorStreak: undefined,
     instructionFile: undefined,
     verifyCmd: undefined,
     budgetUsd: undefined,
@@ -386,6 +396,28 @@ function parseRunSubcommand(rest) {
       i = taken.nextIndex;
       continue;
     }
+    if (arg === "--max-turns") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, MIN_MAX_TURNS, MAX_MAX_TURNS);
+      if (parsed === undefined) {
+        return { action: "error", message: `Invalid --max-turns "${taken.value}" (must be ${MIN_MAX_TURNS}..${MAX_MAX_TURNS})` };
+      }
+      opts.maxTurns = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--max-error-streak") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, MIN_ERROR_STREAK, MAX_ERROR_STREAK);
+      if (parsed === undefined) {
+        return { action: "error", message: `Invalid --max-error-streak "${taken.value}" (must be ${MIN_ERROR_STREAK}..${MAX_ERROR_STREAK})` };
+      }
+      opts.maxErrorStreak = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
     if (arg.startsWith("-")) {
       return { action: "error", message: `Unknown option for "pi subagent run": ${arg}` };
     }
@@ -452,7 +484,7 @@ function parseCalibrateSubcommand(rest) {
     efforts: ["low", "medium", "high"],
     maxProbes: 12,
     budgetUsd: 3.0,
-    timeoutMs: 120_000,
+    timeoutMs: DEFAULT_CALIBRATE_TIMEOUT_MS,
     exportPr: false,
     json: false,
   };
@@ -752,8 +784,10 @@ function formatSubagentHelp(routing) {
     "      --retain-worktree       Keep worktree after exit",
     "      --id <label>            Human-readable agent label",
     "      --timeout-ms <ms>       Hard timeout in milliseconds (1000..86400000)",
+    "      --max-turns <n>         Live runaway turn cap (1..500)",
+    "      --max-error-streak <n>  Live consecutive tool-error circuit breaker (1..50)",
     "      --verify-cmd <cmd>      Verification command (enables verified cascades and Stage-3 learning)",
-    "      --budget-usd <usd>      Maximum estimated cost per dispatch (0.001..1000)",
+    "      --budget-usd <usd>      Max cost USD (routing filter + live runtime kill switch, 0.001..1000)",
     "      --max-wall-ms <ms>      Maximum estimated wall time (1000..86400000)",
     "      --explore               Allow safe verifier-gated UCB trial of uncalibrated models",
     "      --allow-avoid           Include models listed under avoid in model-routing.json",
@@ -781,15 +815,78 @@ function formatSubagentHelp(routing) {
   return `${lines.join("\n")}\n`;
 }
 
+function isAuthErrorText(text) {
+  return typeof text === "string" && AUTH_ERROR_RE.test(text);
+}
+
+function parseAuthCheckJson(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return { status: "unknown" };
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { status: "unknown" };
+  }
+  if (!parsed || typeof parsed !== "object") return { status: "unknown" };
+  const status =
+    parsed.status === "ready" || parsed.status === "not_ready" || parsed.status === "invalid"
+      ? parsed.status
+      : "unknown";
+  return {
+    status,
+    provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
+    authType: typeof parsed.authType === "string" ? parsed.authType : undefined,
+    reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+  };
+}
+
+function isProviderHealthFresh(entry, nowMs, readyTtlMs, failedTtlMs) {
+  if (!entry || typeof entry !== "object" || typeof entry.checkedAt !== "number") return false;
+  const ttl = entry.status === "ready" ? readyTtlMs : failedTtlMs;
+  return nowMs - entry.checkedAt < ttl;
+}
+
+function evaluateLiveRunawayLimit(state, limits) {
+  if (limits.budgetUsd !== undefined && state.costUsd >= limits.budgetUsd) {
+    return {
+      stop: true,
+      status: "budget_exceeded",
+      reason: `subagent spend $${state.costUsd.toFixed(4)} reached --budget-usd $${limits.budgetUsd}`,
+    };
+  }
+  if (limits.maxTurns !== undefined && state.turns >= limits.maxTurns) {
+    return {
+      stop: true,
+      status: "turn_limit",
+      reason: `subagent reached --max-turns ${limits.maxTurns}`,
+    };
+  }
+  if (limits.maxErrorStreak !== undefined && state.errorStreak >= limits.maxErrorStreak) {
+    return {
+      stop: true,
+      status: "stalled",
+      reason: `subagent hit ${state.errorStreak} consecutive tool errors (--max-error-streak ${limits.maxErrorStreak})`,
+    };
+  }
+  return { stop: false };
+}
+
 module.exports = {
   DEFAULT_MODEL_ROUTING,
   THINKING_LEVELS,
   MIN_TIMEOUT_MS,
   MAX_TIMEOUT_MS,
+  DEFAULT_CALIBRATE_TIMEOUT_MS,
   MIN_BUDGET_USD,
   MAX_BUDGET_USD,
   MIN_PROBES,
   MAX_PROBES,
+  MIN_MAX_TURNS,
+  MAX_MAX_TURNS,
+  MIN_ERROR_STREAK,
+  MAX_ERROR_STREAK,
+  AUTH_READY_TTL_MS,
+  AUTH_FAILED_TTL_MS,
   matchesWildcardPattern,
   parseModelRoutingJson,
   classifyModelForProvider,
@@ -801,4 +898,8 @@ module.exports = {
   formatModelRoutingFooter,
   formatSubagentModelsTable,
   formatSubagentHelp,
+  isAuthErrorText,
+  parseAuthCheckJson,
+  isProviderHealthFresh,
+  evaluateLiveRunawayLimit,
 };

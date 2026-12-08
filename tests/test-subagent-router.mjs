@@ -12,6 +12,10 @@ import { fileURLToPath } from "node:url";
 import {
 	buildModelsStoreFromRegistry,
 	createSessionTrajectoryTracker,
+	evaluateSubagentRunawayLimit,
+	isSubagentAuthError,
+	previewSubagentRoute,
+	recordSubagentProviderHealth,
 	resolveAutoSubagentRoute,
 } from "../agent/extensions/lib/subagent-router.ts";
 
@@ -71,6 +75,7 @@ const repoRoot = resolve(testDir, "..");
 const root = mkdtempSync(join(tmpdir(), "pi-subagent-router-test-"));
 try {
 	const agentDir = join(root, "agent");
+	const fleetHome = join(root, "fleet");
 	mkdirSync(agentDir, { recursive: true });
 	cpSync(resolve(repoRoot, "agent", "router-core.wasm"), join(agentDir, "router-core.wasm"));
 	cpSync(resolve(repoRoot, "agent", "router-encoder.json"), join(agentDir, "router-encoder.json"));
@@ -87,6 +92,8 @@ try {
 		instruction: "Redesign the entire architecture strategy",
 		role: "worker",
 		agentDir,
+		fleetHome,
+		skipAuthCheck: true,
 		availableModels: available,
 	});
 	assert.equal(recon.ok, false);
@@ -98,9 +105,11 @@ try {
 		role: "worker",
 		fallbackOnAbstain: true,
 		agentDir,
+		fleetHome,
+		skipAuthCheck: true,
 		availableModels: available,
 	});
-	assert.equal(reconFb.ok, true);
+	assert.equal(reconFb.ok, true, reconFb.ok ? "" : reconFb.message);
 	assert.equal(reconFb.usedFallback, true);
 	assert.ok(reconFb.model);
 
@@ -110,13 +119,58 @@ try {
 		role: "worker",
 		verifyCmd: "npm test",
 		agentDir,
+		fleetHome,
+		skipAuthCheck: true,
 		availableModels: available,
 	});
 	assert.equal(routed.ok, true, routed.ok ? "" : routed.message);
 	assert.equal(routed.routeResult.mode, "wasm_irt");
 	assert.ok(routed.routeResult.decision === "direct" || routed.routeResult.decision === "cascade");
 
-	console.log("✓ subagent-router bridge (Channel-3 trajectory, registry synthesis, WASM auto routing) passed");
+	// 4. previewSubagentRoute, runaway limit helper, auth error detector, and provider-health failover
+	const preview = previewSubagentRoute({
+		instruction: "Fix off-by-one parsing bug in src/parser.ts",
+		role: "worker",
+		verifyCmd: "npm test",
+		explain: true,
+		agentDir,
+		fleetHome,
+		availableModels: available,
+	});
+	assert.equal(preview.ok, true);
+	assert.match(preview.text, /Decision:/);
+
+	assert.equal(isSubagentAuthError("HTTP 401 Unauthorized: token expired"), true);
+	assert.equal(isSubagentAuthError("TypeError: undefined is not a function"), false);
+	assert.equal(
+		evaluateSubagentRunawayLimit({ costUsd: 0.5, turns: 12, errorStreak: 0 }, { maxTurns: 12 }).status,
+		"turn_limit",
+	);
+	assert.equal(
+		evaluateSubagentRunawayLimit({ costUsd: 1.5, turns: 2, errorStreak: 0 }, { budgetUsd: 1.0 }).status,
+		"budget_exceeded",
+	);
+	assert.equal(
+		evaluateSubagentRunawayLimit({ costUsd: 0.1, turns: 2, errorStreak: 4 }, { maxErrorStreak: 4 }).status,
+		"stalled",
+	);
+
+	// Mark openai unhealthy in isolated provider-health.json -> auto route must fail over to google
+	recordSubagentProviderHealth("openai", "auth_failed", "401 expired", fleetHome);
+	const failover = resolveAutoSubagentRoute({
+		instruction: "Fix off-by-one parsing bug in src/parser.ts",
+		role: "worker",
+		verifyCmd: "npm test",
+		fallbackOnAbstain: true,
+		agentDir,
+		fleetHome,
+		skipAuthCheck: true,
+		availableModels: available,
+	});
+	assert.equal(failover.ok, true, failover.ok ? "" : failover.message);
+	assert.equal(failover.provider, "google", `expected failover to google, got ${failover.provider}`);
+
+	console.log("✓ subagent-router bridge (Channel-3 trajectory, registry synthesis, WASM auto routing, auth failover, runaway helpers) passed");
 } finally {
 	rmSync(root, { recursive: true, force: true });
 }

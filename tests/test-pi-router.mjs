@@ -489,6 +489,62 @@ try {
 			[
 				"const fs = require('node:fs');",
 				"const args = process.argv.slice(2);",
+				"if (args[0] === 'auth' && args[1] === 'check') {",
+				"  const pIdx = args.indexOf('--provider');",
+				"  const provider = pIdx >= 0 ? args[pIdx + 1] : '';",
+				"  if (process.env.TEST_FAIL_AUTH_PROVIDER && provider === process.env.TEST_FAIL_AUTH_PROVIDER) {",
+				"    process.stdout.write(JSON.stringify({ status: 'not_ready', provider, reason: 'token_expired' }) + '\\n');",
+				"    process.exit(1);",
+				"  }",
+				"  process.stdout.write(JSON.stringify({ status: 'ready', provider, authType: 'oauth' }) + '\\n');",
+				"  process.exit(0);",
+				"}",
+				"if (args.some((a) => a.includes('AUTH_FAIL_MIDRUN'))) {",
+				"  process.stdout.write(JSON.stringify({",
+				"    type: 'message_end',",
+				"    message: { role: 'assistant', stopReason: 'error', errorMessage: 'HTTP 401 Unauthorized: OAuth token expired', usage: { cost: { total: 0 } }, content: [] }",
+				"  }) + '\\n');",
+				"  process.exit(1);",
+				"}",
+				"if (args.some((a) => a.includes('LOOP_MAX_TURNS'))) {",
+				"  let n = 0;",
+				"  const tick = () => {",
+				"    n += 1;",
+				"    process.stdout.write(JSON.stringify({",
+				"      type: 'message_end',",
+				"      message: { role: 'assistant', stopReason: 'toolUse', usage: { cost: { total: 0.002 } }, content: [] }",
+				"    }) + '\\n');",
+				"    if (n < 10) setTimeout(tick, 40);",
+				"  };",
+				"  tick();",
+				"  setTimeout(() => {}, 15000);",
+				"  return;",
+				"}",
+				"if (args.some((a) => a.includes('LOOP_BUDGET'))) {",
+				"  let n = 0;",
+				"  const tick = () => {",
+				"    n += 1;",
+				"    process.stdout.write(JSON.stringify({",
+				"      type: 'message_end',",
+				"      message: { role: 'assistant', stopReason: 'toolUse', usage: { cost: { total: 0.01 } }, content: [] }",
+				"    }) + '\\n');",
+				"    if (n < 10) setTimeout(tick, 40);",
+				"  };",
+				"  tick();",
+				"  setTimeout(() => {}, 15000);",
+				"  return;",
+				"}",
+				"if (args.some((a) => a.includes('LOOP_ERROR_STREAK'))) {",
+				"  let n = 0;",
+				"  const tick = () => {",
+				"    n += 1;",
+				"    process.stdout.write(JSON.stringify({ type: 'tool_execution_end', toolName: 'bash', isError: true }) + '\\n');",
+				"    if (n < 10) setTimeout(tick, 40);",
+				"  };",
+				"  tick();",
+				"  setTimeout(() => {}, 15000);",
+				"  return;",
+				"}",
 				"const mIdx = args.indexOf('--model');",
 				"const model = mIdx >= 0 ? args[mIdx + 1] : 'unknown';",
 				"if (args.some((a) => a.includes('CASCADE_VERIFY_TEST'))) {",
@@ -639,9 +695,117 @@ try {
 		assert.equal(cascOut.cascade_trace[0].outcome, "silent_flaw");
 		assert.equal(cascOut.cascade_trace[1].outcome, "clean_pass");
 		assert.equal(cascOut.model, "gpt-6.2-sol");
+
+		// 8f. Auth preflight auto-failover: winning provider reports not_ready -> reroutes cleanly to healthy provider
+		{
+			const authFleet = join(root, "fleet-auth-failover");
+			const rFailover = spawnSync(
+				process.execPath,
+				[
+					wrapper, "subagent", "run",
+					"--model", "auto",
+					"--role", "worker",
+					"--verify-cmd", `"${process.execPath}" -e "process.exit(0)"`,
+					"--json",
+					"Fix parsing bug in src/parser.ts",
+				],
+				{
+					encoding: "utf8",
+					env: { ...env, PI_FLEET_HOME: authFleet, TEST_FAIL_AUTH_PROVIDER: "unknown-lab" },
+					windowsHide: true,
+				},
+			);
+			assert.equal(rFailover.status, 0, rFailover.stderr);
+			const fo = JSON.parse(rFailover.stdout);
+			assert.equal(fo.status, "done");
+			assert.notEqual(fo.provider, "unknown-lab", "must fail over away from unauthenticated unknown-lab");
+			const health = JSON.parse(readFileSync(join(authFleet, "provider-health.json"), "utf8"));
+			assert.equal(health.providers["unknown-lab"].status, "not_ready");
+		}
+
+		// 8g. `pi subagent calibrate` fails fast with exit 4 before probe 1 when provider auth is not_ready
+		{
+			const calFleet = join(root, "fleet-cal-auth");
+			const beforeLocal = readFileSync(join(agentDir, "router-arms.local.json"), "utf8");
+			const rCalAuth = spawnSync(
+				process.execPath,
+				[wrapper, "subagent", "calibrate", "stale-lab/model-x", "--efforts", "low", "--max-probes", "4", "--json"],
+				{
+					encoding: "utf8",
+					env: { ...env, PI_FLEET_HOME: calFleet, TEST_FAIL_AUTH_PROVIDER: "stale-lab" },
+					windowsHide: true,
+				},
+			);
+			assert.equal(rCalAuth.status, 4, `expected exit 4 on stale auth, got ${rCalAuth.status} (${rCalAuth.stderr})`);
+			assert.equal(JSON.parse(rCalAuth.stdout).status, "auth_error");
+			assert.equal(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"), beforeLocal);
+		}
+
+		// 8h. Mid-run 401 auth error trips provider circuit breaker AND quarantines Bayesian posterior (verified=false)
+		{
+			const midFleet = join(root, "fleet-mid-auth");
+			const beforeLocal = readFileSync(join(agentDir, "router-arms.local.json"), "utf8");
+			const rMid = spawnSync(
+				process.execPath,
+				[
+					wrapper, "subagent", "run",
+					"--model", "auto",
+					"--provider", "openai-codex",
+					"--role", "worker",
+					"--verify-cmd", `"${process.execPath}" -e "process.exit(0)"`,
+					"--json",
+					"AUTH_FAIL_MIDRUN fix src/parser.ts",
+				],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: midFleet }, windowsHide: true },
+			);
+			assert.equal(rMid.status, 4, `expected exit 4 on mid-run auth_error, got ${rMid.status}`);
+			const midOut = JSON.parse(rMid.stdout);
+			assert.equal(midOut.status, "auth_error");
+			const health = JSON.parse(readFileSync(join(midFleet, "provider-health.json"), "utf8"));
+			assert.equal(health.providers["openai-codex"].status, "auth_failed");
+			assert.equal(
+				readFileSync(join(agentDir, "router-arms.local.json"), "utf8"),
+				beforeLocal,
+				"auth_error must NEVER mutate Bayesian quality posteriors",
+			);
+		}
+
+		// 8i. Live runaway kill switches: --max-turns, --budget-usd, --max-error-streak
+		{
+			const runFleet = join(root, "fleet-runaway");
+			const t0 = Date.now();
+			const rTurns = spawnSync(
+				process.execPath,
+				[wrapper, "subagent", "run", "--model", "gpt-6.2-sol", "--max-turns", "2", "--json", "LOOP_MAX_TURNS"],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: runFleet }, windowsHide: true },
+			);
+			assert.equal(rTurns.status, 1, rTurns.stderr);
+			assert.ok(Date.now() - t0 < 8_000, "turn_limit must terminate quickly");
+			assert.equal(JSON.parse(rTurns.stdout).status, "turn_limit");
+
+			const t1 = Date.now();
+			const rBudget = spawnSync(
+				process.execPath,
+				[wrapper, "subagent", "run", "--model", "gpt-6.2-sol", "--budget-usd", "0.015", "--json", "LOOP_BUDGET"],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: runFleet }, windowsHide: true },
+			);
+			assert.equal(rBudget.status, 1, rBudget.stderr);
+			assert.ok(Date.now() - t1 < 8_000, "budget_exceeded must terminate quickly");
+			assert.equal(JSON.parse(rBudget.stdout).status, "budget_exceeded");
+
+			const t2 = Date.now();
+			const rStreak = spawnSync(
+				process.execPath,
+				[wrapper, "subagent", "run", "--model", "gpt-6.2-sol", "--max-error-streak", "2", "--json", "LOOP_ERROR_STREAK"],
+				{ encoding: "utf8", env: { ...env, PI_FLEET_HOME: runFleet }, windowsHide: true },
+			);
+			assert.equal(rStreak.status, 1, rStreak.stderr);
+			assert.ok(Date.now() - t2 < 8_000, "stalled error streak must terminate quickly");
+			assert.equal(JSON.parse(rStreak.stdout).status, "stalled");
+		}
 	}
 
-	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, CLI route/auto/calibrate) passed");
+	console.log("✓ pi router runtime (WASM parity, 4-channel digest, privacy boundary, dark-horse/lemon, auth preflight/failover, runaway kill switches, CLI route/auto/calibrate) passed");
 } finally {
 	rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }

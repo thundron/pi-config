@@ -24,15 +24,18 @@ const { pathToFileURL } = require("node:url");
 const {
   DEFAULT_MODEL_ROUTING,
   buildCliSubagentChildArgv,
+  evaluateLiveRunawayLimit,
   extractSubagentJsonlSummary,
   formatSubagentHelp,
   formatSubagentModelsTable,
+  isAuthErrorText,
   parseModelRoutingJson,
   parseSubagentCliArgs,
   resolveSubagentCliModelAndThinking,
 } = require("./pi-subagent-policy.cjs");
 const { extractRouterFeatures } = require("./pi-router-features.cjs");
 const {
+  checkProviderAuth,
   covTrace,
   encodeTaskWasm,
   fitArmMapWasm,
@@ -41,6 +44,7 @@ const {
   loadWasmCore,
   parseArmKey,
   recordOutcomeAndUpdate,
+  recordProviderHealth,
   resolveArmPosterior,
   routeTask,
   selectNextCatProbeWasm,
@@ -285,6 +289,10 @@ async function runSingleChildInvocation({
   runDir,
   agentDirOut,
   timeoutMs,
+  budgetUsd,
+  maxTurns,
+  maxErrorStreak,
+  fleetHome,
 }) {
   mkdirSync(agentDirOut, { recursive: true });
   const childArgv = buildCliSubagentChildArgv({
@@ -353,8 +361,67 @@ async function runSingleChildInvocation({
 
   let timedOut = false;
   let aborted = false;
+  let runawayTrigger = null;
   let deadlineTimer;
   let forceKillTimer;
+
+  const hasLiveLimits =
+    budgetUsd !== undefined || maxTurns !== undefined || maxErrorStreak !== undefined;
+  let liveTurns = 0;
+  let liveCostUsd = 0;
+  let liveErrorStreak = 0;
+
+  const checkLiveRunaway = (state) => {
+    if (!hasLiveLimits || runawayTrigger || timedOut || aborted) return;
+    const verdict = evaluateLiveRunawayLimit(state, { budgetUsd, maxTurns, maxErrorStreak });
+    if (verdict.stop) {
+      runawayTrigger = verdict;
+      killTree(child, "SIGTERM");
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
+        forceKillTimer.unref?.();
+      }
+    }
+  };
+
+  const inspectLiveEventLine = (line) => {
+    if (!hasLiveLimits || runawayTrigger || !line.trim()) return;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "message_end" && ev.message && ev.message.role === "assistant") {
+      liveTurns += 1;
+      const totalCost = ev.message.usage && ev.message.usage.cost && ev.message.usage.cost.total;
+      if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
+        liveCostUsd += totalCost;
+      }
+      const willContinue = ev.message.stopReason === "toolUse";
+      checkLiveRunaway({
+        costUsd: liveCostUsd,
+        turns: willContinue ? liveTurns : Math.max(0, liveTurns - 1),
+        errorStreak: liveErrorStreak,
+      });
+    } else if (ev.type === "tool_execution_start" || ev.type === "turn_start") {
+      if (liveTurns > 0) {
+        checkLiveRunaway({
+          costUsd: liveCostUsd,
+          turns: liveTurns,
+          errorStreak: liveErrorStreak,
+        });
+      }
+    } else if (ev.type === "tool_execution_end") {
+      liveErrorStreak = ev.isError ? liveErrorStreak + 1 : 0;
+      checkLiveRunaway({
+        costUsd: liveCostUsd,
+        turns: liveTurns,
+        errorStreak: liveErrorStreak,
+      });
+    }
+  };
 
   const onParentSignal = () => {
     const alreadyAborted = aborted;
@@ -372,7 +439,10 @@ async function runSingleChildInvocation({
     deadlineTimer = setTimeout(() => {
       timedOut = true;
       killTree(child, "SIGTERM");
-      forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
+        forceKillTimer.unref?.();
+      }
     }, timeoutMs);
   }
 
@@ -394,6 +464,7 @@ async function runSingleChildInvocation({
         parsedLines.push(line);
         storedBytes += line.length + 1;
       }
+      inspectLiveEventLine(line);
       nl = lineBuffer.indexOf("\n");
     }
     if (lineBuffer.length > MAX_STDOUT_LINE_BYTES) {
@@ -421,6 +492,7 @@ async function runSingleChildInvocation({
     if (storedBytes + lineBuffer.length <= MAX_STORED_EVENTS_BYTES) {
       parsedLines.push(lineBuffer);
     }
+    inspectLiveEventLine(lineBuffer);
   }
 
   const wallMs = Date.now() - startedAt;
@@ -428,7 +500,10 @@ async function runSingleChildInvocation({
 
   let status = "done";
   let error = summary.errorMessage;
-  if (timedOut) {
+  if (runawayTrigger) {
+    status = runawayTrigger.status;
+    error = runawayTrigger.reason;
+  } else if (timedOut) {
     status = "timeout";
     error = `subagent exceeded ${timeoutMs}ms timeout`;
   } else if (aborted) {
@@ -439,10 +514,20 @@ async function runSingleChildInvocation({
     if (!error) error = stderrTail.trim() || `child exited with status ${exitCode ?? "null"}`;
   }
 
+  if (status === "error" && isAuthErrorText(`${error || ""}\n${stderrTail}`)) {
+    status = "auth_error";
+    if (resolvedModel.provider) {
+      recordProviderHealth(resolvedModel.provider, "auth_failed", error, fleetHome || getFleetHome());
+    }
+  }
+
   return { status, error, wallMs, summary };
 }
 
 function classifyOutcomeWithVerify(childStatus, verifyRes) {
+  if (childStatus === "auth_error" || childStatus === "aborted") {
+    return { status: childStatus, outcomeKind: childStatus, verified: false };
+  }
   if (childStatus !== "done") {
     return { status: childStatus, outcomeKind: "honest_fail", verified: true };
   }
@@ -480,6 +565,7 @@ async function executeSubagentRoute(parsed, agentDir, routing) {
     allowAvoid: opts.allowAvoid,
     skipReconCheck: opts.skipRecon,
     agentDir,
+    fleetHome: getFleetHome(),
     routing,
   });
 
@@ -532,70 +618,107 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     ? settings.defaultProvider
     : undefined;
 
+  const fleetHome = getFleetHome();
   const isAuto = opts.model.trim().toLowerCase() === "auto";
   let routeResult = null;
   let resolvedModel;
   let cascadePlan = null;
 
-  if (isAuto) {
-    routeResult = routeTask({
-      instruction,
-      role: opts.role,
-      cwd: baseCwd,
-      hasWorktree: Boolean(opts.worktreeRoot),
-      verifyCmd: opts.verifyCmd,
-      provider: opts.provider,
-      budgetUsd: opts.budgetUsd,
-      maxWallMs: opts.maxWallMs,
-      timeoutMs: opts.timeoutMs,
-      explore: opts.explore,
-      allowAvoid: opts.allowAvoid,
-      skipReconCheck: opts.skipRecon,
-      agentDir,
-      routing,
-    });
+  const emitAuthFailure = (providerName, auth) => {
+    const reason = auth.reason || `Provider "${providerName}" auth is ${auth.status}; run "pi auth login ${providerName}".`;
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify({
+        status: "auth_error",
+        provider: providerName,
+        auth_status: auth.status,
+        error: reason,
+      }, null, 2)}\n`);
+    } else {
+      console.error(`pi subagent: ${reason}`);
+    }
+    return 4;
+  };
 
-    if (routeResult.decision === "abstain_or_split" || routeResult.decision === "recon_then_reroute") {
-      if (opts.fallbackOnAbstain && routeResult.safestFallback) {
-        const fbParts = parseArmKey(routeResult.safestFallback);
-        if (fbParts) {
-          resolvedModel = fbParts;
-          if (!opts.json) {
-            process.stderr.write(
-              `[pi router] ${routeResult.decision} (${routeResult.reason}); --fallback-on-abstain -> ${routeResult.safestFallback}\n`,
-            );
+  if (isAuto) {
+    const blockedProviders = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      resolvedModel = undefined;
+      cascadePlan = null;
+      routeResult = routeTask({
+        instruction,
+        role: opts.role,
+        cwd: baseCwd,
+        hasWorktree: Boolean(opts.worktreeRoot),
+        verifyCmd: opts.verifyCmd,
+        provider: opts.provider,
+        budgetUsd: opts.budgetUsd,
+        maxWallMs: opts.maxWallMs,
+        timeoutMs: opts.timeoutMs,
+        explore: opts.explore,
+        allowAvoid: opts.allowAvoid,
+        skipReconCheck: opts.skipRecon,
+        unhealthyProviders: blockedProviders,
+        agentDir,
+        fleetHome,
+        routing,
+      });
+
+      if (routeResult.decision === "abstain_or_split" || routeResult.decision === "recon_then_reroute") {
+        if (opts.fallbackOnAbstain && routeResult.safestFallback) {
+          const fbParts = parseArmKey(routeResult.safestFallback);
+          if (fbParts) {
+            resolvedModel = fbParts;
+            if (!opts.json) {
+              process.stderr.write(
+                `[pi router] ${routeResult.decision} (${routeResult.reason}); --fallback-on-abstain -> ${routeResult.safestFallback}\n`,
+              );
+            }
           }
         }
-      }
-      if (!resolvedModel) {
-        if (opts.json) {
-          process.stdout.write(`${JSON.stringify({
-            status: routeResult.decision,
-            reason: routeResult.reason,
-            safest_fallback: routeResult.safestFallback,
-            route: routeResult,
-          }, null, 2)}\n`);
-        } else {
-          process.stderr.write(formatRouteExplanation(routeResult, true));
+        if (!resolvedModel) {
+          if (opts.json) {
+            process.stdout.write(`${JSON.stringify({
+              status: routeResult.decision,
+              reason: routeResult.reason,
+              safest_fallback: routeResult.safestFallback,
+              route: routeResult,
+            }, null, 2)}\n`);
+          } else {
+            process.stderr.write(formatRouteExplanation(routeResult, true));
+          }
+          return 3;
         }
-        return 3;
+      } else if (routeResult.decision === "cascade" && routeResult.cascade) {
+        const s1 = parseArmKey(routeResult.cascade.stage1);
+        const s2 = parseArmKey(routeResult.cascade.stage2);
+        if (!s1 || !s2) {
+          console.error("pi subagent: router produced malformed cascade arm keys.");
+          return 1;
+        }
+        resolvedModel = s1;
+        cascadePlan = { stage1: s1, stage2: s2, raw: routeResult.cascade };
+      } else {
+        const sel = parseArmKey(routeResult.selected);
+        if (!sel) {
+          console.error("pi subagent: router did not select a runnable arm.");
+          return 3;
+        }
+        resolvedModel = sel;
       }
-    } else if (routeResult.decision === "cascade" && routeResult.cascade) {
-      const s1 = parseArmKey(routeResult.cascade.stage1);
-      const s2 = parseArmKey(routeResult.cascade.stage2);
-      if (!s1 || !s2) {
-        console.error("pi subagent: router produced malformed cascade arm keys.");
-        return 1;
+
+      const auth = checkProviderAuth(resolvedModel.provider, { fleetHome });
+      if (auth.ready) {
+        break;
       }
-      resolvedModel = s1;
-      cascadePlan = { stage1: s1, stage2: s2, raw: routeResult.cascade };
-    } else {
-      const sel = parseArmKey(routeResult.selected);
-      if (!sel) {
-        console.error("pi subagent: router did not select a runnable arm.");
-        return 3;
+      if (opts.provider || attempt === 2 || !resolvedModel.provider) {
+        return emitAuthFailure(resolvedModel.provider || opts.provider || "unknown", auth);
       }
-      resolvedModel = sel;
+      blockedProviders.push(resolvedModel.provider);
+      if (!opts.json) {
+        process.stderr.write(
+          `[pi router] provider "${resolvedModel.provider}" auth ${auth.status}; failing over to next healthy provider\n`,
+        );
+      }
     }
     if (opts.thinking) {
       resolvedModel = { ...resolvedModel, thinking: opts.thinking };
@@ -612,11 +735,15 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       console.error(`pi subagent: ${resolvedModel.error}`);
       return 2;
     }
+    const auth = checkProviderAuth(resolvedModel.provider, { fleetHome });
+    if (!auth.ready) {
+      return emitAuthFailure(resolvedModel.provider, auth);
+    }
   }
 
   const runId = `cli-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
   const agentId = opts.id || "sub-1";
-  const runDir = join(getFleetHome(), "runs", runId);
+  const runDir = join(fleetHome, "runs", runId);
   const agentDirOut = join(runDir, "agents", agentId);
   mkdirSync(agentDirOut, { recursive: true });
 
@@ -632,7 +759,6 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     }
   }
 
-  const fleetHome = getFleetHome();
   const stageTrace = [];
 
   let activeModel = resolvedModel;
@@ -648,6 +774,10 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     runDir,
     agentDirOut,
     timeoutMs: opts.timeoutMs,
+    budgetUsd: opts.budgetUsd,
+    maxTurns: opts.maxTurns,
+    maxErrorStreak: opts.maxErrorStreak,
+    fleetHome,
   });
 
   let verifyRes = null;
@@ -691,7 +821,13 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       wall_ms: execRes.wallMs,
     });
 
-    if (classified.status !== "done") {
+    const canEscalate =
+      classified.status !== "done"
+      && classified.status !== "aborted"
+      && classified.status !== "budget_exceeded"
+      && !(classified.status === "auth_error" && cascadePlan.stage2.provider === activeModel.provider);
+
+    if (canEscalate && checkProviderAuth(cascadePlan.stage2.provider, { fleetHome }).ready) {
       if (worktree) {
         try {
           await gitRun(["reset", "--hard", "HEAD"], worktree.wtPath);
@@ -702,6 +838,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       }
       activeModel = cascadePlan.stage2;
       const s2Dir = join(runDir, "agents", `${agentId}-s2`);
+      const remainingBudgetUsd =
+        opts.budgetUsd !== undefined ? Math.max(0.0001, opts.budgetUsd - execRes.summary.costUsd) : undefined;
       execRes = await runSingleChildInvocation({
         instruction,
         guardianPath,
@@ -714,6 +852,10 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         runDir,
         agentDirOut: s2Dir,
         timeoutMs: opts.timeoutMs,
+        budgetUsd: remainingBudgetUsd,
+        maxTurns: opts.maxTurns,
+        maxErrorStreak: opts.maxErrorStreak,
+        fleetHome,
       });
       verifyRes = null;
       if (opts.verifyCmd && execRes.status === "done") {
@@ -815,7 +957,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     if (error) process.stderr.write(`[pi subagent] error: ${error}\n`);
   }
 
-  return status === "done" ? 0 : 1;
+  return status === "done" ? 0 : (status === "auth_error" ? 4 : 1);
 }
 
 function findRoutingBenchmarksDir(agentDir) {
@@ -839,6 +981,22 @@ function findRoutingBenchmarksDir(agentDir) {
 
 async function executeSubagentCalibrate(parsed, agentDir) {
   const { target, opts } = parsed;
+  const fleetHome = getFleetHome();
+  const auth = checkProviderAuth(target.provider, { fleetHome, forceRefresh: true });
+  if (!auth.ready) {
+    if (opts.json || opts.exportPr) {
+      process.stdout.write(`${JSON.stringify({
+        status: "auth_error",
+        provider: target.provider,
+        auth_status: auth.status,
+        error: auth.reason,
+      }, null, 2)}\n`);
+    } else {
+      console.error(`pi subagent calibrate: ${auth.reason}`);
+    }
+    return 4;
+  }
+
   const wasm = loadWasmCore(agentDir);
   const artifacts = loadRouterArtifacts(agentDir);
   if (!wasm || !artifacts.ok) {
@@ -898,7 +1056,7 @@ async function executeSubagentCalibrate(parsed, agentDir) {
 
   const calibratedArms = {};
   const runId = `cal-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-  const runDir = join(getFleetHome(), "runs", runId);
+  const runDir = join(fleetHome, "runs", runId);
   const scratchRoot = mkdtempSync(join(tmpdir(), "pi-router-cal-"));
   const calStartedAt = Date.now();
   const calMaxWallMs = opts.timeoutMs * Math.max(1, opts.maxProbes * opts.efforts.length);
@@ -927,7 +1085,7 @@ async function executeSubagentCalibrate(parsed, agentDir) {
           elapsedMs: Date.now() - calStartedAt,
           maxWallMs: calMaxWallMs,
           traceSigma: covTrace(curCov, curMean.length),
-          targetTrace: 1.2,
+          targetTrace: 0.65,
           remainingCandidates: remaining.length,
         });
         if (stop) break;
@@ -951,7 +1109,22 @@ async function executeSubagentCalibrate(parsed, agentDir) {
           runDir,
           agentDirOut: join(runDir, "agents", agentId),
           timeoutMs: opts.timeoutMs,
+          fleetHome,
         });
+        if (execRes.status === "auth_error") {
+          if (opts.json || opts.exportPr) {
+            process.stdout.write(`${JSON.stringify({
+              status: "auth_error",
+              provider: target.provider,
+              arm: armKey,
+              task: item.task.id,
+              error: execRes.error,
+            }, null, 2)}\n`);
+          } else {
+            console.error(`pi subagent calibrate: aborted due to provider auth error (${execRes.error})`);
+          }
+          return 4;
+        }
         const grade = gradeTaskWorkspace(item.task, taskDir, execRes.summary.result, tools);
         const outcome = classifyCalibrationOutcome(execRes.status, grade.pass);
         const cost = execRes.summary.costUsd;

@@ -7,6 +7,7 @@
 //   - Fails closed to static `agent/model-routing.json` if any artifact or WASM load fails
 //   - Never writes prompts, file contents, or brief hashes to `router-ledger.jsonl`
 
+const { spawnSync } = require("node:child_process");
 const {
 	appendFileSync,
 	existsSync,
@@ -21,6 +22,13 @@ const { randomBytes } = require("node:crypto");
 const { homedir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { extractRouterFeatures } = require("./pi-router-features.cjs");
+const {
+	AUTH_FAILED_TTL_MS,
+	AUTH_READY_TTL_MS,
+	isAuthErrorText,
+	isProviderHealthFresh,
+	parseAuthCheckJson,
+} = require("./pi-subagent-policy.cjs");
 const {
 	classifyTaskRisk,
 	evaluateDriftAction,
@@ -40,6 +48,7 @@ const EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
 
 let cachedWasmPath = null;
 let cachedWasmExports = null;
+const unmanagedAuthCache = new Map();
 
 function getAgentDir() {
 	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -290,8 +299,12 @@ function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder
 		if (!sib) continue;
 		const targetShift = shifts[thinking] || { delta: 0, varAdd: 0.35 };
 		const sibShift = shifts[sibEffort] || { delta: 0, varAdd: 0.2 };
-		const delta0 = (Number(targetShift.delta) || 0) - (Number(sibShift.delta) || 0);
-		const varAdd = Number(targetShift.varAdd) || 0.35;
+		const rawDelta = (Number(targetShift.delta) || 0) - (Number(sibShift.delta) || 0);
+		// Extrapolating upward to an uncalibrated higher thinking level must stay
+		// conservative on LCB: give a modest mean bump while inflating variance so
+		// uncalibrated xhigh/high siblings cannot out-LCB an empirically calibrated arm.
+		const delta0 = rawDelta > 0 ? rawDelta * 0.35 : rawDelta;
+		const varAdd = (Number(targetShift.varAdd) || 0.35) + Math.abs(rawDelta) * 1.2;
 
 		const cleanMean = sib.cleanMean.slice();
 		cleanMean[0] += delta0;
@@ -368,13 +381,110 @@ function collectAvoidPatterns(routing) {
 	return patterns;
 }
 
-function discoverLiveArms(store, armsMap, encoder, providerFilter) {
+function readProviderHealthMap(fleetHome = getFleetHome()) {
+	const healthPath = join(fleetHome, "provider-health.json");
+	const doc = readJsonChecked(healthPath, 256 * 1024);
+	if (!doc || typeof doc !== "object" || !doc.providers || typeof doc.providers !== "object") {
+		return {};
+	}
+	return doc.providers;
+}
+
+function recordProviderHealth(provider, status, reason = "", fleetHome = getFleetHome()) {
+	if (!provider || typeof provider !== "string") return;
+	const healthPath = join(fleetHome, "provider-health.json");
+	const existing = readProviderHealthMap(fleetHome);
+	existing[provider] = {
+		status,
+		checkedAt: Date.now(),
+		reason: String(reason || "").slice(0, 200),
+	};
+	try {
+		writeJsonAtomic(healthPath, { schemaVersion: 1, providers: existing });
+	} catch {
+		/* best-effort local health cache */
+	}
+}
+
+function getFreshUnhealthyProviders(fleetHome = getFleetHome(), nowMs = Date.now()) {
+	const map = readProviderHealthMap(fleetHome);
+	const unhealthy = new Set();
+	for (const [provider, entry] of Object.entries(map)) {
+		if (!isProviderHealthFresh(entry, nowMs, AUTH_READY_TTL_MS, AUTH_FAILED_TTL_MS)) continue;
+		if (entry.status !== "ready") unhealthy.add(provider);
+	}
+	return unhealthy;
+}
+
+function checkProviderAuth(provider, opts = {}) {
+	if (!provider || typeof provider !== "string") {
+		return { ready: true, cached: false, status: "unknown", reason: "" };
+	}
+	if (process.env.PI_SKIP_AUTH_CHECK === "1") {
+		return { ready: true, cached: false, status: "skipped", reason: "" };
+	}
+	const fleetHome = opts.fleetHome || getFleetHome();
+	const now = Date.now();
+	if (!opts.forceRefresh) {
+		const map = readProviderHealthMap(fleetHome);
+		const entry = map[provider];
+		if (isProviderHealthFresh(entry, now, AUTH_READY_TTL_MS, AUTH_FAILED_TTL_MS)) {
+			return {
+				ready: entry.status === "ready",
+				cached: true,
+				status: entry.status,
+				reason: entry.reason || "",
+			};
+		}
+		const unmanagedTs = unmanagedAuthCache.get(provider);
+		if (typeof unmanagedTs === "number" && now - unmanagedTs < AUTH_READY_TTL_MS) {
+			return { ready: true, cached: true, status: "unmanaged", reason: "" };
+		}
+	}
+	const wrapperPath = opts.wrapperPath || join(__dirname, "pi-wrapper.cjs");
+	if (!existsSync(wrapperPath)) {
+		return { ready: true, cached: false, status: "unknown", reason: "" };
+	}
+	const env = { ...process.env };
+	delete env.PI_WRAPPER_HOPS;
+	const r = spawnSync(
+		process.execPath,
+		[wrapperPath, "auth", "check", "--provider", provider, "--json"],
+		{ encoding: "utf8", timeout: 15_000, windowsHide: true, env },
+	);
+	const parsed = parseAuthCheckJson(r.stdout);
+	if (parsed.status === "ready") {
+		unmanagedAuthCache.delete(provider);
+		recordProviderHealth(provider, "ready", "", fleetHome);
+		return { ready: true, cached: false, status: "ready", reason: "" };
+	}
+	if (parsed.reason === "provider_not_found") {
+		unmanagedAuthCache.set(provider, now);
+		return { ready: true, cached: false, status: "unmanaged", reason: "" };
+	}
+	if (parsed.status === "not_ready" || parsed.status === "invalid") {
+		const detail = parsed.reason ? ` (${parsed.reason})` : "";
+		const reason = `Provider "${provider}" auth is ${parsed.status}${detail}; run "pi auth login ${provider}".`;
+		recordProviderHealth(provider, parsed.status, reason, fleetHome);
+		return { ready: false, cached: false, status: parsed.status, reason };
+	}
+	if (isAuthErrorText(`${r.stderr || ""}\n${r.stdout || ""}`)) {
+		const reason = `Provider "${provider}" auth check failed; run "pi auth login ${provider}".`;
+		recordProviderHealth(provider, "not_ready", reason, fleetHome);
+		return { ready: false, cached: false, status: "not_ready", reason };
+	}
+	// Unknown output (e.g. older Pi binary or test mock launcher): do not falsely block.
+	return { ready: true, cached: false, status: "unknown", reason: "" };
+}
+
+function discoverLiveArms(store, armsMap, encoder, providerFilter, unhealthyProviders = new Set()) {
 	const out = [];
 	const seen = new Set();
 
 	for (const [provider, provObj] of Object.entries(store || {})) {
 		if (providerFilter && provider !== providerFilter) continue;
 		const models = Array.isArray(provObj?.models) ? provObj.models : [];
+		const providerAvailable = !unhealthyProviders.has(provider);
 		for (const m of models) {
 			if (!m || typeof m.id !== "string") continue;
 			const isReasoning = Boolean(m.reasoning);
@@ -393,7 +503,7 @@ function discoverLiveArms(store, armsMap, encoder, providerFilter) {
 						provider,
 						model: m.id,
 						thinking,
-						available: true,
+						available: providerAvailable,
 						contextWindow: Number(m.contextWindow || 200_000),
 						supportsVision: Array.isArray(m.input) ? m.input.includes("image") : false,
 						supportsTools: m.compat?.supportsStrictTools !== false,
@@ -462,7 +572,12 @@ function routeTask(input) {
 
 	const { encoder, arms } = artifacts;
 	const store = input.modelsStore || readJsonChecked(join(agentDir, "models-store.json")) || {};
-	const liveArms = discoverLiveArms(store, arms, encoder, input.provider);
+	const fleetHome = input.fleetHome || getFleetHome();
+	const unhealthy = getFreshUnhealthyProviders(fleetHome);
+	if (Array.isArray(input.unhealthyProviders)) {
+		for (const p of input.unhealthyProviders) unhealthy.add(p);
+	}
+	const liveArms = discoverLiveArms(store, arms, encoder, input.provider, unhealthy);
 	if (liveArms.length === 0) {
 		return staticFallbackDecision(feat.taskContext, routing, input.provider, "no live models found in models-store.json");
 	}
@@ -898,4 +1013,8 @@ module.exports = {
 	shouldStopCalibration,
 	writeJsonAtomic,
 	formatRouteExplanation,
+	readProviderHealthMap,
+	recordProviderHealth,
+	getFreshUnhealthyProviders,
+	checkProviderAuth,
 };
