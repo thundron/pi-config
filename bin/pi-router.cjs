@@ -42,7 +42,7 @@ const {
 
 const MAX_LOCAL_ARMS_BYTES = 4 * 1024 * 1024;
 const MAX_LEDGER_LINE_BYTES = 16 * 1024;
-const DEFAULT_MIN_VAR = 0.02;
+const DEFAULT_MIN_VAR = 0.001;
 const DEFAULT_MAX_VAR = 4.0;
 const EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
 
@@ -311,11 +311,11 @@ function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder
 		const cleanCovUpper = sib.cleanCovUpper.slice();
 		const d1 = cleanMean.length;
 		// Effort primarily shifts scalar ability (index 0); add full varAdd to alpha
-		// and a small axis bump (0.02) so sibling uncertainty does not explode with ||phi||^2.
+		// and a small axis bump (0.004) so sibling uncertainty stays tight with ||phi||^2.
 		cleanCovUpper[0] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[0] + varAdd);
 		let idx = d1;
 		for (let r = 1; r < d1; r++) {
-			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] + 0.02);
+			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] + 0.004);
 			idx += d1 - r;
 		}
 		return {

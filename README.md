@@ -65,11 +65,11 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ### 2. `pi subagent` CLI & Bayesian IRT Router (`bin/pi-subagent*`, `bin/pi-router*`)
 
-Powered by [**CDEngine**](https://github.com/thundron/CDEngine) ([`thundron/cde-cortex-1`](https://huggingface.co/thundron/cde-cortex-1)) via the bundled 14.5 KB WebAssembly module (`agent/router-core.wasm`) and public-only `r2` weights:
+Powered by [**CDEngine**](https://github.com/thundron/CDEngine) ([`CDE-Cortex-1` on Hugging Face](https://huggingface.co/thundron/cde-cortex-1)) via the bundled 14.5 KB WebAssembly module (`agent/router-core.wasm`) and public-only weights trained on 6 benchmarks through Dec 2026:
 
 - `pi subagent run [--model auto|<provider/model>] [--role worker|explorer|awaiter] [--verify-cmd <cmd>] [--budget-usd <n>] [--max-turns <n>] [--max-error-streak <n>] [--worktree-root <dir>] [--json] "<instruction>"` — defaults to `--model auto`, running a guarded `pi -p --mode json` child (or verified two-stage cascade with `--verify-cmd`), automatic provider auth & content-policy failover, live runaway kill switches, ephemeral worktree cleanup, and telemetry.
 - `pi subagent route [--role ...] [--verify-cmd ...] [--explain] [--json] "<instruction>"` — dry-run inspection of 4-channel Context Digest features, posterior predictions, and decision rationale.
-- `pi subagent calibrate <provider/model> [--efforts "low,medium"] [--max-probes 12]` — runs adaptive D-optimal CAT probes against `benchmarks/routing/` and persists calibrated arm posteriors locally to `~/.pi/agent/router-arms.local.json` (never committed).
+- `pi subagent calibrate <provider/model> [--efforts "low,medium"] [--max-probes 12]` — runs 12 live calibration tasks against `benchmarks/routing/` and persists calibrated model profiles locally to `~/.pi/agent/router-arms.local.json` (never committed).
 - `pi subagent models [filter] [--json]` — lists authenticated models with costs and routing tiers.
 - **Passive online calibration & drift detection:** Verified runs (both `auto` and explicit `--model`) update local posteriors and track CUSUM drift automatically; unverified failures trigger symmetric quarantine so broken arms stop burning quota.
 - **Companion scripts:**
