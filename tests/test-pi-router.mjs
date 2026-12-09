@@ -611,7 +611,8 @@ try {
 		assert.equal(fbOut.status, "done");
 		assert.equal(fbOut.model, "gpt-6.2-sol", "safest fallback must pick highest-LCB arm");
 
-		// 8d. `pi subagent calibrate` runs bounded CAT probes against real benchmarks/routing/ and writes local arms
+		// 8d. `pi subagent calibrate` runs bounded CAT probes against real benchmarks/routing/,
+		//     persists raw probe rows, and `calibrate --refit` rebuilds local arms after an encoderId bump ($0)
 		const rCal = spawnSync(
 			process.execPath,
 			[wrapper, "subagent", "calibrate", "mock-lab/probe-model", "--efforts", "low", "--max-probes", "2", "--json"],
@@ -623,6 +624,62 @@ try {
 		assert.equal(calOut.arms["mock-lab/probe-model:low"].probes, 2);
 		const savedLocal = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"));
 		assert.ok(savedLocal.arms["mock-lab/probe-model:low"], "calibrated arm must be persisted locally");
+		const savedProbes = router.readCalibrationProbes(fleetDir);
+		assert.equal(savedProbes.length, 2, "raw calibration probe outcomes must be persisted for future --refit");
+
+		// Bump encoderId -> local arms become stale -> `calibrate --refit` rebuilds them in ms for $0
+		const savedLocalRaw = readFileSync(join(agentDir, "router-arms.local.json"), "utf8");
+		const bumpedEnc = { ...enc, encoderId: "test-encoder-v2" };
+		writeFileSync(join(agentDir, "router-encoder.json"), JSON.stringify(bumpedEnc, null, 2));
+		const rRefit = spawnSync(
+			process.execPath,
+			[wrapper, "subagent", "calibrate", "--refit", "--json"],
+			{ encoding: "utf8", env, windowsHide: true },
+		);
+		assert.equal(rRefit.status, 0, rRefit.stderr);
+		const refitOut = JSON.parse(rRefit.stdout);
+		assert.equal(refitOut.status, "refitted");
+		assert.equal(refitOut.encoder_id, "test-encoder-v2");
+		assert.equal(refitOut.arms_refitted, 1);
+		const refittedLocal = JSON.parse(readFileSync(join(agentDir, "router-arms.local.json"), "utf8"));
+		assert.equal(refittedLocal.encoderId, "test-encoder-v2");
+		assert.ok(refittedLocal.arms["mock-lab/probe-model:low"]);
+		// Restore original encoder + local arms for subsequent subtests
+		writeFileSync(join(agentDir, "router-encoder.json"), JSON.stringify(enc, null, 2));
+		writeFileSync(join(agentDir, "router-arms.local.json"), savedLocalRaw, "utf8");
+
+		// 8d-ii. Provider alias lookup (openai-codex/* -> openai/*) + explicit `-t low` routing + RE_SECURITY precision
+		const aliasArmsMap = {
+			"openai/gpt-6.1-sol:high": {
+				source: "public_benchmark",
+				verifiedCount: 202,
+				cleanMean: [1.5, ...new Array(16).fill(0)],
+				cleanCovUpper: diagUpper([0.04, ...new Array(16).fill(0.01)]),
+				silentMean: [0.2, ...new Array(8).fill(0)],
+				silentCovUpper: diagUpper([0.15, ...new Array(8).fill(0.03)]),
+			},
+		};
+		const aliasPost = router.resolveArmPosterior("openai-codex/gpt-6.1-sol:high", "openai-codex", "gpt-6.1-sol", "high", aliasArmsMap, enc);
+		assert.equal(aliasPost.source, "alias:openai");
+		assert.equal(aliasPost.cleanMean[0], 1.5);
+		const secFalsePos = extractRouterFeatures({ instruction: "Audit unit tests for lexer token escape handling", role: "worker", hasWorktree: true });
+		assert.equal(secFalsePos.taskContext.securitySignal, false, "routine audit/token/escape words must not trigger high_stakes securitySignal");
+		const secTruePos = extractRouterFeatures({ instruction: "Fix OAuth JWT credential verification and sandbox escape vulnerability", role: "worker", hasWorktree: true });
+		assert.equal(secTruePos.taskContext.securitySignal, true);
+		const routeLow = router.routeTask({
+			instruction: "Fix parser in src/parser.ts",
+			role: "worker",
+			thinking: "low",
+			verifyCmd: "npm test",
+			agentDir,
+			fleetHome: fleetDir,
+			routing: DEFAULT_MODEL_ROUTING,
+			modelsStore,
+		});
+		assert.ok(
+			(routeLow.selected || routeLow.safestFallback || "").endsWith(":low"),
+			`expected :low arm when thinking="low" requested, got selected=${routeLow.selected} fallback=${routeLow.safestFallback}`,
+		);
 
 		// 8e. Verified two-stage cascade: cheap Stage-1 fails --verify-cmd -> automatic escalation to Stage-2!
 		const cascAgentDir = join(root, "cascade-agent");

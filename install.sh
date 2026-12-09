@@ -249,6 +249,25 @@ link "$HOME/.pi/agent/execpolicy.example.json"            "agent/execpolicy.exam
 printf '\n[copies — pi rewrites these]\n'
 copy_synced "$HOME/.pi/agent/settings.json"               "agent/settings.json"
 
+if [ -f "$HOME/.pi/agent/router-arms.local.json" ] && [ -f "$HOME/.pi/agent/router-encoder.json" ] && command -v node >/dev/null 2>&1; then
+  stale_msg="$(node -e '
+    const fs = require("fs");
+    try {
+      const a = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).encoderId;
+      const b = JSON.parse(fs.readFileSync(process.argv[2], "utf8")).encoderId;
+      if (a && b && a !== b) console.log(a + " -> " + b);
+    } catch {}
+  ' "$HOME/.pi/agent/router-arms.local.json" "$HOME/.pi/agent/router-encoder.json" 2>/dev/null || true)"
+  if [ -n "$stale_msg" ]; then
+    if [ -f "$HOME/.pi/fleet/calibration-probes.jsonl" ]; then
+      printf '\n[router] encoder updated (%s); refitting router-arms.local.json from saved probes...\n' "$stale_msg"
+      node "$HOME/.local/bin/pi-wrapper.cjs" subagent calibrate --refit || true
+    else
+      printf '\nWARNING: router-arms.local.json is stale (%s). Recalibrate live models (`pi subagent calibrate <provider/model>`) or they will be ignored.\n' "$stale_msg" >&2
+    fi
+  fi
+fi
+
 printf '\ndone.\n'
 printf '\nNext: ensure $HOME/.local/bin is in your PATH ahead of the real pi binary.\n'
 printf '  WSL/Linux: export PATH="$HOME/.local/bin:$PATH"   (in ~/.bashrc or ~/.zshrc)\n'

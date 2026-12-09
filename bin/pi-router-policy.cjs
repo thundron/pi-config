@@ -18,6 +18,8 @@ const DRIFT_SURPRISE_PROB_MIN = 0.75;
 const DRIFT_CUSUM_THRESHOLD = 3.5;
 const SQRT_2PI = Math.sqrt(2 * Math.PI);
 const PROBIT_LOGIT_SCALE = 1.702;
+const EFFORT_RANK = { off: 0, minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 4 };
+const FALLBACK_MAX_EFFORT = { mechanical: 1, explore: 1, routine: 2, core: 3, high_stakes: 3 };
 
 const RISK_PROFILES = {
 	mechanical: {
@@ -208,7 +210,11 @@ function classifyTaskRisk(taskCtx) {
  */
 function evaluateArmEligibility(arm, score, taskCtx, risk, opts) {
 	const vetoes = [];
-	if (!arm.available || (opts.providerFilter && arm.provider !== opts.providerFilter)) {
+	if (
+		!arm.available ||
+		(opts.providerFilter && arm.provider !== opts.providerFilter) ||
+		(opts.thinkingFilter && arm.thinking !== opts.thinkingFilter)
+	) {
 		vetoes.push("VETO_UNAVAILABLE");
 	}
 	if (!opts.allowAvoid && matchesAvoidPattern(arm.model, opts.avoidPatterns)) {
@@ -285,6 +291,20 @@ function compareCandidateOrder(aKey, aVal, bKey, bVal) {
 	return aKey < bKey ? -1 : 1;
 }
 
+function fallbackTier(item, maxEffort) {
+	if (!item.baseEligible) return 0;
+	const rank = EFFORT_RANK[item.arm.thinking] ?? 2;
+	return rank <= maxEffort ? 2 : 1;
+}
+
+function isBetterFallback(cand, best, maxEffort) {
+	if (!best) return true;
+	const candTier = fallbackTier(cand, maxEffort);
+	const bestTier = fallbackTier(best, maxEffort);
+	if (candTier !== bestTier) return candTier > bestTier;
+	return compareCandidateOrder(cand.arm.key, cand.score.pCleanLcb, best.arm.key, best.score.pCleanLcb) < 0;
+}
+
 /**
  * Selects between `direct`, `cascade` (verified 2-stage with optional UCB discovery),
  * `recon_then_reroute` (Channel 4), or `abstain_or_split` (fail-closed negative space).
@@ -294,6 +314,7 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 	const lambdaCost = opts.lambdaCost;
 	const lambdaTimePerMin = opts.lambdaTimePerMin;
 	const verifierEscapeRate = opts.verifierEscapeRate;
+	const maxFallbackEffort = opts.thinkingFilter ? 4 : FALLBACK_MAX_EFFORT[risk.riskClass];
 
 	const evaluated = candidates.map((c) => {
 		const check = evaluateArmEligibility(c.arm, c.score, taskCtx, risk, opts);
@@ -305,10 +326,7 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 	let safestFallback = null;
 	for (let i = 0; i < evaluated.length; i++) {
 		const item = evaluated[i];
-		if (
-			item.arm.available &&
-			(!safestFallback || compareCandidateOrder(item.arm.key, item.score.pCleanLcb, safestFallback.arm.key, safestFallback.score.pCleanLcb) < 0)
-		) {
+		if (item.arm.available && isBetterFallback(item, safestFallback, maxFallbackEffort)) {
 			safestFallback = item;
 		}
 		if (

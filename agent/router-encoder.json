@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "packId": "coding-agent-v1",
-  "encoderId": "coding-agent-v1-public-2026-r3",
+  "encoderId": "coding-agent-v1-public-2026-r3.1",
   "provenance": "100% public benchmarks (SWE-bench, Terminal-Bench 2.0, Multi-SWE-bench, SWE-rebench 2026, Longtail-SWE Nov 2026, LHTB 2.0 Dec 2026); zero private or personal data",
   "axes": ["reasoning_depth", "systems_unsafe", "concurrency_state", "multi_file_coupling", "repo_nav_scale", "tool_discipline", "spec_ambiguity", "algo_math_gpu", "lang_rust_zig", "lang_c_cpp_asm", "lang_ts_js", "lang_python", "lang_go_shell", "lang_jvm", "verifier_weakness", "retry_hardness"],
   "dimensions": { "d": 16, "dSilent": 8, "structuredCount": 32, "hashBuckets": 2048 },
@@ -24,9 +24,9 @@
   },
   "silentFlaw": {
     "axisIndices": [0, 1, 2, 3, 5, 6, 7, 14],
-    "bias": -0.92785,
+    "bias": 0.24967,
     "kappaVerifier": 3,
-    "wAxis": [-0.2095,-0.09835,-0.05189,-0.38287,0.85126,-0.43904,-0.03874,0.35]
+    "wAxis": [-0.49841,-0.00474,-0.12133,-0.18013,1.01819,0.08376,0.32918,0.35]
   },
   "resourceBase": {
     "baseLogInTokens": 10.59663,
@@ -37,7 +37,7 @@
   "neutralPrior": {
     "cleanMean": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
     "cleanCovUpper": [1.5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0,0.004,0,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0,0.12,0,0,0,0,0,0,0.12,0,0,0,0,0,0.12,0,0,0,0,0.12,0,0,0,0.12,0,0,0.004,0,0.004],
-    "silentMean": [-0.35,0,0,0,0,0,0,0,0],
+    "silentMean": [0,0,0,0,0,0,0,0,0],
     "silentCovUpper": [0.85,0,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0,0.03,0,0,0,0,0,0,0.03,0,0,0,0,0,0.03,0,0,0,0,0.03,0,0,0,0.03,0,0,0.03,0,0.03],
     "effortShifts": {
       "off": { "delta": -0.35, "varAdd": 0.35 },

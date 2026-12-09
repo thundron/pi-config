@@ -45,6 +45,12 @@ const MAX_LEDGER_LINE_BYTES = 16 * 1024;
 const DEFAULT_MIN_VAR = 0.001;
 const DEFAULT_MAX_VAR = 4.0;
 const EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
+const PROVIDER_ALIASES = {
+	"openai-codex": ["openai"],
+	"google-gemini-cli": ["google"],
+	"google-antigravity": ["google"],
+};
+const ALIAS_HARNESS_VAR_ADD = 0.04;
 
 let cachedWasmPath = null;
 let cachedWasmExports = null;
@@ -138,7 +144,9 @@ function loadRouterArtifacts(agentDir = getAgentDir()) {
 		if (check.ok) {
 			Object.assign(mergedArms, localArms.arms);
 		} else {
-			process.stderr.write(`pi router: ignoring corrupt/stale router-arms.local.json (${check.reason})\n`);
+			process.stderr.write(
+				`pi router: ignoring corrupt/stale router-arms.local.json (${check.reason}; run "pi subagent calibrate --refit" or recalibrate live models)\n`,
+			);
 		}
 	}
 
@@ -274,60 +282,78 @@ function scoreVectorWasm(wasm, phi, difficulty, mean, covUpper, betaLcb, gammaUc
 	};
 }
 
+function addDiagVariance(covUpper, dim1, alphaAdd, axisAdd) {
+	const out = covUpper.slice();
+	out[0] = Math.min(DEFAULT_MAX_VAR, out[0] + alphaAdd);
+	let idx = dim1;
+	for (let r = 1; r < dim1; r++) {
+		out[idx] = Math.min(DEFAULT_MAX_VAR, out[idx] + axisAdd);
+		idx += dim1 - r;
+	}
+	return out;
+}
+
 function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder) {
-	const direct = armsMap[armKey];
-	if (direct) {
-		return {
-			source: direct.source || "calibrated",
-			verifiedCount: Number(direct.verifiedCount || 0),
-			cleanMean: direct.cleanMean,
-			cleanCovUpper: direct.cleanCovUpper,
-			silentMean: direct.silentMean,
-			silentCovUpper: direct.silentCovUpper,
-			resourceOffsets: direct.resourceOffsets || encoder.neutralPrior.resourceOffsets,
-			drift: direct.drift || { cusum: 0, lastVerifiedMs: Date.now() },
-		};
+	const providerCandidates = [provider, ...(PROVIDER_ALIASES[provider] || [])];
+
+	for (let pi = 0; pi < providerCandidates.length; pi++) {
+		const candProv = providerCandidates[pi];
+		const directKey = pi === 0 ? armKey : `${candProv}/${model}:${thinking}`;
+		const direct = armsMap[directKey];
+		if (direct) {
+			const cleanCovUpper = pi === 0
+				? direct.cleanCovUpper
+				: addDiagVariance(direct.cleanCovUpper, direct.cleanMean.length, ALIAS_HARNESS_VAR_ADD, 0.002);
+			return {
+				source: pi === 0 ? (direct.source || "calibrated") : `alias:${candProv}`,
+				verifiedCount: Number(direct.verifiedCount || 0),
+				cleanMean: direct.cleanMean,
+				cleanCovUpper,
+				silentMean: direct.silentMean,
+				silentCovUpper: direct.silentCovUpper,
+				resourceOffsets: direct.resourceOffsets || encoder.neutralPrior.resourceOffsets,
+				drift: direct.drift || { cusum: 0, lastVerifiedMs: Date.now() },
+			};
+		}
 	}
 
 	// Hierarchical sibling effort sharing: if another thinking level of the same
-	// provider/model is calibrated, inherit its posterior with effort shift + wider variance.
+	// provider (or canonical provider alias) / model is calibrated, inherit its
+	// posterior with effort shift + wider variance.
 	const shifts = encoder.neutralPrior.effortShifts || {};
-	for (const sibEffort of ["medium", "high", "low", "xhigh", "off"]) {
-		if (sibEffort === thinking) continue;
-		const sibKey = `${provider}/${model}:${sibEffort}`;
-		const sib = armsMap[sibKey];
-		if (!sib) continue;
-		const targetShift = shifts[thinking] || { delta: 0, varAdd: 0.35 };
-		const sibShift = shifts[sibEffort] || { delta: 0, varAdd: 0.2 };
-		const rawDelta = (Number(targetShift.delta) || 0) - (Number(sibShift.delta) || 0);
-		// Extrapolating upward to an uncalibrated higher thinking level must stay
-		// conservative on LCB: give a modest mean bump while inflating variance so
-		// uncalibrated xhigh/high siblings cannot out-LCB an empirically calibrated arm.
-		const delta0 = rawDelta > 0 ? rawDelta * 0.35 : rawDelta;
-		const varAdd = (Number(targetShift.varAdd) || 0.35) + Math.abs(rawDelta) * 1.2;
+	for (let pi = 0; pi < providerCandidates.length; pi++) {
+		const candProv = providerCandidates[pi];
+		const aliasExtra = pi === 0 ? 0 : ALIAS_HARNESS_VAR_ADD;
+		for (const sibEffort of ["medium", "high", "low", "xhigh", "off"]) {
+			if (sibEffort === thinking) continue;
+			const sibKey = `${candProv}/${model}:${sibEffort}`;
+			const sib = armsMap[sibKey];
+			if (!sib) continue;
+			const targetShift = shifts[thinking] || { delta: 0, varAdd: 0.35 };
+			const sibShift = shifts[sibEffort] || { delta: 0, varAdd: 0.2 };
+			const rawDelta = (Number(targetShift.delta) || 0) - (Number(sibShift.delta) || 0);
+			// Extrapolating upward to an uncalibrated higher thinking level must stay
+			// conservative on LCB: give a modest mean bump while inflating variance so
+			// uncalibrated xhigh/high siblings cannot out-LCB an empirically calibrated arm.
+			const delta0 = rawDelta > 0 ? rawDelta * 0.35 : rawDelta;
+			const varAdd = (Number(targetShift.varAdd) || 0.35) + Math.abs(rawDelta) * 1.2 + aliasExtra;
 
-		const cleanMean = sib.cleanMean.slice();
-		cleanMean[0] += delta0;
-		const cleanCovUpper = sib.cleanCovUpper.slice();
-		const d1 = cleanMean.length;
-		// Effort primarily shifts scalar ability (index 0); add full varAdd to alpha
-		// and a small axis bump (0.004) so sibling uncertainty stays tight with ||phi||^2.
-		cleanCovUpper[0] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[0] + varAdd);
-		let idx = d1;
-		for (let r = 1; r < d1; r++) {
-			cleanCovUpper[idx] = Math.min(DEFAULT_MAX_VAR, cleanCovUpper[idx] + 0.004);
-			idx += d1 - r;
+			const cleanMean = sib.cleanMean.slice();
+			cleanMean[0] += delta0;
+			// Effort primarily shifts scalar ability (index 0); add full varAdd to alpha
+			// and a small axis bump (0.004) so sibling uncertainty stays tight with ||phi||^2.
+			const cleanCovUpper = addDiagVariance(sib.cleanCovUpper, cleanMean.length, varAdd, 0.004);
+			return {
+				source: pi === 0 ? `sibling:${sibEffort}` : `alias:${candProv}:${sibEffort}`,
+				verifiedCount: Math.floor((Number(sib.verifiedCount || 0)) / 2),
+				cleanMean,
+				cleanCovUpper,
+				silentMean: sib.silentMean.slice(),
+				silentCovUpper: sib.silentCovUpper.slice(),
+				resourceOffsets: sib.resourceOffsets || encoder.neutralPrior.resourceOffsets,
+				drift: sib.drift || { cusum: 0, lastVerifiedMs: Date.now() },
+			};
 		}
-		return {
-			source: `sibling:${sibEffort}`,
-			verifiedCount: Math.floor((Number(sib.verifiedCount || 0)) / 2),
-			cleanMean,
-			cleanCovUpper,
-			silentMean: sib.silentMean.slice(),
-			silentCovUpper: sib.silentCovUpper.slice(),
-			resourceOffsets: sib.resourceOffsets || encoder.neutralPrior.resourceOffsets,
-			drift: sib.drift || { cusum: 0, lastVerifiedMs: Date.now() },
-		};
 	}
 
 	// Stage 1: neutral, price-blind, lab-blind prior!
@@ -773,6 +799,7 @@ function routeTask(input) {
 	const pd = encoder.policyDefaults || {};
 	const decision = selectRoutingAction(candidates, feat.taskContext, {
 		providerFilter: input.provider,
+		thinkingFilter: input.thinking || undefined,
 		allowAvoid: Boolean(input.allowAvoid),
 		avoidPatterns: collectAvoidPatterns(routing),
 		budgetUsd: input.budgetUsd,
@@ -1157,11 +1184,193 @@ function formatRouteExplanation(res, verbose = false) {
 	return `${lines.join("\n")}\n`;
 }
 
+function getCalibrationProbesPath(fleetHome = getFleetHome()) {
+	return join(fleetHome, "calibration-probes.jsonl");
+}
+
+function appendCalibrationProbe(fleetHome, record) {
+	try {
+		const probesPath = getCalibrationProbesPath(fleetHome);
+		mkdirSync(dirname(probesPath), { recursive: true });
+		const line = `${JSON.stringify({
+			ts: record.ts || new Date().toISOString(),
+			armKey: String(record.armKey || ""),
+			provider: String(record.provider || ""),
+			model: String(record.model || ""),
+			thinking: String(record.thinking || "medium"),
+			taskId: String(record.taskId || ""),
+			outcome: String(record.outcome || ""),
+			costUsd: Number(record.costUsd || 0),
+			wallMs: Number(record.wallMs || 0),
+		})}\n`;
+		if (Buffer.byteLength(line, "utf8") <= MAX_LEDGER_LINE_BYTES) {
+			appendFileSync(probesPath, line, "utf8");
+		}
+	} catch {
+		/* best-effort local probe persistence */
+	}
+}
+
+function readCalibrationProbes(fleetHome = getFleetHome()) {
+	const probesPath = getCalibrationProbesPath(fleetHome);
+	if (!existsSync(probesPath)) return [];
+	try {
+		const lines = readFileSync(probesPath, "utf8").split(/\r?\n/);
+		const out = [];
+		for (const raw of lines) {
+			const line = raw.trim();
+			if (!line) continue;
+			try {
+				const rec = JSON.parse(line);
+				if (rec && typeof rec.armKey === "string" && typeof rec.taskId === "string" && typeof rec.outcome === "string") {
+					out.push(rec);
+				}
+			} catch {
+				/* skip malformed line */
+			}
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Re-fits local arm posteriors in `router-arms.local.json` from persisted raw
+ * calibration probes (`~/.pi/fleet/calibration-probes.jsonl`) under the current
+ * encoder in milliseconds with $0 API cost.
+ */
+function refitLocalArmsFromProbes({ tasks, agentDir = getAgentDir(), fleetHome = getFleetHome() }) {
+	const wasm = loadWasmCore(agentDir);
+	const artifacts = loadRouterArtifacts(agentDir);
+	if (!wasm || !artifacts.ok) {
+		return { ok: false, reason: artifacts.ok ? "router-core.wasm unavailable" : artifacts.reason };
+	}
+	const probes = readCalibrationProbes(fleetHome);
+	if (probes.length === 0) {
+		return { ok: false, reason: `no saved calibration probes found at ${getCalibrationProbesPath(fleetHome)}` };
+	}
+
+	const { encoder, localArmsPath } = artifacts;
+	const openArmsPath = resolveFirstExisting([
+		process.env.PI_ROUTER_ARMS_FILE,
+		join(agentDir, "router-arms.json"),
+		join(__dirname, "..", "agent", "router-arms.json"),
+	]);
+	const openArmsDoc = readJsonChecked(openArmsPath);
+	const { d, dSilent } = encoder.dimensions;
+	const baseArms = openArmsDoc && validateArmsArtifact(openArmsDoc, encoder.encoderId, d, dSilent).ok
+		? openArmsDoc.arms
+		: {};
+
+	const encodedByTaskId = new Map();
+	for (const task of tasks || []) {
+		if (!task || typeof task.id !== "string") continue;
+		const feat = extractRouterFeatures({
+			instruction: task.instruction,
+			role: task.role,
+			verifyCmd: task.visibleCheck || "oracle",
+			cwd: null,
+		});
+		const enc = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
+		const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, enc.phi, 0.0);
+		encodedByTaskId.set(task.id, { phi: enc.phi, difficulty: enc.difficulty, sfPhi, sfDiff });
+	}
+
+	// Keep latest outcome per (armKey, taskId) so re-calibrations cleanly supersede older runs
+	const latestByArmTask = new Map();
+	for (const p of probes) {
+		if (!encodedByTaskId.has(p.taskId)) continue;
+		if (p.outcome !== "clean_pass" && p.outcome !== "honest_fail" && p.outcome !== "silent_flaw") continue;
+		let taskMap = latestByArmTask.get(p.armKey);
+		if (!taskMap) {
+			taskMap = new Map();
+			latestByArmTask.set(p.armKey, taskMap);
+		}
+		taskMap.set(p.taskId, p);
+	}
+	if (latestByArmTask.size === 0) {
+		return { ok: false, reason: "saved calibration probes did not match any current benchmark task IDs" };
+	}
+
+	const existingLocal = readJsonChecked(localArmsPath, MAX_LOCAL_ARMS_BYTES);
+	const localDoc =
+		existingLocal && existingLocal.schemaVersion === 1 && existingLocal.encoderId === encoder.encoderId && existingLocal.arms
+			? existingLocal
+			: { schemaVersion: 1, encoderId: encoder.encoderId, arms: {} };
+	const summary = {};
+	for (const [armKey, taskMap] of latestByArmTask.entries()) {
+		const parts = parseArmKey(armKey);
+		if (!parts) continue;
+		const prior = resolveArmPosterior(armKey, parts.provider, parts.model, parts.thinking, baseArms, encoder);
+		const cleanObs = [];
+		const silentObs = [];
+		let cleanPasses = 0;
+		let silentFlaws = 0;
+		let honestFails = 0;
+		let latestMs = 0;
+
+		for (const p of taskMap.values()) {
+			const encTask = encodedByTaskId.get(p.taskId);
+			const tsMs = Date.parse(p.ts);
+			if (Number.isFinite(tsMs) && tsMs > latestMs) latestMs = tsMs;
+			const isClean = p.outcome === "clean_pass";
+			cleanObs.push({ phi: encTask.phi, difficulty: encTask.difficulty, y: isClean ? 1.0 : 0.0 });
+			if (isClean) {
+				cleanPasses++;
+			} else {
+				const isSilent = p.outcome === "silent_flaw";
+				if (isSilent) silentFlaws++;
+				else honestFails++;
+				silentObs.push({ phi: encTask.sfPhi, difficulty: encTask.sfDiff, y: isSilent ? 1.0 : 0.0 });
+			}
+		}
+
+		const cFit = fitArmMapWasm(wasm, cleanObs, prior.cleanMean, prior.cleanCovUpper);
+		const sFit = silentObs.length > 0
+			? fitArmMapWasm(wasm, silentObs, prior.silentMean, prior.silentCovUpper)
+			: { mean: prior.silentMean.slice(), covUpper: prior.silentCovUpper.slice() };
+
+		localDoc.arms[armKey] = {
+			provider: parts.provider,
+			model: parts.model,
+			thinking: parts.thinking,
+			source: "calibrated",
+			verifiedCount: cleanObs.length,
+			updatedAt: new Date().toISOString(),
+			cleanMean: cFit.mean,
+			cleanCovUpper: cFit.covUpper,
+			silentMean: sFit.mean,
+			silentCovUpper: sFit.covUpper,
+			resourceOffsets: prior.resourceOffsets,
+			drift: { cusum: 0, lastVerifiedMs: latestMs || Date.now() },
+		};
+		summary[armKey] = {
+			probes: cleanObs.length,
+			clean_passes: cleanPasses,
+			silent_flaws: silentFlaws,
+			honest_fails: honestFails,
+			alpha_clean: Number(cFit.mean[0].toFixed(3)),
+			cov_trace: Number(covTrace(cFit.covUpper, cFit.mean.length).toFixed(3)),
+		};
+	}
+
+	writeJsonAtomic(localArmsPath, localDoc);
+	return {
+		ok: true,
+		encoderId: encoder.encoderId,
+		localArmsPath,
+		armsRefitted: Object.keys(localDoc.arms).length,
+		arms: summary,
+	};
+}
+
 module.exports = {
 	loadWasmCore,
 	loadRouterArtifacts,
 	encodeTaskWasm,
 	scoreVectorWasm,
+	computeSilentFlawInputs,
 	resolveArmPosterior,
 	buildPassiveRouteContext,
 	routeTask,
@@ -1177,4 +1386,8 @@ module.exports = {
 	recordProviderHealth,
 	getFreshUnhealthyProviders,
 	checkProviderAuth,
+	getCalibrationProbesPath,
+	appendCalibrationProbe,
+	readCalibrationProbes,
+	refitLocalArmsFromProbes,
 };

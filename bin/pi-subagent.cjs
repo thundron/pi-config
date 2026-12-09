@@ -36,8 +36,10 @@ const {
 } = require("./pi-subagent-policy.cjs");
 const { extractRouterFeatures } = require("./pi-router-features.cjs");
 const {
+  appendCalibrationProbe,
   buildPassiveRouteContext,
   checkProviderAuth,
+  computeSilentFlawInputs,
   covTrace,
   encodeTaskWasm,
   fitArmMapWasm,
@@ -47,6 +49,7 @@ const {
   parseArmKey,
   recordOutcomeAndUpdate,
   recordProviderHealth,
+  refitLocalArmsFromProbes,
   resolveArmPosterior,
   routeTask,
   selectNextCatProbeWasm,
@@ -565,6 +568,7 @@ async function executeSubagentRoute(parsed, agentDir, routing) {
     cwd: baseCwd,
     verifyCmd: opts.verifyCmd,
     provider: opts.provider,
+    thinking: opts.thinking,
     budgetUsd: opts.budgetUsd,
     maxWallMs: opts.maxWallMs,
     explore: opts.explore,
@@ -657,6 +661,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         hasWorktree: Boolean(opts.worktreeRoot),
         verifyCmd: opts.verifyCmd,
         provider: opts.provider,
+        thinking: opts.thinking,
         budgetUsd: opts.budgetUsd,
         maxWallMs: opts.maxWallMs,
         timeoutMs: opts.timeoutMs,
@@ -1153,6 +1158,43 @@ function findRoutingBenchmarksDir(agentDir) {
 async function executeSubagentCalibrate(parsed, agentDir) {
   const { target, opts } = parsed;
   const fleetHome = getFleetHome();
+
+  if (opts.refit) {
+    const benchDir = findRoutingBenchmarksDir(agentDir);
+    if (!benchDir) {
+      console.error("pi subagent calibrate --refit: benchmarks/routing/ suite not found.");
+      return 1;
+    }
+    const { ROUTING_TASKS } = await import(pathToFileURL(join(benchDir, "tasks.mjs")).href);
+    const refit = refitLocalArmsFromProbes({ tasks: ROUTING_TASKS, agentDir, fleetHome });
+    if (!refit.ok) {
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ status: "error", error: refit.reason }, null, 2)}\n`);
+      } else {
+        console.error(`pi subagent calibrate --refit: ${refit.reason}`);
+      }
+      return 1;
+    }
+    const payload = {
+      status: "refitted",
+      encoder_id: refit.encoderId,
+      local_arms_path: refit.localArmsPath,
+      arms_refitted: refit.armsRefitted,
+      arms: refit.arms,
+    };
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Refitted ${refit.armsRefitted} arm(s) for ${refit.encoderId} -> ${refit.localArmsPath} ($0.0000)\n`);
+      for (const [k, v] of Object.entries(refit.arms)) {
+        process.stdout.write(
+          `  ${k}: ${v.clean_passes}/${v.probes} clean, ${v.silent_flaws} silent_flaw, ${v.honest_fails} honest_fail, alpha=${v.alpha_clean}, tr(Cov)=${v.cov_trace}\n`,
+        );
+      }
+    }
+    return 0;
+  }
+
   const auth = checkProviderAuth(target.provider, { fleetHome, forceRefresh: true });
   if (!auth.ready) {
     if (opts.json || opts.exportPr) {
@@ -1212,11 +1254,7 @@ async function executeSubagentCalibrate(parsed, agentDir) {
       cwd: null,
     });
     const enc = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
-    const sfIndices = Array.isArray(encoder.silentFlaw?.axisIndices)
-      ? encoder.silentFlaw.axisIndices
-      : Array.from({ length: encoder.dimensions.dSilent }, (_, i) => i);
-    const sfPhi = sfIndices.map((idx) => enc.phi[idx] ?? 0);
-    const sfDiff = Number(encoder.silentFlaw?.bias ?? 0.8);
+    const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, enc.phi, 0.0);
     return { task, phi: enc.phi, difficulty: enc.difficulty, sfPhi, sfDiff };
   });
 
@@ -1320,6 +1358,16 @@ async function executeSubagentCalibrate(parsed, agentDir) {
           outcome,
           cost_usd: Number(cost.toFixed(6)),
           wall_ms: execRes.wallMs,
+        });
+        appendCalibrationProbe(fleetHome, {
+          armKey,
+          provider: target.provider,
+          model: target.model,
+          thinking: effort,
+          taskId: item.task.id,
+          outcome,
+          costUsd: cost,
+          wallMs: execRes.wallMs,
         });
         if (!opts.json) {
           process.stderr.write(

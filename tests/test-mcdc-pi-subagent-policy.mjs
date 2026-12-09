@@ -156,6 +156,7 @@ assert.equal(p.parseSubagentCliArgs(["route", "--role", "../bad", "hi"]).action,
 const routeFull = p.parseSubagentCliArgs([
 	"route",
 	"--provider", "openai-codex",
+	"--thinking", "low",
 	"--role", "worker",
 	"--cwd", ".",
 	"--verify-cmd", "npm test",
@@ -172,8 +173,11 @@ const routeFull = p.parseSubagentCliArgs([
 ]);
 assert.equal(routeFull.action, "route");
 assert.equal(routeFull.instruction, "-dashed brief");
+assert.equal(routeFull.opts.thinking, "low");
 assert.equal(routeFull.opts.explain, true);
 assert.equal(routeFull.opts.json, true);
+assert.equal(p.parseSubagentCliArgs(["route", "-t", "bad", "inspect"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["route", "-t"]).action, "error");
 const routePos = p.parseSubagentCliArgs(["route", "inspect", "foo.js"]);
 assert.equal(routePos.action, "route");
 assert.equal(routePos.instruction, "inspect foo.js");
@@ -215,8 +219,15 @@ assert.deepEqual(calFull.opts, {
 	budgetUsd: 1.25,
 	timeoutMs: 60000,
 	exportPr: true,
+	refit: false,
 	json: true,
 });
+
+const calRefit = p.parseSubagentCliArgs(["calibrate", "--refit", "--json"]);
+assert.equal(calRefit.action, "calibrate");
+assert.equal(calRefit.target, null);
+assert.equal(calRefit.opts.refit, true);
+assert.equal(calRefit.opts.json, true);
 
 // Valid run using --instruction-file and long flags
 const fileRun = p.parseSubagentCliArgs([

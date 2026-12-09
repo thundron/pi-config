@@ -228,6 +228,15 @@ function parseCommonRouteFlag(rest, i, opts) {
     opts.provider = taken.value;
     return { handled: true, nextIndex: taken.nextIndex };
   }
+  if (arg === "--thinking" || arg === "-t") {
+    const taken = takeFlagValue(rest, i, arg);
+    if (taken.error) return { error: taken.error };
+    if (!THINKING_LEVELS.has(taken.value)) {
+      return { error: `Invalid --thinking "${taken.value}". Valid: off, minimal, low, medium, high, xhigh, max` };
+    }
+    opts.thinking = taken.value;
+    return { handled: true, nextIndex: taken.nextIndex };
+  }
   if (arg === "--role" || arg === "-r") {
     const taken = takeFlagValue(rest, i, arg);
     if (taken.error) return { error: taken.error };
@@ -352,16 +361,6 @@ function parseRunSubcommand(rest) {
       i = taken.nextIndex;
       continue;
     }
-    if (arg === "--thinking" || arg === "-t") {
-      const taken = takeFlagValue(rest, i, arg);
-      if (taken.error) return { action: "error", message: taken.error };
-      if (!THINKING_LEVELS.has(taken.value)) {
-        return { action: "error", message: `Invalid --thinking "${taken.value}". Valid: off, minimal, low, medium, high, xhigh, max` };
-      }
-      opts.thinking = taken.value;
-      i = taken.nextIndex;
-      continue;
-    }
     if (arg === "--worktree-root") {
       const taken = takeFlagValue(rest, i, arg);
       if (taken.error) return { action: "error", message: taken.error };
@@ -440,6 +439,7 @@ function parseRunSubcommand(rest) {
 function parseRouteSubcommand(rest) {
   const opts = {
     provider: undefined,
+    thinking: undefined,
     role: undefined,
     cwd: undefined,
     verifyCmd: undefined,
@@ -490,6 +490,7 @@ function parseCalibrateSubcommand(rest) {
     budgetUsd: 3.0,
     timeoutMs: DEFAULT_CALIBRATE_TIMEOUT_MS,
     exportPr: false,
+    refit: false,
     json: false,
   };
   let targetRaw;
@@ -499,6 +500,10 @@ function parseCalibrateSubcommand(rest) {
     if (arg === "--help" || arg === "-h") return { action: "help" };
     if (arg === "--export-pr") {
       opts.exportPr = true;
+      continue;
+    }
+    if (arg === "--refit") {
+      opts.refit = true;
       continue;
     }
     if (arg === "--json") {
@@ -559,8 +564,15 @@ function parseCalibrateSubcommand(rest) {
     }
   }
 
+  if (opts.refit) {
+    return {
+      action: "calibrate",
+      target: null,
+      opts,
+    };
+  }
   if (!targetRaw) {
-    return { action: "error", message: "Missing target <provider/model> for calibrate." };
+    return { action: "error", message: "Missing target <provider/model> for calibrate (or pass --refit)." };
   }
   const slashIdx = targetRaw.indexOf("/");
   if (slashIdx <= 0 || slashIdx >= targetRaw.length - 1 || /\s/.test(targetRaw)) {
@@ -774,6 +786,7 @@ function formatSubagentHelp(routing) {
     "  pi subagent run [options] --instruction-file <path|->",
     "  pi subagent route [options] [--] <instruction>",
     "  pi subagent calibrate <provider/model> [--efforts low,medium,high] [--max-probes 12]",
+    "  pi subagent calibrate --refit [--json]",
     "  pi subagent models [filter] [--json]",
     "  pi subagent --help",
     "",

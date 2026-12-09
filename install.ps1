@@ -199,6 +199,27 @@ foreach ($pair in $links) { Install-LinkedFile $pair[0] $pair[1] }
 Write-Host "`n[copies - pi rewrites these]"
 Install-SettingsCopy "$PiHome\settings.json" "agent/settings.json"
 
+# Check local calibrated arms freshness after syncing router-encoder.json.
+$localArmsFile = Join-Path $PiHome "router-arms.local.json"
+$encFile = Join-Path $PiHome "router-encoder.json"
+if ((Test-Path -LiteralPath $localArmsFile) -and (Test-Path -LiteralPath $encFile)) {
+    try {
+        $localEnc = (Get-Content -LiteralPath $localArmsFile -Raw | ConvertFrom-Json).encoderId
+        $curEnc = (Get-Content -LiteralPath $encFile -Raw | ConvertFrom-Json).encoderId
+        if ($localEnc -and $curEnc -and $localEnc -ne $curEnc) {
+            $probesFile = Join-Path $HOME ".pi\fleet\calibration-probes.jsonl"
+            if (Test-Path -LiteralPath $probesFile) {
+                Write-Host "`n[router] encoder updated ($localEnc -> $curEnc); refitting router-arms.local.json from saved probes..."
+                & node (Join-Path $BinDir "pi-wrapper.cjs") subagent calibrate --refit
+            } else {
+                Write-Warning "STALE LOCAL ARMS: $localArmsFile has encoderId '$localEnc' but router-encoder.json is '$curEnc'. Recalibrate your live models (e.g. 'pi subagent calibrate <provider/model>') or they will be ignored."
+            }
+        }
+    } catch {
+        Write-Warning "Could not inspect $localArmsFile freshness: $($_.Exception.Message)"
+    }
+}
+
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $pathParts = @($userPath -split ";" | Where-Object { $_ })
 $withoutBin = @($pathParts | Where-Object { $_.TrimEnd("\") -ine $BinDir.TrimEnd("\") })

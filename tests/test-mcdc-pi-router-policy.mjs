@@ -199,6 +199,8 @@ assert.deepEqual(p.evaluateArmEligibility(baseArm, baseScore, baseTask, routineR
 assert.ok(p.evaluateArmEligibility({ ...baseArm, available: false }, baseScore, baseTask, routineRisk, baseOpts).vetoes.includes("VETO_UNAVAILABLE"));
 assert.ok(p.evaluateArmEligibility(baseArm, baseScore, baseTask, routineRisk, { ...baseOpts, providerFilter: "anthropic" }).vetoes.includes("VETO_UNAVAILABLE"));
 assert.equal(p.evaluateArmEligibility(baseArm, baseScore, baseTask, routineRisk, { ...baseOpts, providerFilter: "openai-codex" }).eligible, true);
+assert.ok(p.evaluateArmEligibility(baseArm, baseScore, baseTask, routineRisk, { ...baseOpts, thinkingFilter: "low" }).vetoes.includes("VETO_UNAVAILABLE"));
+assert.equal(p.evaluateArmEligibility(baseArm, baseScore, baseTask, routineRisk, { ...baseOpts, thinkingFilter: "medium" }).eligible, true);
 
 // Avoid policy (allowAvoid false vs true)
 assert.ok(p.evaluateArmEligibility({ ...baseArm, model: "gpt-5.6-sol" }, baseScore, baseTask, routineRisk, baseOpts).vetoes.includes("VETO_AVOID_POLICY"));
@@ -275,6 +277,30 @@ assert.equal(abstainRes.safestFallback, "c/arm:med");
 // Tie-break on safestFallback (a/arm < b/arm, tested in both orders)
 assert.equal(p.selectRoutingAction([weakB, weakA], baseTask, baseOpts).safestFallback, "a/arm:med");
 assert.equal(p.selectRoutingAction([weakA, weakB], baseTask, baseOpts).safestFallback, "a/arm:med");
+
+// Risk-capped & baseEligible safestFallback: explore caps fallback thinking at <= low (beats high even with lower LCB),
+// baseEligible beats avoid-vetoed arms, unknown thinking falls back to medium rank (2), and thinkingFilter overrides ceiling.
+const exploreTask = { ...baseTask, actionMode: "read_only" };
+const weakHigh = { arm: { ...baseArm, key: "z/opus:high", thinking: "high" }, score: { ...baseScore, pCleanLcb: 0.50 } };
+const weakLow = { arm: { ...baseArm, key: "b/fast:low", thinking: "low" }, score: { ...baseScore, pCleanLcb: 0.42 } };
+const weakUnknownEffort = { arm: { ...baseArm, key: "c/custom:weird", thinking: "weird" }, score: { ...baseScore, pCleanLcb: 0.48 } };
+const avoidStrong = { arm: { ...baseArm, key: "a/avoid:low", model: "gpt-5.6-old", thinking: "low" }, score: { ...baseScore, pCleanLcb: 0.54 } };
+assert.equal(
+	p.selectRoutingAction([avoidStrong, weakHigh, weakLow], exploreTask, baseOpts).safestFallback,
+	"b/fast:low",
+);
+assert.equal(
+	p.selectRoutingAction([weakLow, weakHigh, avoidStrong], exploreTask, baseOpts).safestFallback,
+	"b/fast:low",
+);
+assert.equal(
+	p.selectRoutingAction([weakHigh, weakUnknownEffort], baseTask, baseOpts).safestFallback,
+	"c/custom:weird",
+);
+assert.equal(
+	p.selectRoutingAction([weakHigh, weakLow], exploreTask, { ...baseOpts, thinkingFilter: "high" }).safestFallback,
+	"z/opus:high",
+);
 
 // 7d. Direct selection + tie-break + worse utility skipped
 const goodB = { arm: { ...baseArm, key: "b/good:med" }, score: { ...baseScore, estCostUsd: 0.4 } };
