@@ -262,6 +262,8 @@ interface SpawnArgs {
 	 * removed by default as soon as a clean child exits; their branch/commit remains.
 	 */
 	retain_worktree?: boolean;
+	/** If true, guardian execpolicy blocks `git commit` inside the child. */
+	no_commit?: boolean;
 	/** Parent SHA / branch to base the worktree on. Defaults to HEAD. */
 	parent_ref?: string;
 	/** Model to use (overrides parent's default). */
@@ -308,6 +310,7 @@ interface AgentRecord {
 	cwd: string;
 	worktree?: string;
 	retainWorktree?: boolean;
+	noCommit?: boolean;
 	worktreeCleanedAt?: number;
 	worktreeCleanupError?: string;
 	model?: string;
@@ -684,6 +687,12 @@ const SpawnParams = Type.Object({
 				"Exceptional opt-out from automatic terminal worktree cleanup. Defaults to false; use only for an explicitly long-lived worktree.",
 		}),
 	),
+	no_commit: Type.Optional(
+		Type.Boolean({
+			description:
+				"If true, guardian execpolicy blocks `git commit` inside the sub-agent so edits stay uncommitted in the worktree.",
+		}),
+	),
 	parent_ref: Type.Optional(
 		Type.String({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
@@ -1041,6 +1050,7 @@ export default function (pi: ExtensionAPI) {
 			cwd,
 			worktree,
 			retainWorktree: args.retain_worktree ?? false,
+			noCommit: args.no_commit ?? false,
 			model,
 			thinking,
 			provider,
@@ -1110,10 +1120,12 @@ export default function (pi: ExtensionAPI) {
 					// Strip PI_GUARDIAN_LOADED so the child's guardian.ts isn't disabled.
 					const {
 						PI_GUARDIAN_LOADED: _drop,
+						PI_GUARDIAN_NO_COMMIT: _dropNoCommit,
 						PI_WRAPPER_HOPS: _hops,
 						...inheritedEnv
 					} = process.env;
 					void _drop;
+					void _dropNoCommit;
 					void _hops;
 					const invocation = childPiInvocation(argv);
 					const child = spawnProc(invocation.command, invocation.args, {
@@ -1130,6 +1142,7 @@ export default function (pi: ExtensionAPI) {
 							PI_GUARDIAN_RUN_DIR: runDir(rid),
 							PI_GUARDIAN_AGENT_DIR: ad,
 							...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
+							...(record.noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
 							// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
 							// Python supervisor.
 							PI_FLEET_RUN_ID: rid,

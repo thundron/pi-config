@@ -311,6 +311,7 @@ function parseRunSubcommand(rest) {
     worktreeRoot: undefined,
     parentRef: undefined,
     retainWorktree: false,
+    noCommit: false,
     id: undefined,
     timeoutMs: undefined,
     maxTurns: undefined,
@@ -336,6 +337,10 @@ function parseRunSubcommand(rest) {
     if (arg === "--help" || arg === "-h") return { action: "help" };
     if (arg === "--retain-worktree") {
       opts.retainWorktree = true;
+      continue;
+    }
+    if (arg === "--no-commit") {
+      opts.noCommit = true;
       continue;
     }
     if (arg === "--fallback-on-abstain") {
@@ -799,6 +804,7 @@ function formatSubagentHelp(routing) {
     "      --worktree-root <dir>   Create an ephemeral git worktree under <dir> (cleaned if committed/clean)",
     "      --parent-ref <ref>      Git ref to branch worktree from (default: HEAD)",
     "      --retain-worktree       Keep worktree after exit",
+    "      --no-commit             Forbid git commit inside the subagent via guardian execpolicy",
     "      --id <label>            Human-readable agent label",
     "      --timeout-ms <ms>       Hard timeout in milliseconds (1000..86400000)",
     "      --max-turns <n>         Live runaway turn cap (1..500)",

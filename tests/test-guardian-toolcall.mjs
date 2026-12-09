@@ -273,12 +273,55 @@ const insideCases = [
 	["forbid git push inside subagent", "git push origin main", true],
 	["forbid --ignore-other-worktrees", "git reset --ignore-other-worktrees foo", true],
 	["allow git status inside subagent", "git status", false],
+	["allow git commit inside subagent without --no-commit", "git commit -m \"wip\"", false],
 	// global rules still apply
 	["forbid rm -rf / inside subagent", "rm -rf /", true],
 ];
 for (const [label, cmd, expected] of insideCases) {
 	if (await tryCmdIn(label, cmd, expected)) pass++;
 	else fail++;
+}
+
+// Verify subagent headless prompt hygiene (no hardcoded "Commit when done.", Windows Git Bash hint)
+{
+	const evPrompt = { systemPrompt: "BASE", systemPromptOptions: { sections: {} } };
+	const resPrompt = await handlers2.before_agent_start(evPrompt, {});
+	const sp = String(resPrompt?.systemPrompt ?? "");
+	const okHeadless = sp.includes("running headlessly") && !sp.includes("Commit when done.");
+	const okWinHint = process.platform !== "win32" || sp.includes("Git Bash");
+	console.log(`  ${okHeadless ? "✓" : "✗"} subagent system prompt is headless & omits "Commit when done."`);
+	console.log(`  ${okWinHint ? "✓" : "✗"} subagent system prompt includes Git Bash hint on win32`);
+	if (okHeadless) pass++; else fail++;
+	if (okWinHint) pass++; else fail++;
+}
+
+console.log("\n=== inside-subagent with PI_GUARDIAN_NO_COMMIT=1 ===");
+process.env.PI_GUARDIAN_NO_COMMIT = "1";
+delete globalThis.__pi_guardian_loaded__;
+const handlers3 = {};
+const mockPi3 = {
+	on: (name, fn) => { handlers3[name] = fn; },
+	registerCommand: () => {},
+	setActiveTools: () => {},
+	sendUserMessage: () => {},
+	sendMessage: () => {},
+};
+const modNoCommit = await import(`${GUARDIAN_PATH}?subagent=1&nocommit=1`);
+modNoCommit.default(mockPi3);
+{
+	const rCommit = await handlers3.tool_call({ toolName: "bash", toolCallId: "t3", input: { command: 'git commit -m "wip"' } }, {});
+	const okBlocked = Boolean(rCommit && rCommit.block === true);
+	const rStatus = await handlers3.tool_call({ toolName: "bash", toolCallId: "t4", input: { command: "git status" } }, {});
+	const okStatus = !Boolean(rStatus && rStatus.block === true);
+	const evNc = { systemPrompt: "BASE", systemPromptOptions: { sections: {} } };
+	const resNc = await handlers3.before_agent_start(evNc, {});
+	const okNcPrompt = String(resNc?.systemPrompt ?? "").includes("Do NOT run `git commit`");
+	console.log(`  ${okBlocked ? "✓" : "✗"} forbid git commit when PI_GUARDIAN_NO_COMMIT=1`);
+	console.log(`  ${okStatus ? "✓" : "✗"} allow git status when PI_GUARDIAN_NO_COMMIT=1`);
+	console.log(`  ${okNcPrompt ? "✓" : "✗"} system prompt forbids git commit when PI_GUARDIAN_NO_COMMIT=1`);
+	if (okBlocked) pass++; else fail++;
+	if (okStatus) pass++; else fail++;
+	if (okNcPrompt) pass++; else fail++;
 }
 
 console.log(`\n=== summary: ${pass} passed, ${fail} failed ===`);

@@ -113,6 +113,7 @@ const fullRun = p.parseSubagentCliArgs([
 	"--worktree-root", "../wt",
 	"--parent-ref", "main",
 	"--retain-worktree",
+	"--no-commit",
 	"--fallback-on-abstain",
 	"--verify-cmd", "npm test",
 	"--budget-usd", "1.5",
@@ -132,6 +133,7 @@ const fullRun = p.parseSubagentCliArgs([
 assert.equal(fullRun.action, "run");
 assert.equal(fullRun.instruction, "-dash-prompt second");
 assert.equal(fullRun.opts.retainWorktree, true);
+assert.equal(fullRun.opts.noCommit, true);
 assert.equal(fullRun.opts.fallbackOnAbstain, true);
 assert.equal(fullRun.opts.verifyCmd, "npm test");
 assert.equal(fullRun.opts.budgetUsd, 1.5);

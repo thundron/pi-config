@@ -116,6 +116,7 @@ const AGENT_ID = envVar("PI_GUARDIAN_AGENT_ID", "PI_FLEET_AGENT_ID");
 const RUN_DIR = envVar("PI_GUARDIAN_RUN_DIR", "PI_FLEET_STATE_DIR");
 const AGENT_DIR = envVar("PI_GUARDIAN_AGENT_DIR", "PI_FLEET_AGENT_DIR");
 const ROLE_NAME = envVar("PI_GUARDIAN_ROLE");
+const NO_COMMIT = envVar("PI_GUARDIAN_NO_COMMIT") === "1";
 const IN_SUBAGENT = Boolean(RUN_ID && AGENT_ID && AGENT_DIR);
 
 const BANNED_PHRASES: string[] = (() => {
@@ -301,6 +302,12 @@ function execPolicyPath(): string {
 	return join(piHome, "execpolicy.json");
 }
 
+const NO_COMMIT_RULE: ExecPolicyRule = {
+	pattern: ["git", "commit"],
+	decision: "forbidden",
+	justification: "git commit is banned in this sub-agent (--no-commit); leave edits uncommitted in the worktree",
+};
+
 function loadExecPolicy(): ExecPolicyRule[] {
 	const path = execPolicyPath();
 	let userRules: ExecPolicyRule[] = [];
@@ -316,7 +323,8 @@ function loadExecPolicy(): ExecPolicyRule[] {
 	}
 	// User rules layered on top of defaults — user can shadow / override by
 	// matching the same prefix earlier in the merged list.
-	return [...userRules, ...DEFAULT_EXECPOLICY];
+	const dynamicRules = IN_SUBAGENT && NO_COMMIT ? [NO_COMMIT_RULE] : [];
+	return [...userRules, ...dynamicRules, ...DEFAULT_EXECPOLICY];
 }
 
 /**
@@ -663,10 +671,20 @@ export default function guardian(pi: ExtensionAPI): void {
 		}
 		lines.push(`</guardian>`);
 		lines.push("");
-		lines.push("You are a dispatched sub-agent. Stay within scope. If your dispatch");
-		lines.push("brief requires a workaround (missing primitive, per-iteration wrap of what");
-		lines.push("should be one cfg axis, reaching into private namespaces) STOP and report");
-		lines.push("via /halt rather than shipping the workaround. Commit when done.");
+		lines.push("You are a dispatched sub-agent running headlessly (no interactive user).");
+		lines.push("Stay within your owned scope and execute end-to-end: never pause to ask");
+		lines.push("confirmation for in-scope helper primitives or intermediate steps clearly");
+		lines.push("needed to complete the brief. Only STOP and report via /halt if the brief");
+		lines.push("cannot be solved soundly without an out-of-scope architectural workaround");
+		lines.push("(e.g. reaching into private/unowned namespaces or shipping an unsound hack).");
+		if (NO_COMMIT) {
+			lines.push("Do NOT run `git commit` — leave all edits uncommitted in the worktree.");
+		} else {
+			lines.push("Follow the brief's git commit instructions; if unspecified, leave edits uncommitted in the worktree.");
+		}
+		if (process.platform === "win32") {
+			lines.push("Shell environment: the bash tool runs Git Bash (use POSIX `VAR=val cmd` syntax, never PowerShell `$env:`).");
+		}
 
 		// Agent-role developer instructions (codex's apply_role_to_config analog).
 		// Layered AFTER the identity block so role-specific instructions land

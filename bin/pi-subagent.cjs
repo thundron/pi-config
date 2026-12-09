@@ -297,6 +297,7 @@ async function runSingleChildInvocation({
   budgetUsd,
   maxTurns,
   maxErrorStreak,
+  noCommit,
   fleetHome,
 }) {
   mkdirSync(agentDirOut, { recursive: true });
@@ -327,10 +328,12 @@ async function runSingleChildInvocation({
 
   const {
     PI_GUARDIAN_LOADED: _dropLoaded,
+    PI_GUARDIAN_NO_COMMIT: _dropNoCommit,
     PI_WRAPPER_HOPS: _dropHops,
     ...inheritedEnv
   } = process.env;
   void _dropLoaded;
+  void _dropNoCommit;
   void _dropHops;
 
   const wrapperPath = join(__dirname, "pi-wrapper.cjs");
@@ -351,6 +354,7 @@ async function runSingleChildInvocation({
       PI_GUARDIAN_RUN_DIR: runDir,
       PI_GUARDIAN_AGENT_DIR: agentDirOut,
       ...(role ? { PI_GUARDIAN_ROLE: role } : {}),
+      ...(noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
       PI_FLEET_RUN_ID: runId,
       PI_FLEET_AGENT_ID: agentId,
       PI_FLEET_STATE_DIR: runDir,
@@ -788,6 +792,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     budgetUsd: opts.budgetUsd,
     maxTurns: opts.maxTurns,
     maxErrorStreak: opts.maxErrorStreak,
+    noCommit: opts.noCommit,
     fleetHome,
   });
 
@@ -908,6 +913,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         budgetUsd: remainingBudgetUsd,
         maxTurns: opts.maxTurns,
         maxErrorStreak: opts.maxErrorStreak,
+        noCommit: opts.noCommit,
         fleetHome,
       });
       verifyRes = null;
@@ -1026,6 +1032,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         budgetUsd: remainingBudgetUsd,
         maxTurns: opts.maxTurns,
         maxErrorStreak: opts.maxErrorStreak,
+        noCommit: opts.noCommit,
         fleetHome,
       });
       verifyRes = null;
