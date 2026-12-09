@@ -264,6 +264,8 @@ interface SpawnArgs {
 	retain_worktree?: boolean;
 	/** If true, guardian execpolicy blocks `git commit` inside the child. */
 	no_commit?: boolean;
+	/** Optional file/dir/glob write-ownership allowlist enforced by guardian on edit/write tools. */
+	allow_write?: string[];
 	/** Parent SHA / branch to base the worktree on. Defaults to HEAD. */
 	parent_ref?: string;
 	/** Model to use (overrides parent's default). */
@@ -311,6 +313,7 @@ interface AgentRecord {
 	worktree?: string;
 	retainWorktree?: boolean;
 	noCommit?: boolean;
+	allowWrite?: string[];
 	worktreeCleanedAt?: number;
 	worktreeCleanupError?: string;
 	model?: string;
@@ -693,6 +696,12 @@ const SpawnParams = Type.Object({
 				"If true, guardian execpolicy blocks `git commit` inside the sub-agent so edits stay uncommitted in the worktree.",
 		}),
 	),
+	allow_write: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Optional list of owned file paths, directory prefixes, or globs. When set, guardian blocks edit/write tools targeting files outside this boundary while keeping reads unrestricted.",
+		}),
+	),
 	parent_ref: Type.Optional(
 		Type.String({
 			description: "Git ref to base the worktree on. Defaults to HEAD.",
@@ -958,6 +967,14 @@ export default function (pi: ExtensionAPI) {
 		) {
 			throw new Error("budget_usd must be a number between 0.001 and 1000");
 		}
+		let normalizedAllowWrite: string[] | undefined;
+		if (args.allow_write !== undefined) {
+			if (!Array.isArray(args.allow_write) || args.allow_write.some((p) => typeof p !== "string" || !p.trim())) {
+				throw new Error("allow_write must be an array of non-empty path strings");
+			}
+			const trimmed = args.allow_write.map((p) => p.trim());
+			if (trimmed.length > 0) normalizedAllowWrite = trimmed;
+		}
 		if (typeof args.model !== "string" || !args.model.trim()) throw new Error("Choose a model explicitly before spawning a subagent");
 		for (const arg of args.extra_args ?? []) {
 			if (/^--(?:model|models|provider)(?:=|$)/.test(arg)) throw new Error("Choose the worker model through model and provider, not extra_args");
@@ -1051,6 +1068,7 @@ export default function (pi: ExtensionAPI) {
 			worktree,
 			retainWorktree: args.retain_worktree ?? false,
 			noCommit: args.no_commit ?? false,
+			allowWrite: normalizedAllowWrite,
 			model,
 			thinking,
 			provider,
@@ -1121,11 +1139,15 @@ export default function (pi: ExtensionAPI) {
 					const {
 						PI_GUARDIAN_LOADED: _drop,
 						PI_GUARDIAN_NO_COMMIT: _dropNoCommit,
+						PI_GUARDIAN_MAX_TURNS: _dropMaxTurns,
+						PI_GUARDIAN_ALLOW_WRITE: _dropAllowWrite,
 						PI_WRAPPER_HOPS: _hops,
 						...inheritedEnv
 					} = process.env;
 					void _drop;
 					void _dropNoCommit;
+					void _dropMaxTurns;
+					void _dropAllowWrite;
 					void _hops;
 					const invocation = childPiInvocation(argv);
 					const child = spawnProc(invocation.command, invocation.args, {
@@ -1143,6 +1165,8 @@ export default function (pi: ExtensionAPI) {
 							PI_GUARDIAN_AGENT_DIR: ad,
 							...(record.role ? { PI_GUARDIAN_ROLE: record.role } : {}),
 							...(record.noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
+							...(limits.maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(limits.maxTurns) } : {}),
+							...(record.allowWrite?.length ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(record.allowWrite) } : {}),
 							// legacy PI_FLEET_* aliases for back-compat with pi-fleet's
 							// Python supervisor.
 							PI_FLEET_RUN_ID: rid,

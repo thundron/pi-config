@@ -1,3 +1,5 @@
+import { posix, win32 } from "node:path";
+
 export const SUBAGENT_THINKING_LEVELS = [
 	"off",
 	"minimal",
@@ -228,4 +230,60 @@ export function isEventLogSettled(state: unknown, lastWriteMs: number, nowMs: nu
 	const { status, endedAt } = (state ?? {}) as { status?: unknown; endedAt?: unknown };
 	const ended = typeof endedAt === "number" && typeof status === "string" && TERMINAL_AGENT_STATUSES.has(status);
 	return nowMs - lastWriteMs >= (ended ? EVENT_LOG_QUIET_MS : MAX_SUBAGENT_TIMEOUT_MS);
+}
+
+function normalizeComparePath(absPath: string, isWin32: boolean): string {
+	const slashed = absPath.replaceAll("\\", "/").replace(/\/+$/, "");
+	return isWin32 ? slashed.toLowerCase() : slashed;
+}
+
+function globToRegExp(pattern: string, isWin32: boolean): RegExp {
+	const escaped = pattern
+		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+		.replace(/\*\*\//g, "\0")
+		.replace(/\*\*/g, "\x01")
+		.replace(/\*/g, "[^/]*")
+		.replace(/\0/g, "(?:.+/)?")
+		.replace(/\x01/g, ".*");
+	return new RegExp(`^${escaped}$`, isWin32 ? "i" : "");
+}
+
+/**
+ * Enforce an optional file-ownership write boundary for edit/write tool calls.
+ * Supports exact file paths, directory prefixes, and `*` / `**` globs resolved
+ * against the subagent's working directory. Relative rules never match outside cwd.
+ */
+export function isWritePathAllowed(
+	targetPath: string,
+	cwd: string,
+	allowedEntries: readonly string[],
+	isWin32: boolean,
+): boolean {
+	const trimmedTarget = targetPath.trim();
+	if (!trimmedTarget) return false;
+	const pathImpl = isWin32 ? win32 : posix;
+	const absCwd = pathImpl.resolve(cwd);
+	const absTarget = pathImpl.resolve(absCwd, trimmedTarget);
+	const normTarget = normalizeComparePath(absTarget, isWin32);
+	const relRaw = pathImpl.relative(absCwd, absTarget).replaceAll("\\", "/");
+	const insideCwd = relRaw !== ".." && !relRaw.startsWith("../") && !pathImpl.isAbsolute(relRaw);
+
+	let hasRules = false;
+	for (const rawEntry of allowedEntries) {
+		const entry = rawEntry.trim();
+		if (!entry) continue;
+		hasRules = true;
+		const normalizedEntry = entry.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+		if (normalizedEntry.includes("*")) {
+			if (pathImpl.isAbsolute(entry)) {
+				if (globToRegExp(normalizeComparePath(entry, isWin32), isWin32).test(normTarget)) return true;
+			} else if (insideCwd && globToRegExp(normalizedEntry, isWin32).test(relRaw)) {
+				return true;
+			}
+			continue;
+		}
+		const normAllowed = normalizeComparePath(pathImpl.resolve(absCwd, entry), isWin32);
+		if (normTarget === normAllowed || normTarget.startsWith(`${normAllowed}/`)) return true;
+	}
+	return !hasRules;
 }

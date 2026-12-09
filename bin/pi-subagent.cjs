@@ -282,6 +282,71 @@ function runVerifyCommand(verifyCmd, cwd, timeoutMs = 120_000) {
   });
 }
 
+function extractToolDetail(args) {
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.path === "string" && args.path.trim()) {
+    return args.path.trim().slice(0, 100);
+  }
+  if (typeof args.command === "string" && args.command.trim()) {
+    const compact = args.command.replace(/\s+/g, " ").trim();
+    return compact.length > 80 ? `${compact.slice(0, 77)}...` : compact;
+  }
+  if (typeof args.pattern === "string" && args.pattern.trim()) {
+    return args.pattern.trim().slice(0, 60);
+  }
+  return "";
+}
+
+function createProgressEmitter({ streamJson, quiet }) {
+  const writeStderr = !quiet && !streamJson;
+  return (ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (streamJson) {
+      process.stdout.write(`${JSON.stringify({ ...ev, ts: Date.now() })}\n`);
+      return;
+    }
+    if (!writeStderr) return;
+    const tag = ev.id ? `[pi subagent ${ev.id}]` : "[pi subagent]";
+    if (ev.type === "start") {
+      const parts = [
+        `start`,
+        `model=${ev.model}`,
+        ev.role ? `role=${ev.role}` : "",
+        ev.max_turns ? `max_turns=${ev.max_turns}` : "",
+        Array.isArray(ev.allow_write) && ev.allow_write.length > 0
+          ? `allow_write=${ev.allow_write.join(",")}`
+          : "",
+        ev.worktree ? `worktree=${ev.worktree}` : "",
+        ev.events_path ? `events=${ev.events_path}` : "",
+      ].filter(Boolean);
+      process.stderr.write(`${tag} ${parts.join(" ")}\n`);
+    } else if (ev.type === "tool_start") {
+      process.stderr.write(
+        `${tag} tool #${ev.tool_calls} ${ev.tool}${ev.detail ? ` ${ev.detail}` : ""}\n`,
+      );
+    } else if (ev.type === "tool_end" && ev.is_error) {
+      process.stderr.write(
+        `${tag} tool_error ${ev.tool}${ev.error_streak ? ` (streak=${ev.error_streak})` : ""}\n`,
+      );
+    } else if (ev.type === "turn") {
+      const turnLabel = ev.max_turns ? `${ev.turn}/${ev.max_turns}` : String(ev.turn);
+      process.stderr.write(
+        `${tag} turn ${turnLabel} tools=${ev.tool_calls} cost=$${Number(ev.cost_usd || 0).toFixed(4)} wall=${formatDuration(ev.wall_ms || 0)}\n`,
+      );
+    } else if (ev.type === "verify") {
+      process.stderr.write(
+        `${tag} verify ${ev.ok ? "ok" : `failed (exit ${ev.exit_code})`} wall=${formatDuration(ev.wall_ms || 0)}\n`,
+      );
+    } else if (ev.type === "stage") {
+      process.stderr.write(`${tag} ${ev.message}\n`);
+    } else if (ev.type === "done") {
+      process.stderr.write(
+        `${tag} done status=${ev.status} turns=${ev.turns} tools=${ev.tool_calls} cost=$${Number(ev.cost_usd || 0).toFixed(4)} wall=${formatDuration(ev.wall_ms || 0)}\n`,
+      );
+    }
+  };
+}
+
 async function runSingleChildInvocation({
   instruction,
   guardianPath,
@@ -298,6 +363,8 @@ async function runSingleChildInvocation({
   maxTurns,
   maxErrorStreak,
   noCommit,
+  allowWrite,
+  onProgress,
   fleetHome,
 }) {
   mkdirSync(agentDirOut, { recursive: true });
@@ -323,23 +390,30 @@ async function runSingleChildInvocation({
       worktree: worktree ? worktree.wtPath : undefined,
       branch: worktree ? worktree.branch : undefined,
       timeoutMs,
+      maxTurns,
+      allowWrite: Array.isArray(allowWrite) && allowWrite.length > 0 ? allowWrite : undefined,
     }, null, 2)}\n`,
   );
 
   const {
     PI_GUARDIAN_LOADED: _dropLoaded,
     PI_GUARDIAN_NO_COMMIT: _dropNoCommit,
+    PI_GUARDIAN_MAX_TURNS: _dropMaxTurns,
+    PI_GUARDIAN_ALLOW_WRITE: _dropAllowWrite,
     PI_WRAPPER_HOPS: _dropHops,
     ...inheritedEnv
   } = process.env;
   void _dropLoaded;
   void _dropNoCommit;
+  void _dropMaxTurns;
+  void _dropAllowWrite;
   void _dropHops;
 
   const wrapperPath = join(__dirname, "pi-wrapper.cjs");
   const eventsPath = join(agentDirOut, "events.jsonl");
   const stderrPath = join(agentDirOut, "stderr.log");
   const startedAt = Date.now();
+  const normalizedAllowWrite = Array.isArray(allowWrite) && allowWrite.length > 0 ? allowWrite : undefined;
 
   const child = spawn(process.execPath, [wrapperPath, ...childArgv], {
     cwd: effectiveCwd,
@@ -355,6 +429,8 @@ async function runSingleChildInvocation({
       PI_GUARDIAN_AGENT_DIR: agentDirOut,
       ...(role ? { PI_GUARDIAN_ROLE: role } : {}),
       ...(noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
+      ...(maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(maxTurns) } : {}),
+      ...(normalizedAllowWrite ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(normalizedAllowWrite) } : {}),
       PI_FLEET_RUN_ID: runId,
       PI_FLEET_AGENT_ID: agentId,
       PI_FLEET_STATE_DIR: runDir,
@@ -366,6 +442,25 @@ async function runSingleChildInvocation({
     writeFileSync(join(agentDirOut, "pi.pid"), `${child.pid}\n`);
   }
 
+  if (onProgress) {
+    const modelTag = [
+      resolvedModel.provider ? `${resolvedModel.provider}/${resolvedModel.model}` : resolvedModel.model,
+      resolvedModel.thinking ? `:${resolvedModel.thinking}` : "",
+    ].join("");
+    onProgress({
+      type: "start",
+      run_id: runId,
+      id: agentId,
+      model: modelTag,
+      role,
+      cwd: effectiveCwd,
+      worktree: worktree ? worktree.wtPath : undefined,
+      max_turns: maxTurns,
+      allow_write: normalizedAllowWrite,
+      events_path: eventsPath,
+    });
+  }
+
   let timedOut = false;
   let aborted = false;
   let runawayTrigger = null;
@@ -375,6 +470,7 @@ async function runSingleChildInvocation({
   const hasLiveLimits =
     budgetUsd !== undefined || maxTurns !== undefined || maxErrorStreak !== undefined;
   let liveTurns = 0;
+  let liveToolCalls = 0;
   let liveCostUsd = 0;
   let liveErrorStreak = 0;
 
@@ -392,7 +488,7 @@ async function runSingleChildInvocation({
   };
 
   const inspectLiveEventLine = (line) => {
-    if (!hasLiveLimits || runawayTrigger || !line.trim()) return;
+    if ((!hasLiveLimits && !onProgress) || !line.trim()) return;
     let ev;
     try {
       ev = JSON.parse(line);
@@ -406,14 +502,48 @@ async function runSingleChildInvocation({
       if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
         liveCostUsd += totalCost;
       }
-      const willContinue = ev.message.stopReason === "toolUse";
-      checkLiveRunaway({
-        costUsd: liveCostUsd,
-        turns: willContinue ? liveTurns : Math.max(0, liveTurns - 1),
-        errorStreak: liveErrorStreak,
-      });
-    } else if (ev.type === "tool_execution_start" || ev.type === "turn_start") {
-      if (liveTurns > 0) {
+      if (onProgress) {
+        onProgress({
+          type: "turn",
+          id: agentId,
+          turn: liveTurns,
+          max_turns: maxTurns,
+          tool_calls: liveToolCalls,
+          cost_usd: Number(liveCostUsd.toFixed(6)),
+          wall_ms: Date.now() - startedAt,
+          stop_reason: typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined,
+        });
+      }
+      if (hasLiveLimits && !runawayTrigger) {
+        const willContinue = ev.message.stopReason === "toolUse";
+        checkLiveRunaway({
+          costUsd: liveCostUsd,
+          turns: willContinue ? liveTurns : Math.max(0, liveTurns - 1),
+          errorStreak: liveErrorStreak,
+        });
+      }
+    } else if (ev.type === "tool_execution_start") {
+      liveToolCalls += 1;
+      if (onProgress) {
+        onProgress({
+          type: "tool_start",
+          id: agentId,
+          tool: typeof ev.toolName === "string" ? ev.toolName : "tool",
+          detail: extractToolDetail(ev.args),
+          turns: liveTurns,
+          tool_calls: liveToolCalls,
+          wall_ms: Date.now() - startedAt,
+        });
+      }
+      if (hasLiveLimits && !runawayTrigger && liveTurns > 0) {
+        checkLiveRunaway({
+          costUsd: liveCostUsd,
+          turns: liveTurns,
+          errorStreak: liveErrorStreak,
+        });
+      }
+    } else if (ev.type === "turn_start") {
+      if (hasLiveLimits && !runawayTrigger && liveTurns > 0) {
         checkLiveRunaway({
           costUsd: liveCostUsd,
           turns: liveTurns,
@@ -422,11 +552,24 @@ async function runSingleChildInvocation({
       }
     } else if (ev.type === "tool_execution_end") {
       liveErrorStreak = ev.isError ? liveErrorStreak + 1 : 0;
-      checkLiveRunaway({
-        costUsd: liveCostUsd,
-        turns: liveTurns,
-        errorStreak: liveErrorStreak,
-      });
+      if (onProgress) {
+        onProgress({
+          type: "tool_end",
+          id: agentId,
+          tool: typeof ev.toolName === "string" ? ev.toolName : "tool",
+          is_error: Boolean(ev.isError),
+          error_streak: liveErrorStreak,
+          duration_ms: typeof ev.durationMs === "number" ? ev.durationMs : undefined,
+          wall_ms: Date.now() - startedAt,
+        });
+      }
+      if (hasLiveLimits && !runawayTrigger) {
+        checkLiveRunaway({
+          costUsd: liveCostUsd,
+          turns: liveTurns,
+          errorStreak: liveErrorStreak,
+        });
+      }
     }
   };
 
@@ -638,15 +781,23 @@ async function executeSubagentRun(parsed, agentDir, routing) {
   let resolvedModel;
   let cascadePlan = null;
 
+  const onProgress = createProgressEmitter({
+    streamJson: Boolean(opts.streamJson),
+    quiet: Boolean(opts.quiet),
+  });
+
   const emitAuthFailure = (providerName, auth) => {
     const reason = auth.reason || `Provider "${providerName}" auth is ${auth.status}; run "pi auth login ${providerName}".`;
-    if (opts.json) {
-      process.stdout.write(`${JSON.stringify({
-        status: "auth_error",
-        provider: providerName,
-        auth_status: auth.status,
-        error: reason,
-      }, null, 2)}\n`);
+    const authPayload = {
+      status: "auth_error",
+      provider: providerName,
+      auth_status: auth.status,
+      error: reason,
+    };
+    if (opts.streamJson) {
+      process.stdout.write(`${JSON.stringify({ type: "result", ...authPayload, ts: Date.now() })}\n`);
+    } else if (opts.json) {
+      process.stdout.write(`${JSON.stringify(authPayload, null, 2)}\n`);
     } else {
       console.error(`pi subagent: ${reason}`);
     }
@@ -683,21 +834,24 @@ async function executeSubagentRun(parsed, agentDir, routing) {
           const fbParts = parseArmKey(routeResult.safestFallback);
           if (fbParts) {
             resolvedModel = fbParts;
-            if (!opts.json) {
-              process.stderr.write(
-                `[pi router] ${routeResult.decision} (${routeResult.reason}); --fallback-on-abstain -> ${routeResult.safestFallback}\n`,
-              );
-            }
+            onProgress({
+              type: "stage",
+              id: opts.id || "sub-1",
+              message: `${routeResult.decision} (${routeResult.reason}); --fallback-on-abstain -> ${routeResult.safestFallback}`,
+            });
           }
         }
         if (!resolvedModel) {
-          if (opts.json) {
-            process.stdout.write(`${JSON.stringify({
-              status: routeResult.decision,
-              reason: routeResult.reason,
-              safest_fallback: routeResult.safestFallback,
-              route: routeResult,
-            }, null, 2)}\n`);
+          const abstainPayload = {
+            status: routeResult.decision,
+            reason: routeResult.reason,
+            safest_fallback: routeResult.safestFallback,
+            route: routeResult,
+          };
+          if (opts.streamJson) {
+            process.stdout.write(`${JSON.stringify({ type: "result", ...abstainPayload, ts: Date.now() })}\n`);
+          } else if (opts.json) {
+            process.stdout.write(`${JSON.stringify(abstainPayload, null, 2)}\n`);
           } else {
             process.stderr.write(formatRouteExplanation(routeResult, true));
           }
@@ -729,11 +883,11 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         return emitAuthFailure(resolvedModel.provider || opts.provider || "unknown", auth);
       }
       blockedProviders.push(resolvedModel.provider);
-      if (!opts.json) {
-        process.stderr.write(
-          `[pi router] provider "${resolvedModel.provider}" auth ${auth.status}; failing over to next healthy provider\n`,
-        );
-      }
+      onProgress({
+        type: "stage",
+        id: opts.id || "sub-1",
+        message: `provider "${resolvedModel.provider}" auth ${auth.status}; failing over to next healthy provider`,
+      });
     }
     if (opts.thinking) {
       resolvedModel = { ...resolvedModel, thinking: opts.thinking };
@@ -793,12 +947,21 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     maxTurns: opts.maxTurns,
     maxErrorStreak: opts.maxErrorStreak,
     noCommit: opts.noCommit,
+    allowWrite: opts.allowWrite,
+    onProgress,
     fleetHome,
   });
 
   let verifyRes = null;
   if (opts.verifyCmd && execRes.status === "done") {
     verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
+    onProgress({
+      type: "verify",
+      id: cascadePlan ? `${agentId}-s1` : agentId,
+      ok: verifyRes.ok,
+      exit_code: verifyRes.exitCode,
+      wall_ms: verifyRes.wallMs,
+    });
   }
   let classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
   if (classified.status === "verify_failed" && !execRes.error) {
@@ -898,6 +1061,11 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       const s2Dir = join(runDir, "agents", `${agentId}-s2`);
       const remainingBudgetUsd =
         opts.budgetUsd !== undefined ? Math.max(0.0001, opts.budgetUsd - execRes.summary.costUsd) : undefined;
+      onProgress({
+        type: "stage",
+        id: agentId,
+        message: `stage 1 (${classified.status}) escalating to stage 2: ${activeModel.provider}/${activeModel.model}:${activeModel.thinking}`,
+      });
       execRes = await runSingleChildInvocation({
         instruction,
         guardianPath,
@@ -914,11 +1082,20 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         maxTurns: opts.maxTurns,
         maxErrorStreak: opts.maxErrorStreak,
         noCommit: opts.noCommit,
+        allowWrite: opts.allowWrite,
+        onProgress,
         fleetHome,
       });
       verifyRes = null;
       if (opts.verifyCmd && execRes.status === "done") {
         verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
+        onProgress({
+          type: "verify",
+          id: `${agentId}-s2`,
+          ok: verifyRes.ok,
+          exit_code: verifyRes.exitCode,
+          wall_ms: verifyRes.wallMs,
+        });
       }
       classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
       if (classified.status === "verify_failed" && !execRes.error) {
@@ -1000,11 +1177,11 @@ async function executeSubagentRun(parsed, agentDir, routing) {
           wall_ms: execRes.wallMs,
         });
       }
-      if (!opts.json) {
-        process.stderr.write(
-          `[pi router] provider "${refusedProvider}" refused prompt (policy_refusal); failing over to ${altModel.provider}/${altModel.model}:${altModel.thinking}\n`,
-        );
-      }
+      onProgress({
+        type: "stage",
+        id: agentId,
+        message: `provider "${refusedProvider}" refused prompt (policy_refusal); failing over to ${altModel.provider}/${altModel.model}:${altModel.thinking}`,
+      });
       if (worktree) {
         try {
           await gitRun(["reset", "--hard", "HEAD"], worktree.wtPath);
@@ -1033,11 +1210,20 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         maxTurns: opts.maxTurns,
         maxErrorStreak: opts.maxErrorStreak,
         noCommit: opts.noCommit,
+        allowWrite: opts.allowWrite,
+        onProgress,
         fleetHome,
       });
       verifyRes = null;
       if (opts.verifyCmd && execRes.status === "done") {
         verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, opts.timeoutMs || 120_000);
+        onProgress({
+          type: "verify",
+          id: `${agentId}-failover`,
+          ok: verifyRes.ok,
+          exit_code: verifyRes.exitCode,
+          wall_ms: verifyRes.wallMs,
+        });
       }
       classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
       if (classified.status === "verify_failed" && !execRes.error) {
@@ -1114,7 +1300,18 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     /* best-effort persistence */
   }
 
-  if (opts.json) {
+  if (opts.streamJson) {
+    process.stdout.write(`${JSON.stringify({ type: "result", ...payload, ts: Date.now() })}\n`);
+  } else if (opts.json) {
+    onProgress({
+      type: "done",
+      id: agentId,
+      status,
+      turns: totalTurns,
+      tool_calls: totalToolCalls,
+      cost_usd: Number(totalCostUsd.toFixed(6)),
+      wall_ms: totalWallMs,
+    });
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   } else {
     if (summary.result) {
@@ -1136,7 +1333,9 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       worktree ? `branch=${worktree.branch}` : "",
       worktreeCleanup ? `worktree=${worktreeCleanup}` : "",
     ].filter(Boolean).join(" ");
-    process.stderr.write(`[pi subagent] ${meta}\n`);
+    if (!opts.quiet) {
+      process.stderr.write(`[pi subagent] ${meta}\n`);
+    }
     if (error) process.stderr.write(`[pi subagent] error: ${error}\n`);
   }
 

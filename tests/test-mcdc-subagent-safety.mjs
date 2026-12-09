@@ -37,6 +37,7 @@ const {
 	buildSubagentChildArgv,
 	createEventLogFilter,
 	isEventLogSettled,
+	isWritePathAllowed,
 	normalizeSubagentTimeoutMs,
 	resolveChildModel,
 	resolveChildThinking,
@@ -156,5 +157,27 @@ assert.equal(isEventLogSettled({ status: 1, endedAt: 1 }, quiet, now), false);
 assert.equal(isEventLogSettled({ status: "streaming", endedAt: 1 }, quiet, now), false);
 assert.equal(isEventLogSettled(undefined, quiet, now), false);
 assert.equal(isEventLogSettled({ status: "streaming" }, now - MAX_SUBAGENT_TIMEOUT_MS, now), true, "an orphaned log settles after the longest deadline");
+
+// File-ownership write boundary enforcement (POSIX + Windows, exact, dir prefix, globs, traversal)
+assert.equal(isWritePathAllowed("anything.rs", "/repo", [], false), true, "empty allowlist is unrestricted");
+assert.equal(isWritePathAllowed("   ", "/repo", ["src/body.rs"], false), false, "blank target fails closed");
+assert.equal(isWritePathAllowed("src/body.rs", "/repo", ["   ", "src/body.rs"], false), true, "blank entries skipped; exact match allowed");
+assert.equal(isWritePathAllowed("./src/body.rs", "/repo", ["src/body.rs"], false), true);
+assert.equal(isWritePathAllowed("src/body.rs.bak", "/repo", ["src/body.rs"], false), false);
+assert.equal(isWritePathAllowed("src/body/mod.rs", "/repo", ["src/body/"], false), true, "directory prefix matches children");
+assert.equal(isWritePathAllowed("src/body_extra.rs", "/repo", ["src/body"], false), false, "directory prefix requires slash boundary");
+assert.equal(isWritePathAllowed("src/Body.rs", "/repo", ["src/body.rs"], false), false, "POSIX matching is case-sensitive");
+assert.equal(isWritePathAllowed("src\\Body.rs", "C:\\repo", ["src/body.rs"], true), true, "Windows matching is case-insensitive and slash-normalized");
+assert.equal(isWritePathAllowed("tests\\Unit.rs", "C:\\repo", ["tests/*.rs"], true), true, "Windows glob matching is case-insensitive");
+assert.equal(isWritePathAllowed("tests/unit.rs", "/repo", ["tests/*.rs"], false), true);
+assert.equal(isWritePathAllowed("tests/sub/unit.rs", "/repo", ["tests/*.rs"], false), false);
+assert.equal(isWritePathAllowed("tests/unit.rs", "/repo", ["tests/**/*.rs"], false), true);
+assert.equal(isWritePathAllowed("tests/a/b/unit.rs", "/repo", ["tests/**/*.rs"], false), true);
+assert.equal(isWritePathAllowed("tests/a/b/unit.rs", "/repo", ["tests/**"], false), true);
+assert.equal(isWritePathAllowed("../escape.rs", "/repo", ["**/*"], false), false, "relative glob never matches outside cwd");
+assert.equal(isWritePathAllowed("..", "/repo", ["**/*"], false), false, "parent dir itself rejected by relative glob");
+assert.equal(isWritePathAllowed("D:\\other\\body.rs", "C:\\repo", ["**/*"], true), false, "cross-drive Windows target rejected by relative glob");
+assert.equal(isWritePathAllowed("/tmp/out/a.txt", "/repo", ["/tmp/out/*.txt"], false), true, "absolute glob matches");
+assert.equal(isWritePathAllowed("/tmp/other/a.txt", "/repo", ["/tmp/out/*.txt"], false), false, "absolute glob rejects non-match");
 
 console.log("✓ sub-agent launch isolation, role capability, and event log MC/DC");

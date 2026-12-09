@@ -11,6 +11,7 @@ import {
 	CLOCK_CUSTOM_TYPE,
 	formatClockTime,
 	formatContextLeft,
+	formatTurnBudget,
 	makeClockMessage,
 	makeClockTurnEndDraft,
 	renderClockLine,
@@ -61,6 +62,24 @@ test("persisted clock payloads are hidden custom messages and turn_end gates on 
 	assert.equal(shouldAppendTurnEndClock({ outcome: "error", toolResults: [{ role: "toolResult" }] }), false);
 	assert.equal(shouldAppendTurnEndClock({ outcome: "aborted", toolResults: [{ role: "toolResult" }] }), false);
 	assert.equal(shouldAppendTurnEndClock(undefined), false);
+});
+
+test("turn budget formatting reports limit, progress, and final-stretch wrap-up warning", () => {
+	assert.equal(formatTurnBudget(undefined), "");
+	assert.equal(formatTurnBudget({ turn: 1, maxTurns: 0 }), "");
+	assert.equal(formatTurnBudget({ turn: -1, maxTurns: 10 }), "");
+	assert.equal(formatTurnBudget({ turn: 0, maxTurns: 90 }), "turn limit 90");
+	assert.equal(formatTurnBudget({ turn: 12, maxTurns: 90 }), "turn 12/90");
+	assert.equal(formatTurnBudget({ turn: 84, maxTurns: 90 }), "turn 84/90");
+	assert.match(formatTurnBudget({ turn: 85, maxTurns: 90 }), /^turn 85\/90 \(5 left — wrap up now:/);
+	assert.match(formatTurnBudget({ turn: 90, maxTurns: 90 }), /^turn 90\/90 \(0 left — wrap up now:/);
+	assert.equal(formatTurnBudget({ turn: 17, maxTurns: 20 }), "turn 17/20");
+	assert.match(formatTurnBudget({ turn: 18, maxTurns: 20 }), /^turn 18\/20 \(2 left — wrap up now:/);
+
+	const lineWithTurns = renderClockLine(winter, "UTC", { tokens: 250, contextWindow: 1000 }, { turn: 85, maxTurns: 90 });
+	assert.ok(lineWithTurns.includes("turn 85/90 (5 left"));
+	const draftWithTurns = makeClockTurnEndDraft(winter, "UTC", undefined, { turn: 3, maxTurns: 25 });
+	assert.ok(draftWithTurns.content.includes("turn 3/25"));
 });
 
 function locatePiNodeModules() {

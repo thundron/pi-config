@@ -103,8 +103,11 @@ try {
 			"  cwd: process.cwd(),",
 			"  role: process.env.PI_GUARDIAN_ROLE || null,",
 			"  runId: process.env.PI_GUARDIAN_RUN_ID || null,",
+			"  maxTurns: process.env.PI_GUARDIAN_MAX_TURNS || null,",
+			"  allowWrite: process.env.PI_GUARDIAN_ALLOW_WRITE ? JSON.parse(process.env.PI_GUARDIAN_ALLOW_WRITE) : null,",
 			"};",
-			"process.stdout.write(JSON.stringify({ type: 'tool_execution_start', toolName: 'read' }) + '\\n');",
+			"process.stdout.write(JSON.stringify({ type: 'tool_execution_start', toolName: 'edit', args: { path: 'src/body.rs' } }) + '\\n');",
+			"process.stdout.write(JSON.stringify({ type: 'tool_execution_end', toolName: 'edit', isError: false, durationMs: 12 }) + '\\n');",
 			"process.stdout.write(JSON.stringify({",
 			"  type: 'message_end',",
 			"  message: {",
@@ -168,12 +171,16 @@ try {
 		assert.ok(parsed.routing.providers.anthropic);
 	}
 
-	// 3. `pi subagent run` — role default thinking, guardian isolation, JSON output
+	// 3. `pi subagent run` — role default thinking, guardian isolation, JSON output + default live stderr progress
 	{
 		const r = runWrapper([
 			"subagent", "run",
 			"--role", "explorer",
 			"--model", "gpt-6.2-sol",
+			"--id", "w3",
+			"--max-turns", "25",
+			"--allow-write", "src/body.rs",
+			"--allow-write", "tests/",
 			"--json",
 			"Inspect callers of foo",
 		]);
@@ -187,14 +194,55 @@ try {
 		assert.equal(out.turns, 1);
 		assert.equal(out.tool_calls, 1);
 		assert.equal(out.cost_usd, 0.0425);
+		// Live progress emitted on stderr by default even under --json (stdout stays pure JSON)
+		assert.match(r.stderr, /\[pi subagent w3\] start model=openai-codex\/gpt-6\.2-sol:low/);
+		assert.match(r.stderr, /\[pi subagent w3\] tool #1 edit src\/body\.rs/);
+		assert.match(r.stderr, /\[pi subagent w3\] turn 1\/25 tools=1 cost=\$0\.0425/);
+		assert.match(r.stderr, /\[pi subagent w3\] done status=done turns=1 tools=1/);
 		const inner = JSON.parse(out.result);
 		assert.equal(inner.role, "explorer");
+		assert.equal(inner.maxTurns, "25");
+		assert.deepEqual(inner.allowWrite, ["src/body.rs", "tests/"]);
 		assert.ok(inner.argv.includes("--no-extensions"));
 		assert.ok(inner.argv.includes("--no-context-files"));
 		assert.ok(inner.argv.includes("--no-mcp"));
 		assert.ok(inner.argv.includes("--extension"));
 		assert.equal(inner.argv[inner.argv.indexOf("--thinking") + 1], "low");
 		assert.equal(inner.argv[inner.argv.length - 1], "Inspect callers of foo");
+
+		// --quiet suppresses live stderr progress under --json
+		const quietRes = runWrapper([
+			"subagent", "run",
+			"--role", "explorer",
+			"--model", "gpt-6.2-sol",
+			"--json",
+			"--quiet",
+			"Quiet JSON run",
+		]);
+		assert.equal(quietRes.status, 0, quietRes.stderr);
+		assert.equal(quietRes.stderr, "");
+		assert.equal(JSON.parse(quietRes.stdout).status, "done");
+
+		// --stream-json streams NDJSON events + final result on stdout without stderr duplication
+		const streamRes = runWrapper([
+			"subagent", "run",
+			"--role", "explorer",
+			"--model", "gpt-6.2-sol",
+			"--id", "stream-1",
+			"--stream-json",
+			"Streaming run",
+		]);
+		assert.equal(streamRes.status, 0, streamRes.stderr);
+		assert.equal(streamRes.stderr, "");
+		const events = streamRes.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+		assert.deepEqual(
+			events.map((e) => e.type),
+			["start", "tool_start", "tool_end", "turn", "result"],
+		);
+		assert.equal(events[1].tool, "edit");
+		assert.equal(events[1].detail, "src/body.rs");
+		assert.equal(events[4].status, "done");
+		assert.equal(events[4].id, "stream-1");
 	}
 
 	// 4. `pi subagent run` — explicit Anthropic provider/model:thinking + stdin brief (`--instruction-file -`)

@@ -60,7 +60,7 @@ import {
 	makeClockTurnEndDraft,
 	shouldAppendTurnEndClock,
 } from "./lib/clock-line.ts";
-import { resolveRoleTools } from "./lib/subagent-safety.ts";
+import { isWritePathAllowed, resolveRoleTools } from "./lib/subagent-safety.ts";
 
 function gitExecAsync(args: string[], cwd: string, timeout: number): Promise<string> {
 	return new Promise((resolveGit, rejectGit) => {
@@ -117,6 +117,24 @@ const RUN_DIR = envVar("PI_GUARDIAN_RUN_DIR", "PI_FLEET_STATE_DIR");
 const AGENT_DIR = envVar("PI_GUARDIAN_AGENT_DIR", "PI_FLEET_AGENT_DIR");
 const ROLE_NAME = envVar("PI_GUARDIAN_ROLE");
 const NO_COMMIT = envVar("PI_GUARDIAN_NO_COMMIT") === "1";
+const MAX_TURNS: number | undefined = (() => {
+	const raw = envVar("PI_GUARDIAN_MAX_TURNS");
+	if (!raw || !/^\d+$/.test(raw)) return undefined;
+	const n = Number(raw);
+	return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+})();
+const ALLOW_WRITE: string[] = (() => {
+	const raw = envVar("PI_GUARDIAN_ALLOW_WRITE");
+	if (!raw) return [];
+	try {
+		const v = JSON.parse(raw);
+		return Array.isArray(v)
+			? v.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+			: [];
+	} catch {
+		return [];
+	}
+})();
 const IN_SUBAGENT = Boolean(RUN_ID && AGENT_ID && AGENT_DIR);
 
 const BANNED_PHRASES: string[] = (() => {
@@ -627,6 +645,7 @@ export default function guardian(pi: ExtensionAPI): void {
 	let lastBannedHit = 0;
 	let bannedSteerCount = 0;
 	const MAX_STEER_REPEATS = 3;
+	let completedTurns = 0;
 
 	// ─── 1 + 2: identity + agent-role context injection ───────────────────
 
@@ -653,7 +672,8 @@ export default function guardian(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", async (event, ctx) => {
 		event.systemPromptOptions.sections.pi_config_feedback =
 			"If a pi-config tool, extension, or skill causes a concrete failure, surprise, workaround, or useful improvement during this task (including findings reported by a subagent), surface it briefly in your visible final response (to the user or dispatching parent). Name the component, what happened, and the impact or evidence. Do not leave actionable feedback only in internal reasoning. Skip this when there is nothing useful to report; do not send telemetry or open issues automatically.";
-		const message = makeClockMessage(new Date(), localTimeZone(), ctx?.getContextUsage?.());
+		const turnBudget = IN_SUBAGENT && MAX_TURNS ? { turn: 0, maxTurns: MAX_TURNS } : undefined;
+		const message = makeClockMessage(new Date(), localTimeZone(), ctx?.getContextUsage?.(), turnBudget);
 		if (!IN_SUBAGENT) return { message };
 		const cwd = process.cwd();
 		const info = await gitInfoAsync(cwd, { skipDirty: true });
@@ -666,6 +686,10 @@ export default function guardian(pi: ExtensionAPI): void {
 		if (ROLE_NAME) lines.push(`  role: ${ROLE_NAME}`);
 		if (info.branch) lines.push(`  branch: ${info.branch}`);
 		if (info.head) lines.push(`  head: ${info.head}`);
+		if (MAX_TURNS) lines.push(`  max_turns: ${MAX_TURNS}`);
+		if (ALLOW_WRITE.length) {
+			lines.push(`  allow_write: ${JSON.stringify(ALLOW_WRITE)}`);
+		}
 		if (BANNED_PHRASES.length) {
 			lines.push(`  banned_phrases: ${JSON.stringify(BANNED_PHRASES)}`);
 		}
@@ -677,6 +701,17 @@ export default function guardian(pi: ExtensionAPI): void {
 		lines.push("needed to complete the brief. Only STOP and report via /halt if the brief");
 		lines.push("cannot be solved soundly without an out-of-scope architectural workaround");
 		lines.push("(e.g. reaching into private/unowned namespaces or shipping an unsound hack).");
+		if (ALLOW_WRITE.length) {
+			lines.push(
+				`Write boundary enforced: edit/write tools are restricted to ${ALLOW_WRITE.join(", ")}. Read-only inspection of other files is allowed.`,
+			);
+		}
+		lines.push(
+			"Prefer native read/edit/write/grep/find tools over bash quoting/heredocs (especially when code contains single quotes like Rust lifetimes `'_`).",
+		);
+		lines.push(
+			"Before finishing, check `git diff --name-only` and remove any temporary debug edits outside your owned files.",
+		);
 		if (NO_COMMIT) {
 			lines.push("Do NOT run `git commit` — leave all edits uncommitted in the worktree.");
 		} else {
@@ -702,6 +737,23 @@ export default function guardian(pi: ExtensionAPI): void {
 	// ─── 3: execpolicy enforcement on tool_call ───────────────────────────
 
 	pi.on("tool_call", async (event, _ctx) => {
+		if (
+			IN_SUBAGENT &&
+			ALLOW_WRITE.length > 0 &&
+			(isToolCallEventType("edit", event) || isToolCallEventType("write", event))
+		) {
+			const targetPath = typeof event.input.path === "string" ? event.input.path : "";
+			if (!isWritePathAllowed(targetPath, process.cwd(), ALLOW_WRITE, process.platform === "win32")) {
+				logGuardian(`allow_write blocked: tool=${event.toolName} path=${targetPath}`);
+				return {
+					block: true,
+					reason:
+						`File ownership boundary: ${event.toolName} to "${targetPath}" is outside allowed write scope ` +
+						`(${ALLOW_WRITE.join(", ")}). Read-only access is allowed; keep edits inside your owned files.`,
+				};
+			}
+			return undefined;
+		}
 		if (!isToolCallEventType("bash", event)) return undefined;
 		// Built-in defaults apply EVERYWHERE (even outside sub-agents) for
 		// catastrophic + filesystem-scan patterns. The git-discipline rules
@@ -778,6 +830,9 @@ export default function guardian(pi: ExtensionAPI): void {
 	// ─── per-turn state snapshot + post-tool clock line ───────────────────
 
 	pi.on("turn_end", async (event, ctx) => {
+		if (event?.outcome === "completed") {
+			completedTurns += 1;
+		}
 		if (IN_SUBAGENT) {
 			const cwd = process.cwd();
 			const info = await gitInfoAsync(cwd, { skipDirty: true });
@@ -796,8 +851,9 @@ export default function guardian(pi: ExtensionAPI): void {
 		}
 		if (!shouldAppendTurnEndClock(event)) return undefined;
 		const existing = Array.isArray(event.entries) ? event.entries : [];
+		const turnBudget = IN_SUBAGENT && MAX_TURNS ? { turn: completedTurns, maxTurns: MAX_TURNS } : undefined;
 		return {
-			entries: [...existing, makeClockTurnEndDraft(new Date(), localTimeZone(), ctx?.getContextUsage?.())],
+			entries: [...existing, makeClockTurnEndDraft(new Date(), localTimeZone(), ctx?.getContextUsage?.(), turnBudget)],
 		};
 	});
 

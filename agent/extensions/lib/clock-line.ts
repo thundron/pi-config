@@ -8,6 +8,11 @@ export interface ContextUsageLike {
 	contextWindow: number;
 }
 
+export interface TurnBudgetLike {
+	turn: number;
+	maxTurns: number;
+}
+
 export interface ClockMessagePayload {
 	customType: typeof CLOCK_CUSTOM_TYPE;
 	content: string;
@@ -71,9 +76,41 @@ export function formatContextLeft(usage: ContextUsageLike | undefined): string {
 	return `context ${used}% used, ${compactTokens(left)} left`;
 }
 
-export function renderClockLine(date: Date, timeZone: string, usage: ContextUsageLike | undefined): string {
+/** Empty when no turn limit is active. */
+export function formatTurnBudget(budget: TurnBudgetLike | undefined): string {
+	if (
+		!budget ||
+		!Number.isFinite(budget.maxTurns) ||
+		!(budget.maxTurns > 0) ||
+		!Number.isFinite(budget.turn) ||
+		budget.turn < 0
+	) {
+		return "";
+	}
+	const maxTurns = Math.floor(budget.maxTurns);
+	const turn = Math.floor(budget.turn);
+	if (turn === 0) return `turn limit ${maxTurns}`;
+	const remaining = Math.max(0, maxTurns - turn);
+	const warnThreshold = Math.min(5, Math.max(2, Math.ceil(maxTurns * 0.1)));
+	if (remaining <= warnThreshold) {
+		return `turn ${turn}/${maxTurns} (${remaining} left — wrap up now: verify owned files, remove temporary debug edits, and emit your final summary)`;
+	}
+	return `turn ${turn}/${maxTurns}`;
+}
+
+export function renderClockLine(
+	date: Date,
+	timeZone: string,
+	usage: ContextUsageLike | undefined,
+	turnBudget?: TurnBudgetLike,
+): string {
 	const context = formatContextLeft(usage);
-	return `${CLOCK_OPEN}${formatClockTime(date, timeZone)}${context ? ` · ${context}` : ""} · automatic, not from the user</clock>`;
+	const turns = formatTurnBudget(turnBudget);
+	const parts = [formatClockTime(date, timeZone)];
+	if (context) parts.push(context);
+	if (turns) parts.push(turns);
+	parts.push("automatic, not from the user");
+	return `${CLOCK_OPEN}${parts.join(" · ")}</clock>`;
 }
 
 /**
@@ -82,19 +119,29 @@ export function renderClockLine(date: Date, timeZone: string, usage: ContextUsag
  * prompt caches, Anthropic threads, Codex WebSocket deltas, and prefix-bound
  * thinking/reasoning replay).
  */
-export function makeClockMessage(date: Date, timeZone: string, usage: ContextUsageLike | undefined): ClockMessagePayload {
+export function makeClockMessage(
+	date: Date,
+	timeZone: string,
+	usage: ContextUsageLike | undefined,
+	turnBudget?: TurnBudgetLike,
+): ClockMessagePayload {
 	return {
 		customType: CLOCK_CUSTOM_TYPE,
-		content: renderClockLine(date, timeZone, usage),
+		content: renderClockLine(date, timeZone, usage, turnBudget),
 		display: false,
 	};
 }
 
 /** Boundary draft for `turn_end` after tool execution, before the next turn. */
-export function makeClockTurnEndDraft(date: Date, timeZone: string, usage: ContextUsageLike | undefined): ClockEntryDraft {
+export function makeClockTurnEndDraft(
+	date: Date,
+	timeZone: string,
+	usage: ContextUsageLike | undefined,
+	turnBudget?: TurnBudgetLike,
+): ClockEntryDraft {
 	return {
 		type: "custom_message",
-		...makeClockMessage(date, timeZone, usage),
+		...makeClockMessage(date, timeZone, usage, turnBudget),
 	};
 }
 

@@ -64,6 +64,9 @@ for (const key of [
 	"PI_GUARDIAN_AGENT_ID",
 	"PI_GUARDIAN_AGENT_DIR",
 	"PI_GUARDIAN_RUN_DIR",
+	"PI_GUARDIAN_NO_COMMIT",
+	"PI_GUARDIAN_MAX_TURNS",
+	"PI_GUARDIAN_ALLOW_WRITE",
 	"PI_FLEET_RUN_ID",
 	"PI_FLEET_AGENT_ID",
 	"PI_FLEET_AGENT_DIR",
@@ -289,14 +292,19 @@ for (const [label, cmd, expected] of insideCases) {
 	const sp = String(resPrompt?.systemPrompt ?? "");
 	const okHeadless = sp.includes("running headlessly") && !sp.includes("Commit when done.");
 	const okWinHint = process.platform !== "win32" || sp.includes("Git Bash");
+	const okHygiene = sp.includes("native read/edit/write/grep/find") && sp.includes("git diff --name-only");
 	console.log(`  ${okHeadless ? "✓" : "✗"} subagent system prompt is headless & omits "Commit when done."`);
 	console.log(`  ${okWinHint ? "✓" : "✗"} subagent system prompt includes Git Bash hint on win32`);
+	console.log(`  ${okHygiene ? "✓" : "✗"} subagent system prompt includes native tool & diff cleanup hygiene`);
 	if (okHeadless) pass++; else fail++;
 	if (okWinHint) pass++; else fail++;
+	if (okHygiene) pass++; else fail++;
 }
 
-console.log("\n=== inside-subagent with PI_GUARDIAN_NO_COMMIT=1 ===");
+console.log("\n=== inside-subagent with PI_GUARDIAN_NO_COMMIT=1, PI_GUARDIAN_MAX_TURNS, PI_GUARDIAN_ALLOW_WRITE ===");
 process.env.PI_GUARDIAN_NO_COMMIT = "1";
+process.env.PI_GUARDIAN_MAX_TURNS = "6";
+process.env.PI_GUARDIAN_ALLOW_WRITE = JSON.stringify(["src/body.rs", "tests/*.rs"]);
 delete globalThis.__pi_guardian_loaded__;
 const handlers3 = {};
 const mockPi3 = {
@@ -313,15 +321,51 @@ modNoCommit.default(mockPi3);
 	const okBlocked = Boolean(rCommit && rCommit.block === true);
 	const rStatus = await handlers3.tool_call({ toolName: "bash", toolCallId: "t4", input: { command: "git status" } }, {});
 	const okStatus = !Boolean(rStatus && rStatus.block === true);
+	const rEditOk = await handlers3.tool_call({ toolName: "edit", toolCallId: "t5", input: { path: "src/body.rs", edits: [] } }, {});
+	const okEditAllowed = !Boolean(rEditOk && rEditOk.block === true);
+	const rEditGlobOk = await handlers3.tool_call({ toolName: "write", toolCallId: "t6", input: { path: "tests/body_test.rs", content: "" } }, {});
+	const okWriteGlobAllowed = !Boolean(rEditGlobOk && rEditGlobOk.block === true);
+	const rEditBlocked = await handlers3.tool_call({ toolName: "edit", toolCallId: "t7", input: { path: "src/rt_walk.rs", edits: [] } }, {});
+	const okEditBlocked = Boolean(rEditBlocked && rEditBlocked.block === true && String(rEditBlocked.reason).includes("File ownership boundary"));
+	const rWriteBlocked = await handlers3.tool_call({ toolName: "write", toolCallId: "t8", input: { path: "../outside.rs", content: "" } }, {});
+	const okWriteBlocked = Boolean(rWriteBlocked && rWriteBlocked.block === true);
+	const rReadOther = await handlers3.tool_call({ toolName: "read", toolCallId: "t9", input: { path: "src/rt_walk.rs" } }, {});
+	const okReadUnrestricted = !Boolean(rReadOther && rReadOther.block === true);
+
 	const evNc = { systemPrompt: "BASE", systemPromptOptions: { sections: {} } };
 	const resNc = await handlers3.before_agent_start(evNc, {});
-	const okNcPrompt = String(resNc?.systemPrompt ?? "").includes("Do NOT run `git commit`");
-	console.log(`  ${okBlocked ? "✓" : "✗"} forbid git commit when PI_GUARDIAN_NO_COMMIT=1`);
-	console.log(`  ${okStatus ? "✓" : "✗"} allow git status when PI_GUARDIAN_NO_COMMIT=1`);
-	console.log(`  ${okNcPrompt ? "✓" : "✗"} system prompt forbids git commit when PI_GUARDIAN_NO_COMMIT=1`);
-	if (okBlocked) pass++; else fail++;
-	if (okStatus) pass++; else fail++;
-	if (okNcPrompt) pass++; else fail++;
+	const sp3 = String(resNc?.systemPrompt ?? "");
+	const okNcPrompt = sp3.includes("Do NOT run `git commit`");
+	const okAllowPrompt = sp3.includes("allow_write:") && sp3.includes("Write boundary enforced: edit/write tools are restricted to src/body.rs, tests/*.rs");
+	const okStartClock = String(resNc?.message?.content ?? "").includes("turn limit 6");
+
+	// Turn 1..4: turn 4 of 6 has 2 left -> wrap-up warning fires on turn_end clock
+	let t1Draft, t4Draft;
+	for (let t = 1; t <= 4; t++) {
+		const resTurn = await handlers3.turn_end({ outcome: "completed", toolResults: [{ role: "toolResult" }], entries: [] }, {});
+		if (t === 1) t1Draft = resTurn?.entries?.[0]?.content ?? "";
+		if (t === 4) t4Draft = resTurn?.entries?.[0]?.content ?? "";
+	}
+	const okTurnClock = t1Draft.includes("turn 1/6") && !t1Draft.includes("wrap up now");
+	const okWrapUpClock = t4Draft.includes("turn 4/6 (2 left — wrap up now:");
+
+	for (const [label, ok] of [
+		["forbid git commit when PI_GUARDIAN_NO_COMMIT=1", okBlocked],
+		["allow git status when PI_GUARDIAN_NO_COMMIT=1", okStatus],
+		["allow edit inside PI_GUARDIAN_ALLOW_WRITE", okEditAllowed],
+		["allow write matching PI_GUARDIAN_ALLOW_WRITE glob", okWriteGlobAllowed],
+		["forbid edit outside PI_GUARDIAN_ALLOW_WRITE", okEditBlocked],
+		["forbid write traversal outside PI_GUARDIAN_ALLOW_WRITE", okWriteBlocked],
+		["allow read outside PI_GUARDIAN_ALLOW_WRITE", okReadUnrestricted],
+		["system prompt forbids git commit when PI_GUARDIAN_NO_COMMIT=1", okNcPrompt],
+		["system prompt lists allow_write boundary", okAllowPrompt],
+		["before_agent_start clock includes turn limit", okStartClock],
+		["turn_end clock tracks turn progress", okTurnClock],
+		["turn_end clock emits wrap-up notice in final stretch", okWrapUpClock],
+	]) {
+		console.log(`  ${ok ? "✓" : "✗"} ${label}`);
+		if (ok) pass++; else fail++;
+	}
 }
 
 console.log(`\n=== summary: ${pass} passed, ${fail} failed ===`);

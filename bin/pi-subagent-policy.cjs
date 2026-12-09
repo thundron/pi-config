@@ -312,6 +312,7 @@ function parseRunSubcommand(rest) {
     parentRef: undefined,
     retainWorktree: false,
     noCommit: false,
+    allowWrite: [],
     id: undefined,
     timeoutMs: undefined,
     maxTurns: undefined,
@@ -325,6 +326,8 @@ function parseRunSubcommand(rest) {
     skipRecon: false,
     fallbackOnAbstain: false,
     json: false,
+    streamJson: false,
+    quiet: false,
   };
   const positional = [];
 
@@ -341,6 +344,25 @@ function parseRunSubcommand(rest) {
     }
     if (arg === "--no-commit") {
       opts.noCommit = true;
+      continue;
+    }
+    if (arg === "--stream-json") {
+      opts.streamJson = true;
+      continue;
+    }
+    if (arg === "--quiet" || arg === "-q") {
+      opts.quiet = true;
+      continue;
+    }
+    if (arg === "--allow-write") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const trimmed = taken.value.trim();
+      if (!trimmed) {
+        return { action: "error", message: "Invalid --allow-write: must not be empty" };
+      }
+      opts.allowWrite.push(trimmed);
+      i = taken.nextIndex;
       continue;
     }
     if (arg === "--fallback-on-abstain") {
@@ -432,6 +454,9 @@ function parseRunSubcommand(rest) {
     positional.push(arg);
   }
 
+  if (opts.json && opts.streamJson) {
+    return { action: "error", message: "Pass either --json or --stream-json, not both." };
+  }
   if (!opts.model) {
     opts.model = "auto";
   }
@@ -805,6 +830,7 @@ function formatSubagentHelp(routing) {
     "      --parent-ref <ref>      Git ref to branch worktree from (default: HEAD)",
     "      --retain-worktree       Keep worktree after exit",
     "      --no-commit             Forbid git commit inside the subagent via guardian execpolicy",
+    "      --allow-write <path>    Restrict edit/write tools to matching file, dir, or glob (repeatable)",
     "      --id <label>            Human-readable agent label",
     "      --timeout-ms <ms>       Hard timeout in milliseconds (1000..86400000)",
     "      --max-turns <n>         Live runaway turn cap (1..500)",
@@ -817,7 +843,9 @@ function formatSubagentHelp(routing) {
     "      --skip-recon            Skip Channel-4 recon-first check on ambiguous write briefs",
     "      --fallback-on-abstain   Run safest eligible arm instead of exiting 3 on abstain_or_split",
     "      --instruction-file <p>  Read brief from file path, or - for stdin",
-    "      --json                  Emit structured JSON result + telemetry on stdout",
+    "      --json                  Emit structured JSON result + telemetry on stdout (live progress on stderr)",
+    "      --stream-json           Stream live NDJSON progress events + final result on stdout",
+    "  -q, --quiet                 Suppress live progress lines on stderr",
     "",
     "Model routing by task:",
   ];

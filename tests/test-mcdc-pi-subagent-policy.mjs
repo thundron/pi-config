@@ -68,7 +68,7 @@ for (const flag of ["-e", "--extension", "--no-extensions", "-ne"]) {
 // Missing values for every value-taking flag
 for (const flag of [
 	"--model", "-m", "--provider", "--thinking", "-t", "--role", "-r",
-	"--cwd", "--worktree-root", "--parent-ref", "--id", "--timeout-ms", "--max-turns", "--max-error-streak", "--instruction-file",
+	"--cwd", "--worktree-root", "--parent-ref", "--allow-write", "--id", "--timeout-ms", "--max-turns", "--max-error-streak", "--instruction-file",
 	"--verify-cmd", "--budget-usd", "--max-wall-ms",
 ]) {
 	assert.equal(p.parseSubagentCliArgs(["run", flag]).action, "error");
@@ -92,6 +92,8 @@ assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "0", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--budget-usd", "5000", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-wall-ms", "500", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--allow-write", "   ", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--json", "--stream-json", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--unknown", "hi"]).action, "error");
 // Omitting --model defaults to "auto"; blank --model still fails closed.
 const autoDefaultRun = p.parseSubagentCliArgs(["run", "hi"]);
@@ -114,6 +116,8 @@ const fullRun = p.parseSubagentCliArgs([
 	"--parent-ref", "main",
 	"--retain-worktree",
 	"--no-commit",
+	"--allow-write", "src/body.rs",
+	"--allow-write", "tests/",
 	"--fallback-on-abstain",
 	"--verify-cmd", "npm test",
 	"--budget-usd", "1.5",
@@ -125,6 +129,7 @@ const fullRun = p.parseSubagentCliArgs([
 	"--timeout-ms", "5000",
 	"--max-turns", "25",
 	"--max-error-streak", "4",
+	"--quiet",
 	"--json",
 	"--",
 	"-dash-prompt",
@@ -134,6 +139,7 @@ assert.equal(fullRun.action, "run");
 assert.equal(fullRun.instruction, "-dash-prompt second");
 assert.equal(fullRun.opts.retainWorktree, true);
 assert.equal(fullRun.opts.noCommit, true);
+assert.deepEqual(fullRun.opts.allowWrite, ["src/body.rs", "tests/"]);
 assert.equal(fullRun.opts.fallbackOnAbstain, true);
 assert.equal(fullRun.opts.verifyCmd, "npm test");
 assert.equal(fullRun.opts.budgetUsd, 1.5);
@@ -142,11 +148,19 @@ assert.equal(fullRun.opts.explore, true);
 assert.equal(fullRun.opts.allowAvoid, true);
 assert.equal(fullRun.opts.skipRecon, true);
 assert.equal(fullRun.opts.json, true);
+assert.equal(fullRun.opts.streamJson, false);
+assert.equal(fullRun.opts.quiet, true);
 assert.equal(fullRun.opts.timeoutMs, 5000);
 assert.equal(fullRun.opts.maxTurns, 25);
 assert.equal(fullRun.opts.maxErrorStreak, 4);
 assert.equal(fullRun.opts.parentRef, "main");
 assert.equal(fullRun.opts.id, "task-1");
+
+const streamRun = p.parseSubagentCliArgs(["run", "-q", "--stream-json", "stream task"]);
+assert.equal(streamRun.action, "run");
+assert.equal(streamRun.opts.streamJson, true);
+assert.equal(streamRun.opts.json, false);
+assert.equal(streamRun.opts.quiet, true);
 
 // ── 4b. parseSubagentCliArgs: route & calibrate subcommands ──────────────────
 
