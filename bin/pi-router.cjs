@@ -138,10 +138,17 @@ function loadRouterArtifacts(agentDir = getAgentDir()) {
 		}
 	}
 
-	// Verify pack SHA-256 contentHashes at load time whenever router-config.json or config.json accompanies the pack.
+	// Verify pack SHA-256 contentHashes fail-closed for shipped public packs and whenever config accompanies the pack.
 	const encDir = encoderPath ? resolve(dirname(encoderPath)) : null;
 	const configPath = encDir ? resolveFirstExisting([join(encDir, "router-config.json"), join(encDir, "config.json")]) : null;
+	const requireHashes = typeof encoder.encoderId === "string" && encoder.encoderId.startsWith("coding-agent-v1-public-");
+	if (requireHashes && !configPath) {
+		return { ok: false, reason: "missing router-config.json / config.json for public pack hash verification" };
+	}
 	const cfgDoc = configPath ? readJsonChecked(configPath) : null;
+	if (configPath && (!cfgDoc || !cfgDoc.contentHashes || typeof cfgDoc.contentHashes !== "object")) {
+		return { ok: false, reason: "invalid or missing contentHashes in router-config.json" };
+	}
 	if (cfgDoc && cfgDoc.contentHashes && typeof cfgDoc.contentHashes === "object") {
 		const sha256File = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
 		const wasmPath = resolveFirstExisting([
@@ -155,12 +162,14 @@ function loadRouterArtifacts(agentDir = getAgentDir()) {
 			["wasmSha256", wasmPath, wasmPath && resolve(dirname(wasmPath)) === encDir],
 		];
 		for (const [field, filePath, samePack] of checks) {
+			if (!samePack || !filePath || !existsSync(filePath)) continue;
 			const expected = cfgDoc.contentHashes[field];
-			if (samePack && typeof expected === "string" && expected.length === 64 && filePath && existsSync(filePath)) {
-				const actual = sha256File(filePath);
-				if (actual !== expected) {
-					return { ok: false, reason: `${field} SHA-256 mismatch (expected ${expected}, got ${actual})` };
-				}
+			if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) {
+				return { ok: false, reason: `missing or malformed contentHashes.${field}` };
+			}
+			const actual = sha256File(filePath);
+			if (actual !== expected) {
+				return { ok: false, reason: `${field} SHA-256 mismatch (expected ${expected}, got ${actual})` };
 			}
 		}
 	}

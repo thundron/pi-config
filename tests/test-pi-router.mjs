@@ -322,6 +322,19 @@ try {
 			modelsStore,
 		});
 		assert.equal(tamperRes.mode, "static_fallback", "tampered pack must fail closed to static_fallback");
+
+		// Missing contentHashes or missing router-config.json on a public pack must ALSO fail closed!
+		writeFileSync(join(tamperDir, "router-arms.json"), armsRaw);
+		const cfgNoHashes = JSON.parse(readFileSync(join(tamperDir, "router-config.json"), "utf8"));
+		delete cfgNoHashes.contentHashes;
+		writeFileSync(join(tamperDir, "router-config.json"), JSON.stringify(cfgNoHashes));
+		const noHashLoaded = router.loadRouterArtifacts(tamperDir);
+		assert.equal(noHashLoaded.ok, false, "stripped contentHashes must fail closed");
+		assert.match(noHashLoaded.reason, /missing contentHashes/);
+		rmSync(join(tamperDir, "router-config.json"));
+		const noCfgLoaded = router.loadRouterArtifacts(tamperDir);
+		assert.equal(noCfgLoaded.ok, false, "missing router-config.json on public pack must fail closed");
+		assert.match(noCfgLoaded.reason, /missing router-config\.json/);
 	}
 
 	// ── 5. Channel-4 recon_then_reroute vs skipReconCheck ────────────────────
