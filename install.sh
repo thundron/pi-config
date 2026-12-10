@@ -181,6 +181,7 @@ link "$HOME/.pi/agent/model-routing.json"                 "agent/model-routing.j
 link "$HOME/.pi/agent/router-core.wasm"                   "agent/router-core.wasm"
 link "$HOME/.pi/agent/router-encoder.json"                "agent/router-encoder.json"
 link "$HOME/.pi/agent/router-arms.json"                   "agent/router-arms.json"
+link "$HOME/.pi/agent/router-config.json"                 "agent/router-config.json"
 link "$HOME/.pi/agent/benchmarks/routing/tasks.mjs"       "benchmarks/routing/tasks.mjs"
 link "$HOME/.pi/agent/benchmarks/routing/verify.mjs"      "benchmarks/routing/verify.mjs"
 link "$HOME/.pi/agent/extensions/guardian.ts"            "agent/extensions/guardian.ts"

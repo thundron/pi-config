@@ -16,6 +16,7 @@ const pairs = [
 	["packs/coding-agent-v1/router-core.wasm", "agent/router-core.wasm"],
 	["packs/coding-agent-v1/router-encoder.json", "agent/router-encoder.json"],
 	["packs/coding-agent-v1/router-arms.json", "agent/router-arms.json"],
+	["packs/coding-agent-v1/config.json", "agent/router-config.json"],
 	["benchmarks/coding-agent-v1/tasks.mjs", "benchmarks/routing/tasks.mjs"],
 	["benchmarks/coding-agent-v1/verify.mjs", "benchmarks/routing/verify.mjs"],
 	["benchmarks/coding-agent-v1/README.md", "benchmarks/routing/README.md"],

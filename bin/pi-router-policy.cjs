@@ -11,7 +11,7 @@ const MAX_STRUCTURED = 64;
 const MAX_BUCKETS = 4096;
 const MAX_ARMS = 1024;
 const CONTEXT_HEADROOM_RATIO = 0.75;
-const VERIFIER_CASCADE_MIN = 0.8;
+const VERIFIER_RECON_MIN = 0.8;
 const EXPLORE_MAX_VERIFIED = 12;
 const CASCADE_MAX_COST_RATIO = 0.85;
 const DRIFT_SURPRISE_PROB_MIN = 0.75;
@@ -26,36 +26,36 @@ const RISK_PROFILES = {
 		riskClass: "mechanical",
 		betaLcb: 1.0,
 		gammaUcb: 1.25,
-		silentCap: 0.15,
-		cleanFloor: 0.55,
+		silentCap: 0.70,
+		cleanFloor: 0.20,
 	},
 	explore: {
 		riskClass: "explore",
 		betaLcb: 1.25,
 		gammaUcb: 1.25,
-		silentCap: 0.15,
-		cleanFloor: 0.55,
+		silentCap: 0.70,
+		cleanFloor: 0.20,
 	},
 	routine: {
 		riskClass: "routine",
 		betaLcb: 1.25,
 		gammaUcb: 1.25,
-		silentCap: 0.12,
-		cleanFloor: 0.55,
+		silentCap: 0.65,
+		cleanFloor: 0.25,
 	},
 	core: {
 		riskClass: "core",
 		betaLcb: 1.65,
 		gammaUcb: 1.0,
-		silentCap: 0.08,
-		cleanFloor: 0.6,
+		silentCap: 0.60,
+		cleanFloor: 0.30,
 	},
 	high_stakes: {
 		riskClass: "high_stakes",
 		betaLcb: 2.0,
 		gammaUcb: 0.75,
-		silentCap: 0.05,
-		cleanFloor: 0.7,
+		silentCap: 0.55,
+		cleanFloor: 0.35,
 	},
 };
 
@@ -221,10 +221,7 @@ function evaluateArmEligibility(arm, score, taskCtx, risk, opts) {
 
 	const baseEligible = vetoes.length === 0;
 
-	const effSilentUcb = taskCtx.verifierStrength >= VERIFIER_CASCADE_MIN
-		? opts.verifierEscapeRate * score.pSilentUcb
-		: score.pSilentUcb;
-	if (effSilentUcb > risk.silentCap) {
+	if (score.pSilentUcb > risk.silentCap) {
 		vetoes.push("VETO_SILENT_FLAW");
 	}
 	if (score.pCleanLcb < risk.cleanFloor) {
@@ -248,7 +245,7 @@ function shouldRecommendReconFirst(taskCtx) {
 		taskCtx.explicitPathCount === 0 &&
 		taskCtx.targetFileCount === 0 &&
 		taskCtx.specAmbiguity >= 0.6 &&
-		taskCtx.verifierStrength < VERIFIER_CASCADE_MIN
+		taskCtx.verifierStrength < VERIFIER_RECON_MIN
 	);
 }
 
@@ -363,12 +360,12 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 		};
 	}
 
-	// Evaluate verified 2-stage cascade ONLY when a deterministic verifier is attached.
+	// Evaluate verified 2-stage cascade ONLY when an explicit verifier is attached (opts.hasVerifier).
 	// Uses the unified CDEngine benchmarked cascade formula (shared with reference_loader.py):
 	// search all (c1, c2) pairs with baseEligible c1, eligible c2, c1.estCost < 0.85 * c2.estCost,
 	// and c2.pCleanPred >= c1.pCleanPred.
 	let bestCascade = null;
-	if (taskCtx.verifierStrength >= VERIFIER_CASCADE_MIN) {
+	if (opts.hasVerifier) {
 		for (let i = 0; i < evaluated.length; i++) {
 			const c1 = evaluated[i];
 			if (!c1.baseEligible) continue;

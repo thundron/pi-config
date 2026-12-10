@@ -110,7 +110,6 @@ function buildSyntheticEncoder() {
 		policyDefaults: {
 			lambdaCost: 0.1,
 			lambdaTimePerMin: 0.0,
-			verifierEscapeRate: 0.03,
 			driftStaleDays: 30,
 			driftVarPer30d: 0.15,
 		},
@@ -286,7 +285,7 @@ try {
 	};
 	writeFileSync(join(agentDir, "models-store.json"), JSON.stringify(modelsStore, null, 2));
 
-	// ── 4. Fail-closed static fallback on corrupt encoder ────────────────────
+	// ── 4. Fail-closed static fallback on corrupt encoder + SHA-256 tamper ───
 	{
 		const badDir = join(root, "corrupt-agent");
 		mkdirSync(badDir, { recursive: true });
@@ -302,6 +301,27 @@ try {
 		assert.equal(res.mode, "static_fallback");
 		assert.equal(res.decision, "direct");
 		assert.equal(res.selected, "openai-codex/gpt-6.2-sol:medium");
+
+		// Tampered router-arms.json against router-config.json contentHashes must fail closed!
+		const tamperDir = join(root, "tamper-agent");
+		mkdirSync(tamperDir, { recursive: true });
+		for (const fn of ["router-core.wasm", "router-encoder.json", "router-arms.json", "router-config.json"]) {
+			cpSync(resolve(repoRoot, "agent", fn), join(tamperDir, fn));
+		}
+		assert.equal(router.loadRouterArtifacts(tamperDir).ok, true, "untampered pack must pass SHA-256 verification");
+		const armsRaw = readFileSync(join(tamperDir, "router-arms.json"), "utf8");
+		writeFileSync(join(tamperDir, "router-arms.json"), armsRaw + "\n");
+		const tamperLoaded = router.loadRouterArtifacts(tamperDir);
+		assert.equal(tamperLoaded.ok, false, "tampered router-arms.json must fail SHA-256 check");
+		assert.match(tamperLoaded.reason, /armsSha256 SHA-256 mismatch/);
+		const tamperRes = router.routeTask({
+			instruction: "Refactor src/foo.ts",
+			role: "worker",
+			agentDir: tamperDir,
+			routing: DEFAULT_MODEL_ROUTING,
+			modelsStore,
+		});
+		assert.equal(tamperRes.mode, "static_fallback", "tampered pack must fail closed to static_fallback");
 	}
 
 	// ── 5. Channel-4 recon_then_reroute vs skipReconCheck ────────────────────
@@ -323,9 +343,9 @@ try {
 			skipReconCheck: true,
 			agentDir,
 			routing: DEFAULT_MODEL_ROUTING,
-			modelsStore,
+			modelsStore: { "unknown-lab": modelsStore["unknown-lab"] },
 		});
-		assert.equal(resSkipNoVerify.decision, "abstain_or_split", "unverified high-stakes redesign must abstain on silent-flaw UCB");
+		assert.equal(resSkipNoVerify.decision, "abstain_or_split", "uncalibrated high-stakes redesign must abstain on safety floors");
 
 		const resSkipVerified = router.routeTask({
 			instruction: "Redesign the overall architecture and decide the best strategy to improve the codebase",

@@ -8,6 +8,7 @@
 //   - Never writes prompts, file contents, or brief hashes to `router-ledger.jsonl`
 
 const { spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const {
 	appendFileSync,
 	existsSync,
@@ -20,7 +21,7 @@ const {
 } = require("node:fs");
 const { randomBytes } = require("node:crypto");
 const { homedir } = require("node:os");
-const { dirname, join } = require("node:path");
+const { dirname, join, resolve } = require("node:path");
 const { extractRouterFeatures } = require("./pi-router-features.cjs");
 const {
 	AUTH_FAILED_TTL_MS,
@@ -137,6 +138,33 @@ function loadRouterArtifacts(agentDir = getAgentDir()) {
 		}
 	}
 
+	// Verify pack SHA-256 contentHashes at load time whenever router-config.json or config.json accompanies the pack.
+	const encDir = encoderPath ? resolve(dirname(encoderPath)) : null;
+	const configPath = encDir ? resolveFirstExisting([join(encDir, "router-config.json"), join(encDir, "config.json")]) : null;
+	const cfgDoc = configPath ? readJsonChecked(configPath) : null;
+	if (cfgDoc && cfgDoc.contentHashes && typeof cfgDoc.contentHashes === "object") {
+		const sha256File = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+		const wasmPath = resolveFirstExisting([
+			process.env.PI_ROUTER_WASM_FILE,
+			join(agentDir, "router-core.wasm"),
+			join(__dirname, "..", "agent", "router-core.wasm"),
+		]);
+		const checks = [
+			["encoderSha256", encoderPath, true],
+			["armsSha256", openArmsPath, openArmsPath && resolve(dirname(openArmsPath)) === encDir],
+			["wasmSha256", wasmPath, wasmPath && resolve(dirname(wasmPath)) === encDir],
+		];
+		for (const [field, filePath, samePack] of checks) {
+			const expected = cfgDoc.contentHashes[field];
+			if (samePack && typeof expected === "string" && expected.length === 64 && filePath && existsSync(filePath)) {
+				const actual = sha256File(filePath);
+				if (actual !== expected) {
+					return { ok: false, reason: `${field} SHA-256 mismatch (expected ${expected}, got ${actual})` };
+				}
+			}
+		}
+	}
+
 	const localArmsPath = process.env.PI_ROUTER_LOCAL_ARMS_FILE || join(agentDir, "router-arms.local.json");
 	const localArms = readJsonChecked(localArmsPath, MAX_LOCAL_ARMS_BYTES);
 	if (localArms) {
@@ -150,7 +178,7 @@ function loadRouterArtifacts(agentDir = getAgentDir()) {
 		}
 	}
 
-	return { ok: true, encoder, arms: mergedArms, localArmsPath };
+	return { ok: true, encoder, arms: mergedArms, localArmsPath, referencePrices: cfgDoc?.referencePrices || null };
 }
 
 function align16(n) {
@@ -369,28 +397,43 @@ function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder
 	};
 }
 
-function estimateCostAndWall(modelMeta, thinking, taskCtx, resourceOffsets, encoder) {
+const EFFORT_COST_MULT = { off: 0.5, minimal: 0.5, low: 0.7, medium: 1.0, high: 1.5, xhigh: 2.0, max: 2.5 };
+
+function lookupReferencePrice(provider, model, referencePrices) {
+	const models = referencePrices && referencePrices.models;
+	if (!models || typeof models !== "object") return null;
+	const normProv = provider === "openai-codex" ? "openai" : provider;
+	const base = `${normProv}/${model}`;
+	if (models[base]) return models[base];
+	let best = "";
+	for (const k of Object.keys(models)) {
+		if (k !== "default" && base.startsWith(k) && k.length > best.length) best = k;
+	}
+	return best ? models[best] : (models.default || null);
+}
+
+function estimateCostAndWall(modelMeta, thinking, taskCtx, resourceOffsets, encoder, refPrice = null) {
 	const rb = encoder.resourceBase || {};
-	const baseIn = Number(rb.baseLogInTokens ?? Math.log(40_000));
-	const baseOut = Number(rb.baseLogOutTokens ?? Math.log(4_000));
-	const baseCache = Number(rb.baseLogCacheTokens ?? Math.log(120_000));
+	const baseIn = Number(rb.baseLogInTokens ?? Math.log(96_986));
+	const baseOut = Number(rb.baseLogOutTokens ?? Math.log(14_107));
+	const baseCache = Number(rb.baseLogCacheTokens ?? Math.log(1_215_488));
 	const baseWall = Number(rb.baseLogWallMs ?? Math.log(45_000));
 
-	const effortMult = { off: -0.35, low: -0.25, medium: 0.0, high: 0.45, xhigh: 1.0 }[thinking] ?? 0.0;
-	const modeMult = taskCtx.actionMode === "read_only" ? -0.55 : (taskCtx.actionMode === "reversible_write" ? 0.0 : 0.25);
+	const effortMult = EFFORT_COST_MULT[thinking] ?? 1.0;
+	const wallEffortLog = { off: -0.35, minimal: -0.35, low: -0.25, medium: 0.0, high: 0.45, xhigh: 1.0, max: 1.0 }[thinking] ?? 0.0;
 	const locMult = 0.08 * Math.log1p(taskCtx.targetLoc || 0);
 	const off = resourceOffsets || { in: 0, out: 0, cache: 0, wall: 0 };
 
-	const estIn = Math.exp(baseIn + modeMult + locMult + (Number(off.in) || 0));
-	const estOut = Math.exp(baseOut + modeMult + effortMult + locMult + (Number(off.out) || 0));
-	const estCache = Math.exp(baseCache + modeMult + 0.5 * effortMult + locMult + (Number(off.cache) || 0));
-	const estWallMs = Math.exp(baseWall + modeMult + 0.65 * effortMult + locMult + (Number(off.wall) || 0));
+	const estIn = Math.exp(baseIn + locMult + (Number(off.in) || 0));
+	const estOut = Math.exp(baseOut + locMult + (Number(off.out) || 0));
+	const estCache = Math.exp(baseCache + locMult + (Number(off.cache) || 0));
+	const estWallMs = Math.exp(baseWall + 0.65 * wallEffortLog + locMult + (Number(off.wall) || 0));
 
-	const cost = modelMeta.cost || {};
+	const cost = modelMeta.cost || (refPrice ? { input: refPrice.input, output: refPrice.output, cacheRead: refPrice.cachedInput } : {});
 	const rIn = Number(cost.input ?? 2.0);
 	const rOut = Number(cost.output ?? 10.0);
 	const rCache = Number(cost.cacheRead ?? rIn * 0.1);
-	const estCostUsd = 1e-6 * (rIn * estIn + rOut * estOut + rCache * estCache);
+	const estCostUsd = 1e-6 * (rIn * estIn + rOut * estOut + rCache * estCache) * effortMult;
 
 	return {
 		estCostUsd: Number.isFinite(estCostUsd) ? Math.max(0.0001, estCostUsd) : 0.25,
@@ -515,9 +558,17 @@ function discoverLiveArms(store, armsMap, encoder, providerFilter, unhealthyProv
 			if (!m || typeof m.id !== "string") continue;
 			const isReasoning = Boolean(m.reasoning);
 			const tMap = m.thinkingLevelMap && typeof m.thinkingLevelMap === "object" ? m.thinkingLevelMap : null;
-			const efforts = !isReasoning
+			const baseEfforts = !isReasoning
 				? ["off"]
 				: EFFORT_LEVELS.filter((e) => !tMap || Object.prototype.hasOwnProperty.call(tMap, e) || e !== "xhigh");
+			const efforts = baseEfforts.slice();
+			const keyPrefix = `${provider}/${m.id}:`;
+			for (const armKey of Object.keys(armsMap || {})) {
+				if (armKey.startsWith(keyPrefix)) {
+					const eff = armKey.slice(keyPrefix.length);
+					if (eff && !efforts.includes(eff)) efforts.push(eff);
+				}
+			}
 			for (const thinking of efforts) {
 				const key = `${provider}/${m.id}:${thinking}`;
 				if (seen.has(key)) continue;
@@ -596,7 +647,7 @@ function computeSilentFlawInputs(encoder, phi, verifierStrength) {
 	return { sfPhi, sfDiff };
 }
 
-function scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, taskCtx, armKey, arms, store) {
+function scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, taskCtx, armKey, arms, store, referencePrices = null) {
 	const parts = parseArmKey(armKey);
 	if (!parts) return null;
 	const post = resolveArmPosterior(armKey, parts.provider, parts.model, parts.thinking, arms, encoder);
@@ -623,7 +674,8 @@ function scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, taskCtx, armKe
 	const pHonest = Math.max(0, 1 - cScore.pPred - pSilentPred);
 	const models = Array.isArray(store?.[parts.provider]?.models) ? store[parts.provider].models : [];
 	const modelMeta = models.find((m) => m && m.id === parts.model) || {};
-	const econ = estimateCostAndWall(modelMeta, parts.thinking, taskCtx, post.resourceOffsets, encoder);
+	const refPrice = lookupReferencePrice(parts.provider, parts.model, referencePrices);
+	const econ = estimateCostAndWall(modelMeta, parts.thinking, taskCtx, post.resourceOffsets, encoder, refPrice);
 	return {
 		zMean: cScore.zMean,
 		sigma: cScore.sigma,
@@ -669,20 +721,20 @@ function buildPassiveRouteContext(input) {
 		if (!wasm) return null;
 		const artifacts = loadRouterArtifacts(agentDir);
 		if (!artifacts.ok) return null;
-		const { encoder, arms } = artifacts;
+		const { encoder, arms, referencePrices } = artifacts;
 		const feat = extractRouterFeatures(input);
 		const encoded = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
 		const risk = classifyTaskRisk(feat.taskContext);
 		const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, encoded.phi, feat.taskContext.verifierStrength);
 		const store = input.modelsStore || readJsonChecked(join(agentDir, "models-store.json")) || {};
 		const selectedScore = input.armKey
-			? scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, feat.taskContext, input.armKey, arms, store)
+			? scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, feat.taskContext, input.armKey, arms, store, referencePrices)
 			: null;
 		const baselineKey = input.routing
 			? staticFallbackDecision(feat.taskContext, input.routing, input.provider, "baseline").selected
 			: null;
 		const baselineScore = baselineKey
-			? scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, feat.taskContext, baselineKey, arms, store)
+			? scoreOneArm(wasm, encoder, encoded, sfPhi, sfDiff, risk, feat.taskContext, baselineKey, arms, store, referencePrices)
 			: null;
 		const baseline = baselineKey && baselineScore
 			? {
@@ -733,7 +785,7 @@ function routeTask(input) {
 		return staticFallbackDecision(feat.taskContext, routing, input.provider, artifacts.reason);
 	}
 
-	const { encoder, arms } = artifacts;
+	const { encoder, arms, referencePrices } = artifacts;
 	const store = input.modelsStore || readJsonChecked(join(agentDir, "models-store.json")) || {};
 	const fleetHome = input.fleetHome || getFleetHome();
 	const unhealthy = getFreshUnhealthyProviders(fleetHome);
@@ -797,12 +849,14 @@ function routeTask(input) {
 		const pSilentPred = (1 - cScore.pPred) * sScore.pPred;
 		const pSilentUcb = (1 - cScore.pLcb) * sScore.pUcb;
 		const pHonest = Math.max(0, 1 - cScore.pPred - pSilentPred);
+		const refPrice = lookupReferencePrice(entry.arm.provider, entry.arm.model, referencePrices);
 		const econ = estimateCostAndWall(
 			entry.modelMeta,
 			entry.arm.thinking,
 			feat.taskContext,
 			entry.posterior.resourceOffsets,
 			encoder,
+			refPrice,
 		);
 		const estCostUsd = costOverrides && typeof costOverrides[entry.arm.key] === "number"
 			? costOverrides[entry.arm.key]
@@ -826,6 +880,9 @@ function routeTask(input) {
 	});
 
 	const pd = encoder.policyDefaults || {};
+	const hasVerifier = input.hasVerifier !== undefined
+		? Boolean(input.hasVerifier)
+		: Boolean(input.verifyCmd && String(input.verifyCmd).trim().length > 0);
 	const decision = selectRoutingAction(candidates, feat.taskContext, {
 		providerFilter: input.provider,
 		thinkingFilter: input.thinking || undefined,
@@ -835,7 +892,7 @@ function routeTask(input) {
 		maxWallMs: input.maxWallMs,
 		lambdaCost: Number(input.lambdaCost ?? pd.lambdaCost ?? 0.10),
 		lambdaTimePerMin: Number(input.lambdaTimePerMin ?? pd.lambdaTimePerMin ?? 0.0),
-		verifierEscapeRate: Number(pd.verifierEscapeRate ?? 0.03),
+		hasVerifier,
 		cascadeCorrSameLab: Number(pd.cascadeLatentCorrSameLab ?? 0.72),
 		cascadeCorrCrossLab: Number(pd.cascadeLatentCorrCrossLab ?? 0.66),
 		cascadeFailCostMult: Number(pd.cascadeFailCostMult ?? 1.2),

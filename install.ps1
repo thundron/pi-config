@@ -124,6 +124,7 @@ $links = @(
     @("$PiHome\router-core.wasm", "agent/router-core.wasm"),
     @("$PiHome\router-encoder.json", "agent/router-encoder.json"),
     @("$PiHome\router-arms.json", "agent/router-arms.json"),
+    @("$PiHome\router-config.json", "agent/router-config.json"),
     @("$PiHome\benchmarks\routing\tasks.mjs", "benchmarks/routing/tasks.mjs"),
     @("$PiHome\benchmarks\routing\verify.mjs", "benchmarks/routing/verify.mjs"),
     @("$PiHome\extensions\guardian.ts", "agent/extensions/guardian.ts"),

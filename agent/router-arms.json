@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "encoderId": "coding-agent-v1-public-2026-r3.4",
+  "encoderId": "coding-agent-v1-public-2026-r3.5",
   "provenance": "100% public benchmarks across 15 providers (through Dec 2026); zero private or personal data",
   "arms": {
     "anthropic/claude-haiku-4-5:medium": {

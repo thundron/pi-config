@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "packId": "coding-agent-v1",
-  "encoderId": "coding-agent-v1-public-2026-r3.4",
+  "encoderId": "coding-agent-v1-public-2026-r3.5",
   "provenance": "100% public benchmarks (SWE-bench, Terminal-Bench 2.0, Multi-SWE-bench, SWE-rebench 2026, Longtail-SWE Nov 2026, LHTB 2.0 Dec 2026); zero private or personal data",
   "axes": ["reasoning_depth", "systems_unsafe", "concurrency_state", "multi_file_coupling", "repo_nav_scale", "tool_discipline", "spec_ambiguity", "algo_math_gpu", "lang_rust_zig", "lang_c_cpp_asm", "lang_ts_js", "lang_python", "lang_go_shell", "lang_jvm", "verifier_weakness", "retry_hardness"],
   "dimensions": { "d": 16, "dSilent": 8, "structuredCount": 32, "hashBuckets": 2048 },
@@ -53,7 +53,6 @@
   "policyDefaults": {
     "lambdaCost": 0.10,
     "lambdaTimePerMin": 0.0,
-    "verifierEscapeRate": 0.03,
     "cascadeLatentCorrSameLab": 0.72,
     "cascadeLatentCorrCrossLab": 0.66,
     "cascadeFailCostMult": 1.20,

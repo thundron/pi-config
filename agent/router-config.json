@@ -1,0 +1,1143 @@
+{
+  "model_type": "cdengine_bayesian_mirt",
+  "schemaVersion": 1,
+  "packId": "coding-agent-v1",
+  "encoderId": "coding-agent-v1-public-2026-r3.5",
+  "contentHashes": {
+    "weightsSha256": "88ef9af78a1637383a0618262791ccd59740dbfa4daf3dcb338b86919ba71797",
+    "wasmSha256": "4bc41fc5fa5441c0b6c5d3ed4d951717da176ea96c6e080b449e4711e9a57108",
+    "encoderSha256": "15134514a06b5b020a26e7db4d0fc6f9b4f095e758ea434bdd70f95d612b6b84",
+    "armsSha256": "04cde7c8b94541d1e578c6b9bf587492508c0cc71475e5d7d6ca53e693e7db29"
+  },
+  "provenance": "100% public benchmarks (SWE-bench, Terminal-Bench 2.0, Multi-SWE-bench, SWE-rebench 2026, Longtail-SWE Nov 2026, LHTB 2.0 Dec 2026); zero private or personal data",
+  "axes": [
+    "reasoning_depth",
+    "systems_unsafe",
+    "concurrency_state",
+    "multi_file_coupling",
+    "repo_nav_scale",
+    "tool_discipline",
+    "spec_ambiguity",
+    "algo_math_gpu",
+    "lang_rust_zig",
+    "lang_c_cpp_asm",
+    "lang_ts_js",
+    "lang_python",
+    "lang_go_shell",
+    "lang_jvm",
+    "verifier_weakness",
+    "retry_hardness"
+  ],
+  "dimensions": {
+    "d": 16,
+    "dSilent": 8,
+    "structuredCount": 32,
+    "hashBuckets": 2048
+  },
+  "difficulty": {
+    "bias": 0.09245,
+    "textScale": 0.004331
+  },
+  "silentFlaw": {
+    "axisIndices": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      6,
+      7,
+      14
+    ],
+    "bias": 0.35615,
+    "kappaVerifier": 0
+  },
+  "resourceBase": {
+    "baseLogInTokens": 11.48232,
+    "baseLogOutTokens": 9.55443,
+    "baseLogCacheTokens": 14.01066,
+    "baseLogWallMs": 10.71442
+  },
+  "effortShifts": {
+    "off": {
+      "delta": -0.35,
+      "varAdd": 0.35
+    },
+    "minimal": {
+      "delta": -0.25,
+      "varAdd": 0.3
+    },
+    "low": {
+      "delta": -0.18,
+      "varAdd": 0.22
+    },
+    "medium": {
+      "delta": 0,
+      "varAdd": 0.18
+    },
+    "high": {
+      "delta": 0.22,
+      "varAdd": 0.22
+    },
+    "xhigh": {
+      "delta": 0.32,
+      "varAdd": 0.3
+    },
+    "max": {
+      "delta": 0.35,
+      "varAdd": 0.35
+    }
+  },
+  "resourceOffsets": {
+    "in": 0,
+    "out": 0,
+    "cache": 0,
+    "wall": 0
+  },
+  "policyDefaults": {
+    "lambdaCost": 0.1,
+    "lambdaTimePerMin": 0,
+    "cascadeLatentCorrSameLab": 0.72,
+    "cascadeLatentCorrCrossLab": 0.66,
+    "cascadeFailCostMult": 1.2,
+    "driftStaleDays": 30,
+    "driftVarPer30d": 0.15
+  },
+  "referencePrices": {
+    "asOf": "2026-12-10",
+    "unit": "usd_per_1m_tokens",
+    "tokenBundle": {
+      "uncachedInput": 96986,
+      "cachedInput": 1215488,
+      "output": 14107,
+      "source": "exact medians across 27,299 trajectories in .cache/swe-rebench-outcomes.jsonl"
+    },
+    "note": "Analyst estimates of public API list prices (aligned with train/eval-baselines.mjs); estCostPerTaskUsd = (96,986 uncached in + 1,215,488 cached in + 14,107 out) / 1M (exact SWE-rebench medians, 76-arm catalog mean $0.73/task). Pass live provider costs via route(..., costs=...) in production.",
+    "models": {
+      "anthropic/claude-3-5-sonnet": {
+        "input": 3,
+        "output": 15,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.8672
+      },
+      "anthropic/claude-3.7-sonnet": {
+        "input": 3,
+        "output": 15,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.8672
+      },
+      "anthropic/claude-fable-5": {
+        "input": 15,
+        "output": 75,
+        "cachedInput": 1.5,
+        "estCostPerTaskUsd": 4.336
+      },
+      "anthropic/claude-haiku-4-5": {
+        "input": 1,
+        "output": 5,
+        "cachedInput": 0.1,
+        "estCostPerTaskUsd": 0.2891
+      },
+      "anthropic/claude-opus-4-5": {
+        "input": 5,
+        "output": 25,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 1.4453
+      },
+      "anthropic/claude-opus-4-6": {
+        "input": 5,
+        "output": 25,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 1.4453
+      },
+      "anthropic/claude-opus-4-7": {
+        "input": 5,
+        "output": 25,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 1.4453
+      },
+      "anthropic/claude-opus-4-8": {
+        "input": 5,
+        "output": 25,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 1.4453
+      },
+      "anthropic/claude-opus-5": {
+        "input": 5,
+        "output": 25,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 1.4453
+      },
+      "anthropic/claude-opus-5-5": {
+        "input": 5,
+        "output": 25,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 1.4453
+      },
+      "anthropic/claude-sonnet-4-5": {
+        "input": 3,
+        "output": 15,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.8672
+      },
+      "anthropic/claude-sonnet-4-6": {
+        "input": 3,
+        "output": 15,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.8672
+      },
+      "anthropic/claude-sonnet-5": {
+        "input": 3,
+        "output": 15,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.8672
+      },
+      "bytedance/doubao-1.5-pro": {
+        "input": 0.8,
+        "output": 2,
+        "cachedInput": 0.16,
+        "estCostPerTaskUsd": 0.3003
+      },
+      "bytedance/doubao-1.5-thinking": {
+        "input": 1,
+        "output": 3,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.3824
+      },
+      "bytedance/doubao-seed-2.1-pro": {
+        "input": 1,
+        "output": 3.5,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.3895
+      },
+      "cursor/composer-2.5": {
+        "input": 1.5,
+        "output": 6,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.4124
+      },
+      "deepseek/deepseek-r1": {
+        "input": 0.55,
+        "output": 2.19,
+        "cachedInput": 0.14,
+        "estCostPerTaskUsd": 0.2544
+      },
+      "deepseek/deepseek-v3": {
+        "input": 0.28,
+        "output": 0.42,
+        "cachedInput": 0.028,
+        "estCostPerTaskUsd": 0.0671
+      },
+      "deepseek/deepseek-v3.2": {
+        "input": 0.28,
+        "output": 0.42,
+        "cachedInput": 0.028,
+        "estCostPerTaskUsd": 0.0671
+      },
+      "deepseek/deepseek-v4-flash": {
+        "input": 0.14,
+        "output": 0.28,
+        "cachedInput": 0.014,
+        "estCostPerTaskUsd": 0.0345
+      },
+      "deepseek/deepseek-v4-pro": {
+        "input": 0.55,
+        "output": 2.2,
+        "cachedInput": 0.055,
+        "estCostPerTaskUsd": 0.1512
+      },
+      "deepseek/deepseek-v4.1-flash": {
+        "input": 0.14,
+        "output": 0.28,
+        "cachedInput": 0.014,
+        "estCostPerTaskUsd": 0.0345
+      },
+      "google/gemini-2.5-pro": {
+        "input": 1.25,
+        "output": 10,
+        "cachedInput": 0.125,
+        "estCostPerTaskUsd": 0.4142
+      },
+      "google/gemini-3-flash": {
+        "input": 0.5,
+        "output": 3,
+        "cachedInput": 0.05,
+        "estCostPerTaskUsd": 0.1516
+      },
+      "google/gemini-3-pro": {
+        "input": 2,
+        "output": 12,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.6064
+      },
+      "google/gemini-3.1-pro": {
+        "input": 2,
+        "output": 12,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.6064
+      },
+      "google/gemini-3.5-flash": {
+        "input": 0.5,
+        "output": 3,
+        "cachedInput": 0.05,
+        "estCostPerTaskUsd": 0.1516
+      },
+      "google/gemini-3.8-flash": {
+        "input": 0.5,
+        "output": 3,
+        "cachedInput": 0.05,
+        "estCostPerTaskUsd": 0.1516
+      },
+      "google/gemma-4-31b-it": {
+        "input": 0.1,
+        "output": 0.3,
+        "cachedInput": 0.01,
+        "estCostPerTaskUsd": 0.0261
+      },
+      "meta/llama-4-maverick": {
+        "input": 0.2,
+        "output": 0.6,
+        "cachedInput": 0.05,
+        "estCostPerTaskUsd": 0.0886
+      },
+      "minimax/minimax-m2.5": {
+        "input": 0.3,
+        "output": 1.2,
+        "cachedInput": 0.03,
+        "estCostPerTaskUsd": 0.0825
+      },
+      "minimax/minimax-m3": {
+        "input": 0.3,
+        "output": 1.2,
+        "cachedInput": 0.03,
+        "estCostPerTaskUsd": 0.0825
+      },
+      "moonshot/kimi-k2.5": {
+        "input": 0.6,
+        "output": 2.5,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.2758
+      },
+      "moonshot/kimi-k2.6": {
+        "input": 0.6,
+        "output": 2.5,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.2758
+      },
+      "moonshot/kimi-k3": {
+        "input": 0.6,
+        "output": 2.5,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.2758
+      },
+      "moonshot/kimi-k3.1-pro": {
+        "input": 1,
+        "output": 4,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.3965
+      },
+      "openai/gpt-4o-1120": {
+        "input": 2.5,
+        "output": 10,
+        "cachedInput": 1.25,
+        "estCostPerTaskUsd": 1.9029
+      },
+      "openai/gpt-5-mini": {
+        "input": 0.25,
+        "output": 2,
+        "cachedInput": 0.025,
+        "estCostPerTaskUsd": 0.0828
+      },
+      "openai/gpt-5.2": {
+        "input": 1.75,
+        "output": 14,
+        "cachedInput": 0.175,
+        "estCostPerTaskUsd": 0.5799
+      },
+      "openai/gpt-5.2-codex": {
+        "input": 1.75,
+        "output": 14,
+        "cachedInput": 0.175,
+        "estCostPerTaskUsd": 0.5799
+      },
+      "openai/gpt-5.3-codex": {
+        "input": 1.75,
+        "output": 14,
+        "cachedInput": 0.175,
+        "estCostPerTaskUsd": 0.5799
+      },
+      "openai/gpt-5.4": {
+        "input": 2.5,
+        "output": 15,
+        "cachedInput": 0.25,
+        "estCostPerTaskUsd": 0.7579
+      },
+      "openai/gpt-5.5": {
+        "input": 3,
+        "output": 20,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.9377
+      },
+      "openai/gpt-5.6-luna": {
+        "input": 0.25,
+        "output": 2,
+        "cachedInput": 0.025,
+        "estCostPerTaskUsd": 0.0828
+      },
+      "openai/gpt-5.6-sol": {
+        "input": 1.75,
+        "output": 14,
+        "cachedInput": 0.175,
+        "estCostPerTaskUsd": 0.5799
+      },
+      "openai/gpt-6-astra": {
+        "input": 3,
+        "output": 24,
+        "cachedInput": 0.3,
+        "estCostPerTaskUsd": 0.9942
+      },
+      "openai/gpt-6.1-sol": {
+        "input": 2.5,
+        "output": 20,
+        "cachedInput": 0.25,
+        "estCostPerTaskUsd": 0.8285
+      },
+      "openai/o1": {
+        "input": 15,
+        "output": 60,
+        "cachedInput": 7.5,
+        "estCostPerTaskUsd": 11.4174
+      },
+      "openai/o3-mini": {
+        "input": 1.1,
+        "output": 4.4,
+        "cachedInput": 0.55,
+        "estCostPerTaskUsd": 0.8373
+      },
+      "poolside/laguna-m.1": {
+        "input": 1.5,
+        "output": 6,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.4124
+      },
+      "qwen/qwen2.5-72b-instruct": {
+        "input": 0.3,
+        "output": 1.2,
+        "cachedInput": 0.03,
+        "estCostPerTaskUsd": 0.0825
+      },
+      "qwen/qwen3.5-35b-a3b": {
+        "input": 0.2,
+        "output": 0.8,
+        "cachedInput": 0.04,
+        "estCostPerTaskUsd": 0.0793
+      },
+      "qwen/qwen3.5-397b-a17b": {
+        "input": 0.6,
+        "output": 2.4,
+        "cachedInput": 0.06,
+        "estCostPerTaskUsd": 0.165
+      },
+      "qwen/qwen3.6-27b": {
+        "input": 0.3,
+        "output": 1.2,
+        "cachedInput": 0.06,
+        "estCostPerTaskUsd": 0.119
+      },
+      "qwen/qwen3.6-35b-a3b": {
+        "input": 0.25,
+        "output": 1,
+        "cachedInput": 0.05,
+        "estCostPerTaskUsd": 0.0991
+      },
+      "qwen/qwen3.8-27b": {
+        "input": 0.3,
+        "output": 1.2,
+        "cachedInput": 0.06,
+        "estCostPerTaskUsd": 0.119
+      },
+      "qwen/qwen3.8-max": {
+        "input": 0.8,
+        "output": 3.2,
+        "cachedInput": 0.08,
+        "estCostPerTaskUsd": 0.22
+      },
+      "tencent/hunyuan-hy4": {
+        "input": 0.8,
+        "output": 2.4,
+        "cachedInput": 0.16,
+        "estCostPerTaskUsd": 0.3059
+      },
+      "xai/grok-4.5": {
+        "input": 2,
+        "output": 10,
+        "cachedInput": 0.5,
+        "estCostPerTaskUsd": 0.9428
+      },
+      "xai/grok-4.6": {
+        "input": 2.5,
+        "output": 12,
+        "cachedInput": 0.6,
+        "estCostPerTaskUsd": 1.141
+      },
+      "xiaomi/mimo-v2.5-pro": {
+        "input": 0.4,
+        "output": 1.6,
+        "cachedInput": 0.08,
+        "estCostPerTaskUsd": 0.1586
+      },
+      "zhipu/glm-4.7": {
+        "input": 0.6,
+        "output": 2.2,
+        "cachedInput": 0.11,
+        "estCostPerTaskUsd": 0.2229
+      },
+      "zhipu/glm-5": {
+        "input": 0.8,
+        "output": 2.6,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.2966
+      },
+      "zhipu/glm-5.1": {
+        "input": 0.8,
+        "output": 2.6,
+        "cachedInput": 0.15,
+        "estCostPerTaskUsd": 0.2966
+      },
+      "zhipu/glm-5.2": {
+        "input": 1,
+        "output": 3.2,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.3852
+      },
+      "zhipu/glm-5.3": {
+        "input": 1,
+        "output": 3.2,
+        "cachedInput": 0.2,
+        "estCostPerTaskUsd": 0.3852
+      },
+      "zhipu/glm-5.3-flash": {
+        "input": 0.3,
+        "output": 1.2,
+        "cachedInput": 0.06,
+        "estCostPerTaskUsd": 0.119
+      },
+      "default": {
+        "input": 1,
+        "output": 5,
+        "cachedInput": 0.1,
+        "estCostPerTaskUsd": 0.2891
+      }
+    }
+  },
+  "arms": [
+    {
+      "key": "anthropic/claude-3-5-sonnet:medium",
+      "provider": "anthropic",
+      "model": "claude-3-5-sonnet",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "anthropic/claude-3.7-sonnet:medium",
+      "provider": "anthropic",
+      "model": "claude-3.7-sonnet",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "anthropic/claude-fable-5:medium",
+      "provider": "anthropic",
+      "model": "claude-fable-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 111
+    },
+    {
+      "key": "anthropic/claude-haiku-4-5:medium",
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 800
+    },
+    {
+      "key": "anthropic/claude-opus-4-5:medium",
+      "provider": "anthropic",
+      "model": "claude-opus-4-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 889
+    },
+    {
+      "key": "anthropic/claude-opus-4-6:medium",
+      "provider": "anthropic",
+      "model": "claude-opus-4-6",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 999
+    },
+    {
+      "key": "anthropic/claude-opus-4-7:medium",
+      "provider": "anthropic",
+      "model": "claude-opus-4-7",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "anthropic/claude-opus-4-8:high",
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "thinking": "high",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "anthropic/claude-opus-4-8:low",
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "thinking": "low",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "anthropic/claude-opus-4-8:medium",
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "anthropic/claude-opus-4-8:xhigh",
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "thinking": "xhigh",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "anthropic/claude-opus-5-5:high",
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "thinking": "high",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "anthropic/claude-opus-5:medium",
+      "provider": "anthropic",
+      "model": "claude-opus-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 292
+    },
+    {
+      "key": "anthropic/claude-sonnet-4-5:medium",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 800
+    },
+    {
+      "key": "anthropic/claude-sonnet-4-6:medium",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "anthropic/claude-sonnet-5:medium",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 111
+    },
+    {
+      "key": "bytedance/doubao-1.5-pro:medium",
+      "provider": "bytedance",
+      "model": "doubao-1.5-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "bytedance/doubao-1.5-thinking:medium",
+      "provider": "bytedance",
+      "model": "doubao-1.5-thinking",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "bytedance/doubao-seed-2.1-pro:medium",
+      "provider": "bytedance",
+      "model": "doubao-seed-2.1-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "cursor/composer-2.5:medium",
+      "provider": "cursor",
+      "model": "composer-2.5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 221
+    },
+    {
+      "key": "deepseek/deepseek-r1:medium",
+      "provider": "deepseek",
+      "model": "deepseek-r1",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "deepseek/deepseek-v3.2:medium",
+      "provider": "deepseek",
+      "model": "deepseek-v3.2",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 999
+    },
+    {
+      "key": "deepseek/deepseek-v3:medium",
+      "provider": "deepseek",
+      "model": "deepseek-v3",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "deepseek/deepseek-v4-flash:max",
+      "provider": "deepseek",
+      "model": "deepseek-v4-flash",
+      "thinking": "max",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "deepseek/deepseek-v4-flash:medium",
+      "provider": "deepseek",
+      "model": "deepseek-v4-flash",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 187
+    },
+    {
+      "key": "deepseek/deepseek-v4-pro:medium",
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 298
+    },
+    {
+      "key": "deepseek/deepseek-v4.1-flash:max",
+      "provider": "deepseek",
+      "model": "deepseek-v4.1-flash",
+      "thinking": "max",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "google/gemini-2.5-pro:medium",
+      "provider": "google",
+      "model": "gemini-2.5-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "google/gemini-3-flash:medium",
+      "provider": "google",
+      "model": "gemini-3-flash",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 800
+    },
+    {
+      "key": "google/gemini-3-pro:medium",
+      "provider": "google",
+      "model": "gemini-3-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 300
+    },
+    {
+      "key": "google/gemini-3.1-pro:medium",
+      "provider": "google",
+      "model": "gemini-3.1-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 271
+    },
+    {
+      "key": "google/gemini-3.5-flash:medium",
+      "provider": "google",
+      "model": "gemini-3.5-flash",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "google/gemini-3.8-flash:medium",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 72
+    },
+    {
+      "key": "google/gemma-4-31b-it:medium",
+      "provider": "google",
+      "model": "gemma-4-31b-it",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "meta/llama-4-maverick:medium",
+      "provider": "meta",
+      "model": "llama-4-maverick",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "minimax/minimax-m2.5:medium",
+      "provider": "minimax",
+      "model": "minimax-m2.5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 885
+    },
+    {
+      "key": "minimax/minimax-m3:medium",
+      "provider": "minimax",
+      "model": "minimax-m3",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 298
+    },
+    {
+      "key": "moonshot/kimi-k2.5:medium",
+      "provider": "moonshot",
+      "model": "kimi-k2.5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 889
+    },
+    {
+      "key": "moonshot/kimi-k2.6:medium",
+      "provider": "moonshot",
+      "model": "kimi-k2.6",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 187
+    },
+    {
+      "key": "moonshot/kimi-k3.1-pro:max",
+      "provider": "moonshot",
+      "model": "kimi-k3.1-pro",
+      "thinking": "max",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "moonshot/kimi-k3:max",
+      "provider": "moonshot",
+      "model": "kimi-k3",
+      "thinking": "max",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "moonshot/kimi-k3:medium",
+      "provider": "moonshot",
+      "model": "kimi-k3",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "openai/gpt-4o-1120:medium",
+      "provider": "openai",
+      "model": "gpt-4o-1120",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "openai/gpt-5-mini:medium",
+      "provider": "openai",
+      "model": "gpt-5-mini",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 800
+    },
+    {
+      "key": "openai/gpt-5.2-codex:medium",
+      "provider": "openai",
+      "model": "gpt-5.2-codex",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 300
+    },
+    {
+      "key": "openai/gpt-5.2:medium",
+      "provider": "openai",
+      "model": "gpt-5.2",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 887
+    },
+    {
+      "key": "openai/gpt-5.3-codex:medium",
+      "provider": "openai",
+      "model": "gpt-5.3-codex",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 89
+    },
+    {
+      "key": "openai/gpt-5.4:medium",
+      "provider": "openai",
+      "model": "gpt-5.4",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 199
+    },
+    {
+      "key": "openai/gpt-5.5:medium",
+      "provider": "openai",
+      "model": "gpt-5.5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "openai/gpt-5.5:xhigh",
+      "provider": "openai",
+      "model": "gpt-5.5",
+      "thinking": "xhigh",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "openai/gpt-5.6-luna:medium",
+      "provider": "openai",
+      "model": "gpt-5.6-luna",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 111
+    },
+    {
+      "key": "openai/gpt-5.6-luna:xhigh",
+      "provider": "openai",
+      "model": "gpt-5.6-luna",
+      "thinking": "xhigh",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "openai/gpt-5.6-sol:high",
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "thinking": "high",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "openai/gpt-5.6-sol:medium",
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 297
+    },
+    {
+      "key": "openai/gpt-6-astra:medium",
+      "provider": "openai",
+      "model": "gpt-6-astra",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "openai/gpt-6.1-sol:high",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "thinking": "high",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "openai/o1:medium",
+      "provider": "openai",
+      "model": "o1",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "openai/o3-mini:high",
+      "provider": "openai",
+      "model": "o3-mini",
+      "thinking": "high",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "poolside/laguna-m.1:medium",
+      "provider": "poolside",
+      "model": "laguna-m.1",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "qwen/qwen2.5-72b-instruct:medium",
+      "provider": "qwen",
+      "model": "qwen2.5-72b-instruct",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 741
+    },
+    {
+      "key": "qwen/qwen3.5-35b-a3b:medium",
+      "provider": "qwen",
+      "model": "qwen3.5-35b-a3b",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 111
+    },
+    {
+      "key": "qwen/qwen3.5-397b-a17b:medium",
+      "provider": "qwen",
+      "model": "qwen3.5-397b-a17b",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "qwen/qwen3.6-27b:medium",
+      "provider": "qwen",
+      "model": "qwen3.6-27b",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 423
+    },
+    {
+      "key": "qwen/qwen3.6-35b-a3b:medium",
+      "provider": "qwen",
+      "model": "qwen3.6-35b-a3b",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 221
+    },
+    {
+      "key": "qwen/qwen3.8-27b:xhigh",
+      "provider": "qwen",
+      "model": "qwen3.8-27b",
+      "thinking": "xhigh",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "qwen/qwen3.8-max:medium",
+      "provider": "qwen",
+      "model": "qwen3.8-max",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "tencent/hunyuan-hy4:medium",
+      "provider": "tencent",
+      "model": "hunyuan-hy4",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "xai/grok-4.5:medium",
+      "provider": "xai",
+      "model": "grok-4.5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 111
+    },
+    {
+      "key": "xai/grok-4.6:medium",
+      "provider": "xai",
+      "model": "grok-4.6",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "xiaomi/mimo-v2.5-pro:medium",
+      "provider": "xiaomi",
+      "model": "mimo-v2.5-pro",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 221
+    },
+    {
+      "key": "zhipu/glm-4.7:medium",
+      "provider": "zhipu",
+      "model": "glm-4.7",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 199
+    },
+    {
+      "key": "zhipu/glm-5.1:medium",
+      "provider": "zhipu",
+      "model": "glm-5.1",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 110
+    },
+    {
+      "key": "zhipu/glm-5.2:medium",
+      "provider": "zhipu",
+      "model": "glm-5.2",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 298
+    },
+    {
+      "key": "zhipu/glm-5.3-flash:medium",
+      "provider": "zhipu",
+      "model": "glm-5.3-flash",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 202
+    },
+    {
+      "key": "zhipu/glm-5.3:medium",
+      "provider": "zhipu",
+      "model": "glm-5.3",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 77
+    },
+    {
+      "key": "zhipu/glm-5:medium",
+      "provider": "zhipu",
+      "model": "glm-5",
+      "thinking": "medium",
+      "source": "public_benchmark",
+      "verifiedCount": 889
+    }
+  ]
+}
