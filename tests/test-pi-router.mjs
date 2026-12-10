@@ -108,8 +108,8 @@ function buildSyntheticEncoder() {
 			resourceOffsets: { in: 0, out: 0, cache: 0, wall: 0 },
 		},
 		policyDefaults: {
-			lambdaCost: 1.0,
-			lambdaTimePerMin: 0.15,
+			lambdaCost: 0.1,
+			lambdaTimePerMin: 0.0,
 			verifierEscapeRate: 0.03,
 			driftStaleDays: 30,
 			driftVarPer30d: 0.15,
@@ -455,7 +455,10 @@ try {
 			routing: DEFAULT_MODEL_ROUTING,
 			modelsStore,
 		});
-		assert.equal(res.decision, "direct", `expected direct dark-horse, got ${res.decision} (${res.reason})`);
+		assert.ok(
+			res.decision === "direct" || res.decision === "cascade",
+			`expected direct or verified cascade with dark-horse Stage 1, got ${res.decision} (${res.reason})`,
+		);
 		assert.ok(
 			res.selected.startsWith("unknown-lab/dark-horse-v1:"),
 			`cheap verified dark-horse must win over expensive incumbent (got ${res.selected})`,
@@ -585,7 +588,7 @@ try {
 			{ encoding: "utf8", env, windowsHide: true },
 		);
 		assert.equal(rExplain.status, 0, rExplain.stderr);
-		assert.match(rExplain.stdout, /Decision:\s+direct/);
+		assert.match(rExplain.stdout, /Decision:\s+(direct|cascade)/);
 		assert.match(rExplain.stdout, /dark-horse-v1:/);
 
 		// 8b. `pi subagent run --model auto` exits 3 on recon_then_reroute without --fallback-on-abstain

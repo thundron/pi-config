@@ -183,11 +183,12 @@ const baseOpts = {
 	avoidPatterns: ["gpt-5.6-*"],
 	budgetUsd: undefined,
 	maxWallMs: undefined,
-	lambdaCost: 1.0,
-	lambdaTimePerMin: 0.15,
+	lambdaCost: 0.1,
+	lambdaTimePerMin: 0.0,
 	verifierEscapeRate: 0.03,
-	cascadeCorrSameLab: 0.80,
+	cascadeCorrSameLab: 0.72,
 	cascadeCorrCrossLab: 0.66,
+	cascadeFailCostMult: 1.2,
 	explore: false,
 	skipReconCheck: false,
 };
@@ -224,6 +225,12 @@ const sfCheck = p.evaluateArmEligibility(baseArm, { ...baseScore, pSilentUcb: 0.
 assert.equal(sfCheck.eligible, false);
 assert.equal(sfCheck.baseEligible, true);
 assert.deepEqual(sfCheck.vetoes, ["VETO_SILENT_FLAW"]);
+// With verifier attached (verifierStrength >= 0.8), verifierEscapeRate scales silent-flaw UCB for eligibility
+const sfVerifiedPass = p.evaluateArmEligibility(baseArm, { ...baseScore, pSilentUcb: 0.25 }, { ...baseTask, verifierStrength: 1.0 }, routineRisk, baseOpts);
+assert.equal(sfVerifiedPass.eligible, true);
+const sfVerifiedVeto = p.evaluateArmEligibility(baseArm, { ...baseScore, pSilentUcb: 0.8 }, { ...baseTask, verifierStrength: 1.0 }, routineRisk, { ...baseOpts, verifierEscapeRate: 0.2 });
+assert.equal(sfVerifiedVeto.eligible, false);
+assert.deepEqual(sfVerifiedVeto.vetoes, ["VETO_SILENT_FLAW"]);
 
 const cfCheck = p.evaluateArmEligibility(baseArm, { ...baseScore, pCleanLcb: 0.3 }, baseTask, routineRisk, baseOpts);
 assert.equal(cfCheck.eligible, false);
@@ -331,18 +338,22 @@ const unavailableCheap = {
 };
 const tooPricyStage1 = {
 	arm: { ...baseArm, key: "y/mid:med", verifiedCount: 0 },
-	score: { ...cheapDarkHorse.score, estCostUsd: 3.0 },
+	score: { ...cheapDarkHorse.score, estCostUsd: 3.5 },
+};
+const higherPredCheap = {
+	arm: { ...baseArm, key: "n/highpred:low", verifiedCount: 25 },
+	score: { pCleanPred: 0.96, pCleanLcb: 0.40, pCleanUcb: 0.98, pHonest: 0.02, pSilentUcb: 0.02, estCostUsd: 0.2, estWallMs: 10_000 },
 };
 const poorCheap = {
 	arm: { ...baseArm, key: "m/terrible:low", verifiedCount: 20 },
-	score: { pCleanPred: 0.05, pCleanLcb: 0.01, pCleanUcb: 0.08, pHonest: 0.5, pSilentUcb: 0.45, estCostUsd: 0.1, estWallMs: 10_000 },
+	score: { pCleanPred: 0.05, pCleanLcb: 0.01, pCleanUcb: 0.08, pHonest: 0.5, pSilentUcb: 0.45, estCostUsd: 2.0, estWallMs: 10_000 },
 };
 
 // Without --explore: dark horse is NOT selected by UCB; cheapCalibrated beats direct opus in cascade!
 const cascLcb = p.selectRoutingAction(
-	[expensiveStrong, cheapCalibrated, cheapDarkHorse, unavailableCheap, tooPricyStage1, poorCheap],
+	[expensiveStrong, cheapCalibrated, cheapDarkHorse, unavailableCheap, tooPricyStage1, higherPredCheap, poorCheap],
 	verifiedTask,
-	{ ...baseOpts, lambdaCost: 2.0, explore: false },
+	{ ...baseOpts, lambdaCost: 0.1, explore: false },
 );
 assert.equal(cascLcb.decision, "cascade");
 assert.equal(cascLcb.cascade.stage1, "b/cheap:low");
@@ -353,7 +364,7 @@ assert.equal(cascLcb.cascade.explored, false);
 const cascExplore = p.selectRoutingAction(
 	[expensiveStrong, cheapCalibrated, cheapDarkHorse],
 	verifiedTask,
-	{ ...baseOpts, lambdaCost: 2.0, explore: true },
+	{ ...baseOpts, lambdaCost: 0.1, explore: true },
 );
 assert.equal(cascExplore.decision, "cascade");
 assert.equal(cascExplore.cascade.stage1, "a/darkhorse:med");
@@ -364,7 +375,7 @@ assert.equal(cascExplore.cascade.explored, true);
 const cascCompare = p.selectRoutingAction(
 	[expensiveStrong, cheapDarkHorse, cheapCalibrated],
 	verifiedTask,
-	{ ...baseOpts, lambdaCost: 2.0, explore: true },
+	{ ...baseOpts, lambdaCost: 0.1, explore: true },
 );
 assert.equal(cascCompare.cascade.stage1, "a/darkhorse:med");
 
@@ -380,7 +391,7 @@ const crossLabCheap = {
 const cascCrossPref = p.selectRoutingAction(
 	[expensiveStrong, sameLabCheap, crossLabCheap],
 	verifiedTask,
-	{ ...baseOpts, lambdaCost: 2.0, explore: false },
+	{ ...baseOpts, lambdaCost: 0.1, explore: false },
 );
 assert.equal(cascCrossPref.decision, "cascade");
 assert.equal(cascCrossPref.cascade.stage1, "c/cross-cheap:low");
@@ -390,10 +401,31 @@ assert.ok(p.condCascadePassProb(0.5, 0.85, 0.66) > p.condCascadePassProb(0.5, 0.
 const directVerified = p.selectRoutingAction(
 	[expensiveStrong, poorCheap],
 	verifiedTask,
-	{ ...baseOpts, lambdaCost: 0.1, explore: false },
+	{ ...baseOpts, lambdaCost: 0.2, explore: false },
 );
 assert.equal(directVerified.decision, "direct");
 assert.equal(directVerified.selected, "z/opus:high");
+
+// cascadeFailCostMult default fallback (undefined -> 1.2) vs explicit values (MC/DC + monotonicity)
+const { cascadeFailCostMult: _omitMult, ...optsNoMult } = baseOpts;
+const cascDefaultMult = p.selectRoutingAction(
+	[expensiveStrong, cheapCalibrated],
+	verifiedTask,
+	{ ...optsNoMult, lambdaCost: 0.1, explore: false },
+);
+const cascExplicit12 = p.selectRoutingAction(
+	[expensiveStrong, cheapCalibrated],
+	verifiedTask,
+	{ ...baseOpts, lambdaCost: 0.1, cascadeFailCostMult: 1.2, explore: false },
+);
+const cascExplicit10 = p.selectRoutingAction(
+	[expensiveStrong, cheapCalibrated],
+	verifiedTask,
+	{ ...baseOpts, lambdaCost: 0.1, cascadeFailCostMult: 1.0, explore: false },
+);
+assert.equal(cascDefaultMult.decision, "cascade");
+assert.equal(cascDefaultMult.cascade.utility, cascExplicit12.cascade.utility);
+assert.ok(cascExplicit10.cascade.utility > cascExplicit12.cascade.utility);
 
 // ── 8. shouldUpdateQualityPosterior (unverified quarantine!) ─────────────────
 

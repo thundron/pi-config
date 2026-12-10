@@ -13,20 +13,17 @@ const MAX_ARMS = 1024;
 const CONTEXT_HEADROOM_RATIO = 0.75;
 const VERIFIER_CASCADE_MIN = 0.8;
 const EXPLORE_MAX_VERIFIED = 12;
-const EXPLORE_MAX_COST_RATIO = 0.5;
+const CASCADE_MAX_COST_RATIO = 0.85;
 const DRIFT_SURPRISE_PROB_MIN = 0.75;
 const DRIFT_CUSUM_THRESHOLD = 3.5;
 const SQRT_2PI = Math.sqrt(2 * Math.PI);
-const PROBIT_LOGIT_SCALE = 1.702;
+const WINITZKI_A = 0.147;
 const EFFORT_RANK = { off: 0, minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 4 };
 const FALLBACK_MAX_EFFORT = { mechanical: 1, explore: 1, routine: 2, core: 3, high_stakes: 3 };
 
 const RISK_PROFILES = {
 	mechanical: {
 		riskClass: "mechanical",
-		V: 4.0,
-		L_honest: 0.5,
-		L_silent: 6.0,
 		betaLcb: 1.0,
 		gammaUcb: 1.25,
 		silentCap: 0.15,
@@ -34,9 +31,6 @@ const RISK_PROFILES = {
 	},
 	explore: {
 		riskClass: "explore",
-		V: 8.0,
-		L_honest: 1.0,
-		L_silent: 12.0,
 		betaLcb: 1.25,
 		gammaUcb: 1.25,
 		silentCap: 0.15,
@@ -44,9 +38,6 @@ const RISK_PROFILES = {
 	},
 	routine: {
 		riskClass: "routine",
-		V: 12.0,
-		L_honest: 2.0,
-		L_silent: 25.0,
 		betaLcb: 1.25,
 		gammaUcb: 1.25,
 		silentCap: 0.12,
@@ -54,9 +45,6 @@ const RISK_PROFILES = {
 	},
 	core: {
 		riskClass: "core",
-		V: 25.0,
-		L_honest: 4.0,
-		L_silent: 80.0,
 		betaLcb: 1.65,
 		gammaUcb: 1.0,
 		silentCap: 0.08,
@@ -64,9 +52,6 @@ const RISK_PROFILES = {
 	},
 	high_stakes: {
 		riskClass: "high_stakes",
-		V: 40.0,
-		L_honest: 5.0,
-		L_silent: 160.0,
 		betaLcb: 2.0,
 		gammaUcb: 0.75,
 		silentCap: 0.05,
@@ -236,7 +221,10 @@ function evaluateArmEligibility(arm, score, taskCtx, risk, opts) {
 
 	const baseEligible = vetoes.length === 0;
 
-	if (score.pSilentUcb > risk.silentCap) {
+	const effSilentUcb = taskCtx.verifierStrength >= VERIFIER_CASCADE_MIN
+		? opts.verifierEscapeRate * score.pSilentUcb
+		: score.pSilentUcb;
+	if (effSilentUcb > risk.silentCap) {
 		vetoes.push("VETO_SILENT_FLAW");
 	}
 	if (score.pCleanLcb < risk.cleanFloor) {
@@ -264,30 +252,44 @@ function shouldRecommendReconFirst(taskCtx) {
 	);
 }
 
-function computeDirectUtility(score, risk, lambdaCost, lambdaTimePerMin, pCleanEff) {
+function computeDirectUtility(score, lambdaCost, lambdaTimePerMin) {
 	return (
-		risk.V * pCleanEff -
-		risk.L_honest * score.pHonest -
-		risk.L_silent * score.pSilentUcb -
+		score.pCleanPred -
 		lambdaCost * score.estCostUsd -
 		lambdaTimePerMin * (score.estWallMs / 60_000)
 	);
 }
 
+function normInvApprox(p) {
+	const u = 2 * p - 1;
+	const ln1 = Math.log(Math.max(1e-15, 1 - u * u));
+	const t = 2 / (Math.PI * WINITZKI_A) + 0.5 * ln1;
+	return Math.SQRT2 * Math.sign(u) * Math.sqrt(Math.max(0, Math.sqrt(t * t - ln1 / WINITZKI_A) - t));
+}
+
+function normCdfApprox(x) {
+	const a = Math.abs(x) / Math.SQRT2;
+	const t = 1 / (1 + 0.3275911 * a);
+	const poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+	const erfcA = poly * Math.exp(-a * a);
+	return 0.5 + 0.5 * Math.sign(x) * (1 - erfcA);
+}
+
 function condCascadePassProb(p1, p2, latentCorr) {
 	const q1 = Math.min(1 - 1e-6, Math.max(1e-6, p1));
 	const q2 = Math.min(1 - 1e-6, Math.max(1e-6, p2));
-	const z1 = Math.log(q1 / (1 - q1)) / PROBIT_LOGIT_SCALE;
-	const z2 = Math.log(q2 / (1 - q2)) / PROBIT_LOGIT_SCALE;
-	const mills = (Math.exp(-0.5 * z1 * z1) / SQRT_2PI) / Math.max(1e-6, 1 - q1);
+	const t1 = normInvApprox(1 - q1);
+	const t2 = normInvApprox(1 - q2);
+	const lam = (Math.exp(-0.5 * t1 * t1) / SQRT_2PI) / Math.max(1e-12, 1 - q1);
 	const r = Math.min(0.95, Math.max(0, latentCorr));
-	const delta = Math.min(0.99, Math.max(0, mills * (mills - z1)));
-	const zCond = (PROBIT_LOGIT_SCALE * (z2 - r * mills)) / Math.sqrt(Math.max(1e-6, 1 - r * r * delta));
-	return Math.min(q2, 1 / (1 + Math.exp(-Math.max(-60, Math.min(60, zCond)))));
+	const var1 = Math.max(1e-12, 1 - t1 * lam - lam * lam);
+	const mu2 = -r * lam;
+	const sd2 = Math.sqrt(Math.max(1e-12, 1 - r * r + r * r * var1));
+	return Math.min(q2, 1 - normCdfApprox((t2 - mu2) / sd2));
 }
 
 function compareCandidateOrder(aKey, aVal, bKey, bVal) {
-	if (aVal !== bVal) return aVal > bVal ? -1 : 1;
+	if (Math.abs(aVal - bVal) > 1e-12) return aVal > bVal ? -1 : 1;
 	return aKey < bKey ? -1 : 1;
 }
 
@@ -313,12 +315,12 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 	const risk = classifyTaskRisk(taskCtx);
 	const lambdaCost = opts.lambdaCost;
 	const lambdaTimePerMin = opts.lambdaTimePerMin;
-	const verifierEscapeRate = opts.verifierEscapeRate;
+	const cascadeFailCostMult = opts.cascadeFailCostMult ?? 1.2;
 	const maxFallbackEffort = opts.thinkingFilter ? 4 : FALLBACK_MAX_EFFORT[risk.riskClass];
 
 	const evaluated = candidates.map((c) => {
 		const check = evaluateArmEligibility(c.arm, c.score, taskCtx, risk, opts);
-		const utility = computeDirectUtility(c.score, risk, lambdaCost, lambdaTimePerMin, c.score.pCleanLcb);
+		const utility = computeDirectUtility(c.score, lambdaCost, lambdaTimePerMin);
 		return { ...c, ...check, utility };
 	});
 
@@ -362,43 +364,55 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 	}
 
 	// Evaluate verified 2-stage cascade ONLY when a deterministic verifier is attached.
+	// Uses the unified CDEngine benchmarked cascade formula (shared with reference_loader.py):
+	// search all (c1, c2) pairs with baseEligible c1, eligible c2, c1.estCost < 0.85 * c2.estCost,
+	// and c2.pCleanPred >= c1.pCleanPred.
 	let bestCascade = null;
 	if (taskCtx.verifierStrength >= VERIFIER_CASCADE_MIN) {
 		for (let i = 0; i < evaluated.length; i++) {
 			const c1 = evaluated[i];
-			if (
-				c1.arm.key === bestDirect.arm.key ||
-				!c1.baseEligible ||
-				c1.score.estCostUsd > bestDirect.score.estCostUsd * EXPLORE_MAX_COST_RATIO
-			) {
-				continue;
-			}
+			if (!c1.baseEligible) continue;
 			const useOptimism = opts.explore && c1.arm.verifiedCount < EXPLORE_MAX_VERIFIED;
-			const p1 = useOptimism ? c1.score.pCleanUcb : c1.score.pCleanLcb;
-			const pEsc1 = verifierEscapeRate * c1.score.pSilentUcb;
-			const r1 = Math.max(0, 1 - p1 - pEsc1);
-			const c2 = bestDirect.score;
-			const latentCorr = c1.arm.provider === bestDirect.arm.provider
-				? opts.cascadeCorrSameLab
-				: opts.cascadeCorrCrossLab;
-			const p2Cond = condCascadePassProb(p1, c2.pCleanLcb, latentCorr);
-			const uCasc =
-				risk.V * (p1 + r1 * p2Cond) -
-				risk.L_honest * r1 * c2.pHonest -
-				risk.L_silent * (pEsc1 + r1 * c2.pSilentUcb) -
-				lambdaCost * (c1.score.estCostUsd + r1 * c2.estCostUsd) -
-				lambdaTimePerMin * ((c1.score.estWallMs + r1 * c2.estWallMs) / 60_000);
+			const p1 = useOptimism ? c1.score.pCleanUcb : c1.score.pCleanPred;
+			const r1 = 1 - p1;
+			for (let j = 0; j < evaluated.length; j++) {
+				const c2 = evaluated[j];
+				if (
+					i === j ||
+					!c2.eligible ||
+					c1.score.estCostUsd >= c2.score.estCostUsd * CASCADE_MAX_COST_RATIO ||
+					c2.score.pCleanPred < c1.score.pCleanPred
+				) {
+					continue;
+				}
+				const latentCorr = c1.arm.provider === c2.arm.provider
+					? opts.cascadeCorrSameLab
+					: opts.cascadeCorrCrossLab;
+				const p2Cond = condCascadePassProb(p1, c2.score.pCleanPred, latentCorr);
+				const uCasc =
+					p1 + r1 * p2Cond -
+					lambdaCost * (c1.score.estCostUsd + r1 * cascadeFailCostMult * c2.score.estCostUsd) -
+					lambdaTimePerMin * ((c1.score.estWallMs + r1 * c2.score.estWallMs) / 60_000);
 
-			if (
-				uCasc > bestDirect.utility &&
-				(!bestCascade || compareCandidateOrder(c1.arm.key, uCasc, bestCascade.stage1.arm.key, bestCascade.utility) < 0)
-			) {
-				bestCascade = {
-					stage1: c1,
-					stage2: bestDirect,
-					utility: uCasc,
-					explored: useOptimism,
-				};
+				if (
+					uCasc > bestDirect.utility &&
+					(
+						!bestCascade ||
+						compareCandidateOrder(
+							`${c1.arm.key}->${c2.arm.key}`,
+							uCasc,
+							`${bestCascade.stage1.arm.key}->${bestCascade.stage2.arm.key}`,
+							bestCascade.utility,
+						) < 0
+					)
+				) {
+					bestCascade = {
+						stage1: c1,
+						stage2: c2,
+						utility: uCasc,
+						explored: useOptimism,
+					};
+				}
 			}
 		}
 	}
@@ -417,7 +431,7 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 				explored: bestCascade.explored,
 				utility: bestCascade.utility,
 			},
-			safestFallback: bestDirect.arm.key,
+			safestFallback: bestCascade.stage2.arm.key,
 			evaluated,
 		};
 	}
@@ -425,7 +439,7 @@ function selectRoutingAction(candidates, taskCtx, opts) {
 	return {
 		decision: "direct",
 		riskClass: risk.riskClass,
-		reason: "highest LCB utility among safety-eligible arms",
+		reason: "highest expected utility among safety-eligible arms",
 		selected: bestDirect.arm.key,
 		cascade: null,
 		safestFallback: bestDirect.arm.key,

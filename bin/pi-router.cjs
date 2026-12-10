@@ -324,7 +324,7 @@ function resolveArmPosterior(armKey, provider, model, thinking, armsMap, encoder
 	for (let pi = 0; pi < providerCandidates.length; pi++) {
 		const candProv = providerCandidates[pi];
 		const aliasExtra = pi === 0 ? 0 : ALIAS_HARNESS_VAR_ADD;
-		for (const sibEffort of ["medium", "high", "low", "xhigh", "off"]) {
+		for (const sibEffort of ["medium", "high", "low", "xhigh", "max", "off"]) {
 			if (sibEffort === thinking) continue;
 			const sibKey = `${candProv}/${model}:${sibEffort}`;
 			const sib = armsMap[sibKey];
@@ -740,7 +740,31 @@ function routeTask(input) {
 	if (Array.isArray(input.unhealthyProviders)) {
 		for (const p of input.unhealthyProviders) unhealthy.add(p);
 	}
-	const liveArms = discoverLiveArms(store, arms, encoder, input.provider, unhealthy);
+	const liveArms = Array.isArray(input.candidateArms)
+		? input.candidateArms
+			.map((key) => {
+				const parts = parseArmKey(key);
+				if (!parts) return null;
+				const post = resolveArmPosterior(key, parts.provider, parts.model, parts.thinking, arms, encoder);
+				return {
+					arm: {
+						key,
+						provider: parts.provider,
+						model: parts.model,
+						thinking: parts.thinking,
+						available: !unhealthy.has(parts.provider),
+						contextWindow: 1_000_000,
+						supportsVision: true,
+						supportsTools: true,
+						verifiedCount: post.verifiedCount,
+						source: post.source,
+					},
+					posterior: post,
+					modelMeta: {},
+				};
+			})
+			.filter(Boolean)
+		: discoverLiveArms(store, arms, encoder, input.provider, unhealthy);
 	if (liveArms.length === 0) {
 		return staticFallbackDecision(feat.taskContext, routing, input.provider, "no live models found in models-store.json");
 	}
@@ -748,6 +772,8 @@ function routeTask(input) {
 	const encoded = encodeTaskWasm(wasm, encoder, feat.structured, feat.briefText);
 	const risk = classifyTaskRisk(feat.taskContext);
 	const { sfPhi, sfDiff } = computeSilentFlawInputs(encoder, encoded.phi, feat.taskContext.verifierStrength);
+	const betaLcb = typeof input.betaLcb === "number" && Number.isFinite(input.betaLcb) ? input.betaLcb : risk.betaLcb;
+	const costOverrides = input.costs && typeof input.costs === "object" ? input.costs : null;
 
 	const candidates = liveArms.map((entry) => {
 		const cScore = scoreVectorWasm(
@@ -756,7 +782,7 @@ function routeTask(input) {
 			encoded.difficulty,
 			entry.posterior.cleanMean,
 			entry.posterior.cleanCovUpper,
-			risk.betaLcb,
+			betaLcb,
 			risk.gammaUcb,
 		);
 		const sScore = scoreVectorWasm(
@@ -765,8 +791,8 @@ function routeTask(input) {
 			sfDiff,
 			entry.posterior.silentMean,
 			entry.posterior.silentCovUpper,
-			risk.betaLcb,
-			risk.betaLcb,
+			betaLcb,
+			betaLcb,
 		);
 		const pSilentPred = (1 - cScore.pPred) * sScore.pPred;
 		const pSilentUcb = (1 - cScore.pLcb) * sScore.pUcb;
@@ -778,6 +804,9 @@ function routeTask(input) {
 			entry.posterior.resourceOffsets,
 			encoder,
 		);
+		const estCostUsd = costOverrides && typeof costOverrides[entry.arm.key] === "number"
+			? costOverrides[entry.arm.key]
+			: econ.estCostUsd;
 
 		return {
 			arm: entry.arm,
@@ -790,7 +819,7 @@ function routeTask(input) {
 				pHonest,
 				pSilentPred,
 				pSilentUcb,
-				estCostUsd: econ.estCostUsd,
+				estCostUsd,
 				estWallMs: econ.estWallMs,
 			},
 		};
@@ -804,11 +833,12 @@ function routeTask(input) {
 		avoidPatterns: collectAvoidPatterns(routing),
 		budgetUsd: input.budgetUsd,
 		maxWallMs: input.maxWallMs,
-		lambdaCost: Number(pd.lambdaCost ?? 1.0),
-		lambdaTimePerMin: Number(pd.lambdaTimePerMin ?? 0.15),
+		lambdaCost: Number(input.lambdaCost ?? pd.lambdaCost ?? 0.10),
+		lambdaTimePerMin: Number(input.lambdaTimePerMin ?? pd.lambdaTimePerMin ?? 0.0),
 		verifierEscapeRate: Number(pd.verifierEscapeRate ?? 0.03),
-		cascadeCorrSameLab: Number(pd.cascadeLatentCorrSameLab ?? 0.80),
+		cascadeCorrSameLab: Number(pd.cascadeLatentCorrSameLab ?? 0.72),
 		cascadeCorrCrossLab: Number(pd.cascadeLatentCorrCrossLab ?? 0.66),
+		cascadeFailCostMult: Number(pd.cascadeFailCostMult ?? 1.2),
 		explore: Boolean(input.explore),
 		skipReconCheck: Boolean(input.skipReconCheck),
 	});

@@ -17,17 +17,95 @@ const MAX_CODE_SCAN_FILES = 32;
 const MAX_CODE_SCAN_BYTES = 512 * 1024;
 const MAX_SINGLE_FILE_BYTES = 64 * 1024;
 
-// Linear-time ReDoS-safe keyword patterns (no nested quantifiers).
-const RE_EXPLICIT_TEST_CMD = /\b(cargo\s+test|pytest|npm\s+test|pnpm\s+test|yarn\s+test|node\s+--test|go\s+test|zig\s+(?:build\s+)?test|ctest|ctest\b|mvn\s+test|gradle\s+test|vitest|jest|mocha)\b/i;
-const RE_UNSAFE_MEM = /\b(unsafe|ffi|extern\s+"C"|raw\s+pointer|transmute|allocator|mmap|lifetime|borrow\s+checker|segfault|use-after-free|overflow|buffer|ub)\b/i;
-const RE_CONCURRENCY = /\b(mutex|atomic|lock-free|deadlock|race\s+condition|async|await|semaphore|thread|worktree|process\s+group|signal|sigterm|channel|queue)\b/i;
-const RE_GPU_ALGO = /\b(wgsl|cuda|spir-v|shader|kernel|simd|avx|fft|proof|formal|smt|sat\s+solver|myers|interval\s+analysis|dynamic\s+programming|eigen|tensor)\b/i;
-const RE_SECURITY = /\b(auth|oauth|jwt|crypto|cipher|sandbox|permission|privilege|injection|sandbox\s+escape|shell\s+escape|trust\s+boundary|secret|credential|api[_-]?key|access[_-]?token|csrf|xss|security\s+audit|vulnerability)\b/i;
-const RE_PARSER_TYPE = /\b(parser|parse|ast|lexer|grammar|rfc\s*\d+|generic|template|compiler|macro|schema|type\s+system|semver)\b/i;
-const RE_MECHANICAL = /\b(ci\s+status|tail\s+log|wait\s+for\s+ci|poll\s+status|boilerplate|normalize\s+csv|\.env\.example|run\s+formatter|auto-format|triage|extract\s+lines)\b/i;
-const RE_RECON = /\b(read-only|find\s+all\s+callers|call\s+graph|trace|summarize|list\s+every|inspect|explain|where\s+is|audit\s+only|do\s+not\s+modify)\b/i;
-const RE_AMBIGUOUS = /\b(improve|better|clean\s+up|redesign|architecture|investigate|something|figure\s+out|optimize\s+overall|make\s+it\s+faster)\b/i;
-const RE_PATH_CANDIDATE = /(?:^|[\s`"'(])([A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|c|h|cc|cpp|hpp|zig|go|java|kt|scala|rb|php|sh|ps1|wgsl|cu|json|toml|yaml|yml|md|csv|log))\b/g;
+// Linear-time ReDoS-safe keyword patterns (canonical word-boundary lists aligned with CDEngine r3.3).
+const RE_EXPLICIT_TEST_CMD = /\b(cargo\s+test|pytest|npm\s+test|pnpm\s+test|yarn\s+test|node\s+--test|go\s+test|zig\s+(?:build\s+)?test|ctest|mvn\s+test|gradle\s+test|vitest|jest|mocha)\b/i;
+
+const KW_UNSAFE = ["unsafe", "ffi", 'extern "c"', "raw pointer", "transmute", "allocator", "mmap", "lifetime", "lifetimes", "borrow checker", "segfault", "use-after-free", "buffer", "overflow", "memory", "pointer", "pointers"];
+const KW_CONC = ["mutex", "atomic", "atomics", "lock-free", "deadlock", "deadlocks", "race", "race condition", "data race", "async", "await", "concurrent", "concurrency", "semaphore", "thread", "threads", "signal", "timeout", "timeouts", "parallel"];
+const KW_GPU = ["wgsl", "cuda", "spir-v", "shader", "shaders", "kernel", "kernels", "simd", "avx", "fft", "matrix", "tensor", "tensors", "algorithm", "algorithms", "complexity", "optimize", "optimization"];
+const KW_SEC = ["auth", "oauth", "jwt", "authentication", "authorize", "authorization", "crypto", "cipher", "sandbox", "permission", "permissions", "privilege", "injection", "sandbox escape", "shell escape", "vulnerability", "vulnerabilities", "sanitize", "certificate", "credential", "credentials", "csrf", "xss"];
+const KW_PARSE = ["parser", "parsers", "parse", "parsing", "ast", "lexer", "grammar", "generic", "generics", "template", "templates", "compiler", "macro", "macros", "schema", "typecheck", "typeerror"];
+const KW_MECH = ["ci status", "tail log", "wait for ci", "poll status", "boilerplate", "normalize csv", ".env.example", "run formatter", "auto-format"];
+const KW_RECON = ["find all callers", "call graph", "read-only", "summarize", "inspect", "explain", "where is", "audit"];
+const KW_AMB = ["redesign", "architect", "architecture", "improve", "refactor the", "best approach", "strategy"];
+
+const RE_PATH_CANDIDATE = /(?:^|[\s`"'(])([A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|c|h|cc|cxx|cpp|hpp|zig|go|java|kt|scala|rb|php|sh|bash|ps1|wgsl|cu|glsl|hlsl|json|toml|yaml|yml|md|csv|log))\b/g;
+const RE_EXT_LANG = /(?<=[A-Za-z0-9_\-/])\.(rs|zig|cpp|cxx|hpp|cc|c|h|tsx|ts|jsx|js|mjs|cjs|py|go|sh|bash|ps1|java|kt|scala|wgsl|cu|glsl|hlsl)(?![A-Za-z0-9_])/gi;
+const RE_WORD_LANG = /(?<![A-Za-z0-9_+])(rust|zig|python|typescript|javascript|golang|java|kotlin|scala|c\+\+)(?![A-Za-z0-9_+])/i;
+
+function isWordByte(c) {
+	return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95;
+}
+
+function containsAnyWordCi(buf, needles) {
+	const hlen = buf.length;
+	for (let k = 0; k < needles.length; k++) {
+		const nb = Buffer.from(needles[k], "utf8");
+		const nlen = nb.length;
+		if (nlen === 0 || nlen > hlen) continue;
+		const leftW = isWordByte(nb[0]);
+		const rightW = isWordByte(nb[nlen - 1]);
+		const limit = hlen - nlen + 1;
+		for (let i = 0; i < limit; i++) {
+			if (leftW && i > 0 && isWordByte(buf[i - 1])) continue;
+			if (rightW && i + nlen < hlen && isWordByte(buf[i + nlen])) continue;
+			let ok = true;
+			for (let j = 0; j < nlen; j++) {
+				let c = buf[i + j];
+				if (c >= 65 && c <= 90) c += 32;
+				if (c !== nb[j]) { ok = false; break; }
+			}
+			if (ok) return true;
+		}
+	}
+	return false;
+}
+
+function effectiveLenBytes(buf, maxRun = 16) {
+	let total = 0;
+	let run1 = 0;
+	let run2 = 0;
+	for (let i = 0; i < buf.length; i++) {
+		const c = buf[i];
+		run1 = i >= 1 && c === buf[i - 1] ? run1 + 1 : 1;
+		run2 = i >= 2 && c === buf[i - 2] ? run2 + 1 : 1;
+		if (run1 <= maxRun && run2 <= maxRun) total++;
+	}
+	return total;
+}
+
+function inferLanguageFromBrief(brief) {
+	const counts = new Map();
+	const first = new Map();
+	RE_EXT_LANG.lastIndex = 0;
+	let m;
+	while ((m = RE_EXT_LANG.exec(brief)) !== null) {
+		const ext = m[1].toLowerCase();
+		counts.set(ext, (counts.get(ext) || 0) + 1);
+		if (!first.has(ext)) first.set(ext, m.index);
+	}
+	if (counts.size > 0) {
+		let bestExt = null;
+		let bestCnt = -1;
+		let bestPos = Infinity;
+		for (const [ext, cnt] of counts.entries()) {
+			const pos = first.get(ext);
+			if (cnt > bestCnt || (cnt === bestCnt && pos < bestPos)) {
+				bestExt = ext;
+				bestCnt = cnt;
+				bestPos = pos;
+			}
+		}
+		return extToLanguage(`.${bestExt}`);
+	}
+	const wm = RE_WORD_LANG.exec(brief);
+	if (!wm) return "other";
+	const w = wm[1].toLowerCase();
+	if (w === "golang") return "go";
+	if (w === "c++") return "cpp";
+	if (w === "java" || w === "kotlin" || w === "scala") return "jvm";
+	return w;
+}
 
 const RE_CODE_BRANCH = /\b(if|else|match|switch|for|while|loop|catch|except)\b/g;
 const RE_CODE_IMPORT = /^\s*(?:import\b|from\s+\S+\s+import\b|use\s+[A-Za-z_]|#include\b|const\s+.*require\(|@import\()/gm;
@@ -44,7 +122,7 @@ function clampBriefText(raw) {
 	return `${head}\n...\n${tail}`;
 }
 
-function resolveActionMode(explicitActionMode, role, hasWorktree) {
+function resolveActionMode(explicitActionMode, role, hasWorktree, standaloneBriefOnly = false) {
 	if (
 		explicitActionMode === "read_only" ||
 		explicitActionMode === "reversible_write" ||
@@ -53,7 +131,7 @@ function resolveActionMode(explicitActionMode, role, hasWorktree) {
 		return explicitActionMode;
 	}
 	if (role === "explorer" || role === "awaiter") return "read_only";
-	if (hasWorktree) return "reversible_write";
+	if (hasWorktree || standaloneBriefOnly) return "reversible_write";
 	return "irreversible_or_shell";
 }
 
@@ -242,11 +320,12 @@ function normalizeSessionDigest(raw) {
 	};
 }
 
-function computeVerifierStrength(opts, briefText, digest) {
+function computeVerifierStrength(opts, briefText, digest, standaloneBriefOnly = false) {
 	if (opts.verifyCmd && String(opts.verifyCmd).trim().length > 0) return 1.0;
 	if (typeof opts.verifierStrength === "number" && Number.isFinite(opts.verifierStrength)) {
 		return Math.min(1.0, Math.max(0.0, opts.verifierStrength));
 	}
+	if (standaloneBriefOnly) return 0.65;
 	const hasExplicitTest = RE_EXPLICIT_TEST_CMD.test(briefText);
 	if (hasExplicitTest && (digest.hasManifest || digest.hasTestDir || digest.testMarkerCount > 0)) return 0.7;
 	if (hasExplicitTest) return 0.55;
@@ -258,32 +337,102 @@ function computeVerifierStrength(opts, briefText, digest) {
 /**
  * Main entry: extracts the 32-element structured feature vector, bounded brief text,
  * and explainable Context Digest summary from pre-launch inputs.
+ *
+ * When invoked in standalone brief-only mode (no `role`, `cwd`, `hasWorktree`,
+ * `verifyCmd`, or `verifierStrength`), all 32 slots match CDEngine `extractStructured32`
+ * (`src/export.zig` & `reference_loader.py`) identically. When `cwd` or `sessionDigest`
+ * are passed by Pi's live orchestrator, optional Channel 2/3 runtime slots are populated.
  */
 function extractRouterFeatures(input) {
 	const opts = input && typeof input === "object" ? input : {};
-	const briefClamped = clampBriefText(opts.instruction || "");
-	const actionMode = resolveActionMode(opts.actionMode, opts.role, Boolean(opts.hasWorktree));
+	const rawInstruction = String(opts.instruction || "");
+	const briefClamped = clampBriefText(rawInstruction);
+	const rawBuf = Buffer.from(rawInstruction, "utf8");
+	const capped = rawBuf.length > MAX_BRIEF_BYTES ? rawBuf.subarray(0, MAX_BRIEF_BYTES) : rawBuf;
+
+	const standaloneBriefOnly =
+		!opts.role &&
+		!opts.cwd &&
+		opts.hasWorktree === undefined &&
+		!opts.verifyCmd &&
+		opts.verifierStrength === undefined &&
+		!opts.actionMode;
+
+	const actionMode = resolveActionMode(opts.actionMode, opts.role, Boolean(opts.hasWorktree), standaloneBriefOnly);
 	const mentionedPaths = extractMentionedPaths(briefClamped);
+	const hasCwd = typeof opts.cwd === "string" && opts.cwd.trim().length > 0;
 	const digest = scanCodebaseDigest(opts.cwd, mentionedPaths);
+	if (!hasCwd || digest.primaryLanguage === "other") {
+		const inferred = inferLanguageFromBrief(rawInstruction);
+		if (inferred !== "other") digest.primaryLanguage = inferred;
+	}
+	if (typeof opts.language === "string" && opts.language.trim()) {
+		const lg = opts.language.trim().toLowerCase();
+		const LANG_ALIASES = {
+			rs: "rust", rust: "rust", zig: "zig",
+			c: "c", h: "c", cpp: "cpp", "c++": "cpp", cc: "cpp", cxx: "cpp", hpp: "cpp",
+			ts: "typescript", tsx: "typescript", typescript: "typescript",
+			js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", javascript: "javascript",
+			py: "python", python: "python",
+			go: "go", golang: "go", sh: "shell", bash: "shell", ps1: "shell", shell: "shell",
+			java: "jvm", kt: "jvm", kotlin: "jvm", scala: "jvm", jvm: "jvm",
+			wgsl: "gpu_shader", cu: "gpu_shader", glsl: "gpu_shader", hlsl: "gpu_shader", gpu_shader: "gpu_shader",
+		};
+		digest.primaryLanguage = LANG_ALIASES[lg] || lg;
+	}
 	const session = normalizeSessionDigest(opts.sessionDigest);
-	const verifierStrength = computeVerifierStrength({ ...opts, actionMode }, briefClamped, digest);
+	const verifierStrength = computeVerifierStrength({ ...opts, actionMode }, briefClamped, digest, standaloneBriefOnly);
 
-	const lineCount = briefClamped ? briefClamped.split("\n").length : 0;
-	const codeBlockCount = Math.floor((briefClamped.match(/```/g) || []).length / 2);
-	const checklistCount = (briefClamped.match(/^\s*(?:[-*]|\d+\.)\s+/gm) || []).length;
+	// Exact byte-level structure scan matching CDEngine src/export.zig & reference_loader.py
+	let lineCount = 1;
+	let backticks = 0;
+	let pathTokens = 0;
+	let checklistCount = 0;
+	let lineStart = true;
+	for (let i = 0; i < capped.length; i++) {
+		const ch = capped[i];
+		if (ch === 10) {
+			lineCount++;
+			lineStart = true;
+			continue;
+		}
+		if (lineStart && (ch === 45 || ch === 42) && i + 1 < capped.length && capped[i + 1] === 32) {
+			checklistCount++;
+			lineStart = false;
+		} else if (ch !== 32 && ch !== 9) {
+			lineStart = false;
+		}
+		if (i + 2 < capped.length && ch === 96 && capped[i + 1] === 96 && capped[i + 2] === 96) {
+			backticks++;
+			i += 2;
+		}
+		if (ch === 47 && i > 0 && i + 1 < capped.length) {
+			const p = capped[i - 1];
+			const q = capped[i + 1];
+			if (
+				((p >= 97 && p <= 122) || (p >= 65 && p <= 90) || p === 46 || p === 95) &&
+				((q >= 97 && q <= 122) || (q >= 65 && q <= 90) || q === 95)
+			) {
+				pathTokens++;
+			}
+		}
+	}
+	const codeBlockCount = Math.floor(backticks / 2);
+	const pathsCapped = Math.min(pathTokens, 64);
+	const effLen = effectiveLenBytes(capped);
 
-	const unsafeSignal = RE_UNSAFE_MEM.test(briefClamped) || digest.unsafeCount > 0 ? 1 : 0;
-	const concurrencySignal = RE_CONCURRENCY.test(briefClamped) || digest.concurrencyCount > 0 ? 1 : 0;
-	const gpuAlgoSignal = RE_GPU_ALGO.test(briefClamped) || digest.primaryLanguage === "gpu_shader" ? 1 : 0;
-	const securitySignal = RE_SECURITY.test(briefClamped) ? 1 : 0;
-	const parserTypeSignal = RE_PARSER_TYPE.test(briefClamped) ? 1 : 0;
-	const mechanicalSignal = RE_MECHANICAL.test(briefClamped) || opts.role === "awaiter" ? 1 : 0;
-	const reconSignal = RE_RECON.test(briefClamped) || actionMode === "read_only" ? 1 : 0;
+	const unsafeSignal = containsAnyWordCi(capped, KW_UNSAFE) || digest.unsafeCount > 0 ? 1 : 0;
+	const concurrencySignal = containsAnyWordCi(capped, KW_CONC) || digest.concurrencyCount > 0 ? 1 : 0;
+	const gpuAlgoSignal = containsAnyWordCi(capped, KW_GPU) || (hasCwd && digest.primaryLanguage === "gpu_shader") ? 1 : 0;
+	const securitySignal = containsAnyWordCi(capped, KW_SEC) ? 1 : 0;
+	const parserTypeSignal = containsAnyWordCi(capped, KW_PARSE) ? 1 : 0;
+	const mechanicalSignal = containsAnyWordCi(capped, KW_MECH) || opts.role === "awaiter" ? 1 : 0;
+	const reconSignal = containsAnyWordCi(capped, KW_RECON) || actionMode === "read_only" ? 1 : 0;
 
 	const rawAmbiguity =
-		(RE_AMBIGUOUS.test(briefClamped) ? 0.5 : 0.0) +
-		(mentionedPaths.length === 0 && actionMode !== "read_only" ? 0.35 : 0.0) +
-		(checklistCount === 0 && codeBlockCount === 0 && briefClamped.length < 180 ? 0.25 : 0.0);
+		(containsAnyWordCi(capped, KW_AMB) ? 0.5 : 0.0) +
+		(pathsCapped === 0 && actionMode !== "read_only" ? 0.35 : 0.0) +
+		(checklistCount === 0 && codeBlockCount === 0 && effLen < 180 ? 0.25 : 0.0);
 	const specAmbiguity = Math.min(1.0, rawAmbiguity);
 
 	const branchDensity = digest.targetLoc > 0 ? Math.min(1.0, digest.branchCount / Math.max(10, digest.targetLoc)) : 0;
@@ -296,18 +445,18 @@ function extractRouterFeatures(input) {
 			(actionMode === "read_only" ? 8_000 : 24_000),
 	);
 
-	// 32 deterministic structured features matching SPEC.md encoder dimensions.structuredCount = 32
+	// 32 deterministic structured features matching CDEngine r3.3 schema
 	const structured = new Float64Array(STRUCTURED_COUNT);
 	// Channel 1: Action / Risk / Brief Structure (0..13)
 	structured[0] = actionMode === "read_only" ? 1 : 0;
 	structured[1] = actionMode === "reversible_write" ? 1 : 0;
 	structured[2] = actionMode === "irreversible_or_shell" ? 1 : 0;
 	structured[3] = verifierStrength;
-	structured[4] = Math.log1p(briefClamped.length);
+	structured[4] = Math.log1p(effLen);
 	structured[5] = Math.log1p(lineCount);
 	structured[6] = Math.log1p(codeBlockCount);
-	structured[7] = Math.log1p(mentionedPaths.length);
-	structured[8] = Math.log1p(checklistCount);
+	structured[7] = Math.log1p(pathsCapped);
+	structured[8] = Math.log1p(Math.min(checklistCount, 64));
 	structured[9] = unsafeSignal;
 	structured[10] = concurrencySignal;
 	structured[11] = gpuAlgoSignal;
@@ -323,7 +472,10 @@ function extractRouterFeatures(input) {
 	structured[19] = branchDensity;
 	structured[20] = Math.log1p(digest.importCount);
 	structured[21] = Math.log1p(digest.unsafeCount + digest.concurrencyCount);
-	structured[22] = digest.hasTestDir || digest.testMarkerCount > 0 ? 1 : 0;
+	structured[22] =
+		opts.hasTests !== undefined
+			? (opts.hasTests ? 1 : 0)
+			: (standaloneBriefOnly || digest.hasTestDir || digest.testMarkerCount > 0 ? 1 : 0);
 	// Language one-hot (23..28)
 	const lang = digest.primaryLanguage;
 	structured[23] = lang === "rust" || lang === "zig" ? 1 : 0;
