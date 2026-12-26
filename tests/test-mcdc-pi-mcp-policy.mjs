@@ -203,6 +203,7 @@ assert.equal(p.validatePiSpawnArgs({ instruction: "hi", provider: "" }, 0).ok, f
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", thinking: 1 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", thinking: "turbo" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", cwd: "" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", thread: "" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", worktree_root: "" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", parent_ref: "" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", verify_cmd: "" }, 0).ok, false);
@@ -248,6 +249,7 @@ const fullSpawn = p.validatePiSpawnArgs(
 		provider: "openai-codex",
 		thinking: "medium",
 		cwd: "/repo",
+		thread: "Wave 1",
 		worktree_root: "/wt",
 		parent_ref: "main",
 		verify_cmd: "npm test",
@@ -491,5 +493,13 @@ assert.equal(
 );
 assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "agent_settled", aborted: true })).summary, "Agent settled (aborted)");
 assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "agent_settled", aborted: false })).summary, "Agent settled (idle)");
+
+// ── 11. extractTaskTitle ─────────────────────────────────────────────────────
+assert.equal(p.extractTaskTitle(null, "fallback-1"), "fallback-1");
+assert.equal(p.extractTaskTitle("   ", 42), "");
+assert.equal(p.extractTaskTitle("<context_pack>only context</context_pack>", "fb-ctx"), "fb-ctx");
+assert.equal(p.extractTaskTitle("<context_pack>only</context_pack>\n#\n- ", 123), "");
+assert.equal(p.extractTaskTitle("<context_pack>ctx</context_pack>\n\n###   \n- Fix #31 tonemap pass\nmore", "fb"), "Fix #31 tonemap pass");
+assert.equal(p.extractTaskTitle(`## ${"a".repeat(120)}`, "fb"), `${"a".repeat(95)}…`);
 
 console.log("✓ pi-mcp-policy MC/DC vectors passed");

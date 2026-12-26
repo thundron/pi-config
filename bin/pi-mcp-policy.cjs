@@ -356,6 +356,8 @@ function validatePiSpawnArgs(rawArgs, activeCount) {
 
   const cwd = parseOptionalNonEmptyString(rawArgs.cwd, "cwd");
   if (!cwd.ok) return cwd;
+  const thread = parseOptionalNonEmptyString(rawArgs.thread, "thread");
+  if (!thread.ok) return thread;
   const worktreeRoot = parseOptionalNonEmptyString(rawArgs.worktree_root, "worktree_root");
   if (!worktreeRoot.ok) return worktreeRoot;
   const parentRef = parseOptionalNonEmptyString(rawArgs.parent_ref, "parent_ref");
@@ -408,6 +410,7 @@ function validatePiSpawnArgs(rawArgs, activeCount) {
       provider: provider.value,
       thinking,
       cwd: cwd.value,
+      thread: thread.value,
       worktreeRoot: worktreeRoot.value,
       parentRef: parentRef.value,
       verifyCmd: verifyCmd.value,
@@ -891,6 +894,21 @@ function parseWorkerEventRecord(rawLine) {
   return null;
 }
 
+function extractTaskTitle(rawInstruction, fallbackId) {
+  if (typeof rawInstruction !== "string" || rawInstruction.trim().length === 0) {
+    return typeof fallbackId === "string" ? fallbackId : "";
+  }
+  const stripped = rawInstruction.replace(/<context_pack>[\s\S]*?<\/context_pack>/gi, "").trim();
+  const lines = stripped ? stripped.split(/\r?\n/) : [];
+  for (let i = 0; i < lines.length; i++) {
+    const clean = lines[i].replace(/^#+\s*/, "").replace(/^[-*]\s*/, "").trim();
+    if (clean.length > 0) {
+      return clean.length > 96 ? `${clean.slice(0, 95)}…` : clean;
+    }
+  }
+  return typeof fallbackId === "string" ? fallbackId : "";
+}
+
 function truncateResultText(text, maxChars) {
   const str = typeof text === "string" ? text : "";
   const limit = maxChars > 0 ? maxChars : MAX_RESULT_CHARS;
@@ -952,5 +970,6 @@ module.exports = {
   validateUiActionArgs,
   extractImagePathsFromText,
   parseWorkerEventRecord,
+  extractTaskTitle,
   truncateResultText,
 };

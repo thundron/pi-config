@@ -45,6 +45,7 @@ const {
   buildSubagentCliArgsFromSpawn,
   extractBoardMentions,
   extractImagePathsFromText,
+  extractTaskTitle,
   filterBoardEntries,
   formatContextSlice,
   hasBinaryNulByte,
@@ -72,7 +73,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "1.3.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
 const MAX_DIFF_PATCH_CHARS = 48_000;
@@ -304,6 +305,30 @@ function readWorkerEventsRange(eventsPath, sinceOffset) {
   }
 }
 
+function readHeadFileBounded(filePath, maxBytes) {
+  if (!filePath || !existsSync(filePath)) return "";
+  try {
+    const size = statSync(filePath).size;
+    if (size === 0) return "";
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(filePath, "r");
+    try {
+      let total = 0;
+      while (total < len) {
+        const n = readSync(fd, buf, total, len - total, total);
+        if (n <= 0) break;
+        total += n;
+      }
+      return buf.subarray(0, total).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
 function readTailFileBounded(filePath, maxBytes) {
   if (!filePath || !existsSync(filePath)) return "";
   try {
@@ -348,7 +373,27 @@ function loadImageArtifacts(paths, maxCount = 4) {
   return out;
 }
 
-function listDiskRuns(fleetHome, maxRuns = 16) {
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function readPidFile(filePath) {
+  if (!existsSync(filePath)) return 0;
+  try {
+    const n = Number(readFileSync(filePath, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function listDiskRuns(fleetHome, maxRuns = 24) {
   const runsDir = join(fleetHome, "runs");
   if (!existsSync(runsDir)) return [];
   let runNames;
@@ -384,16 +429,22 @@ function listDiskRuns(fleetHome, maxRuns = 16) {
       const stateDoc = readJsonSafe(join(aDir, "state.json"));
       const agentDoc = readJsonSafe(join(aDir, "agent.json"));
       if (!stateDoc && !agentDoc) continue;
+      const pid = readPidFile(join(aDir, "pi.pid"));
+      const alive = !stateDoc && isPidAlive(pid);
+      const status = (stateDoc && stateDoc.status) || (alive ? "running" : "stopped");
+      const instHead = readHeadFileBounded(join(aDir, "instruction.md"), 4096);
+      const agentIdResolved = (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid;
       const model = stateDoc
         ? [stateDoc.provider ? `${stateDoc.provider}/${stateDoc.model}` : stateDoc.model, stateDoc.thinking ? `:${stateDoc.thinking}` : ""].filter(Boolean).join("")
         : (agentDoc ? [agentDoc.provider ? `${agentDoc.provider}/${agentDoc.model}` : agentDoc.model, agentDoc.thinking ? `:${agentDoc.thinking}` : ""].filter(Boolean).join("") : "");
       agents.push({
-        agent_id: (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid,
+        agent_id: agentIdResolved,
         run_id: entry.name,
         mode: entry.name.startsWith("rpc-") ? "rpc" : "oneshot",
-        status: (stateDoc && stateDoc.status) || "unknown",
+        status,
         role: (stateDoc && stateDoc.role) || (agentDoc && agentDoc.role),
         model,
+        task_title: extractTaskTitle(instHead, agentIdResolved),
         cwd: (stateDoc && stateDoc.cwd) || (agentDoc && agentDoc.cwd),
         worktree: (stateDoc && stateDoc.worktree) || (agentDoc && agentDoc.worktree),
         branch: (stateDoc && stateDoc.branch) || (agentDoc && agentDoc.branch),
@@ -404,6 +455,7 @@ function listDiskRuns(fleetHome, maxRuns = 16) {
         partial_result: Boolean(stateDoc && stateDoc.partial_result),
         cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
         elapsed_ms: (stateDoc && stateDoc.wall_ms) || 0,
+        updated_at: new Date(entry.mtimeMs).toISOString(),
         error: stateDoc && stateDoc.error,
         events_path: join(aDir, "events.jsonl"),
         stderr_path: join(aDir, "stderr.log"),
@@ -454,6 +506,10 @@ function listDiskBoards(fleetHome, maxBoards = 20) {
 }
 
 async function collectScopedGitSummary(rec, includePatch = false) {
+  // Skip git diff attribution when a worker never executed a single turn or tool (e.g., auth_error / immediate spawn error).
+  if ((rec.turns || 0) === 0 && (rec.toolCalls || 0) === 0 && rec.status !== "running" && rec.status !== "idle") {
+    return undefined;
+  }
   const targetCwd = rec.worktree || rec.cwd;
   if (!targetCwd || !existsSync(targetCwd)) return undefined;
 
@@ -681,6 +737,7 @@ const TOOL_DEFINITIONS = [
         skip_recon: { type: "boolean", description: "Skip router Channel-4 recon check when brief is already scoped." },
         fallback_on_abstain: { type: "boolean", description: "Run safest eligible arm instead of abstaining." },
         board_id: { type: "string", description: "Optional shared swarm board ID. Enables board_post/board_read and automatic turn_end @self/@all inbox push." },
+        thread: { type: "string", description: "Optional human-readable thread/workstream name for grouping workers in the Pi Swarm Overview & Hive graph." },
         context_files: {
           type: "array",
           description: "Optional pre-sliced files to inline into the worker prompt (chunk-read, binary-safe, max 12 files / 128 KiB).",
@@ -875,6 +932,8 @@ const TOOL_DEFINITIONS = [
       properties: {
         board_id: { type: "string", description: "Optional shared board ID to focus initially." },
         agent_id: { type: "string", description: "Optional worker agent_id to inspect initially." },
+        title: { type: "string", description: "Optional human-readable swarm/sprint title for the Overview header." },
+        goal: { type: "string", description: "Optional 1-2 line sprint goal shown in the Overview GOAL card." },
       },
     },
     _meta: {
@@ -960,6 +1019,7 @@ function createMcpDispatcher(options = {}) {
   const spawnRpcChildFn = options.spawnRpcChildFn || defaultSpawnRpcProcess;
   const agents = new Map();
   const coordinatorBoardCursors = new Map();
+  const swarmMeta = { title: "", goal: "" };
   let seqCounter = 0;
 
   function defaultSpawnSubagentProcess(cliArgs, opts) {
@@ -1017,6 +1077,8 @@ function createMcpDispatcher(options = {}) {
       status: rec.status,
       role: rec.role,
       model: rec.resolvedModel || rec.requestedModel,
+      task_title: rec.taskTitle || rec.id,
+      thread: rec.thread || rec.boardId || rec.role || "General",
       cwd: rec.cwd,
       board_id: rec.boardId,
       session_file: rec.sessionFile,
@@ -1033,6 +1095,8 @@ function createMcpDispatcher(options = {}) {
       cost_usd: Number(rec.costUsd.toFixed(6)),
       error_streak: rec.errorStreak,
       last_tool: rec.lastTool,
+      started_at: new Date(rec.startedAt).toISOString(),
+      ended_at: rec.endedAt ? new Date(rec.endedAt).toISOString() : undefined,
       elapsed_ms: Math.max(0, (rec.endedAt || now) - rec.startedAt),
       verify_ok: rec.verifyOk,
       route_decision: rec.routeDecision,
@@ -1133,6 +1197,8 @@ function createMcpDispatcher(options = {}) {
       runId: undefined,
       status: "running",
       role: spec.role,
+      taskTitle: extractTaskTitle(spec.instruction, agentId),
+      thread: spec.thread || spec.boardId || undefined,
       requestedModel: spec.model,
       resolvedModel: undefined,
       provider: spec.provider,
@@ -1373,6 +1439,8 @@ function createMcpDispatcher(options = {}) {
       runId,
       status: "running",
       role: spec.role,
+      taskTitle: extractTaskTitle(spec.instruction, agentId),
+      thread: spec.thread || spec.boardId || undefined,
       requestedModel: spec.model,
       resolvedModel: resolvedModelTag,
       provider: modelRes.model.provider,
@@ -1771,6 +1839,7 @@ function createMcpDispatcher(options = {}) {
       instruction: packed.instruction,
       id: agentId,
       boardId: prev.boardId,
+      thread: prev.thread,
       role: prev.role,
       model: prev.resolvedModel || prev.requestedModel || "auto",
       provider: prev.provider,
@@ -2231,9 +2300,21 @@ function createMcpDispatcher(options = {}) {
 
     const boards = listDiskBoards(fleetHome);
     const diskRuns = includeDiskRuns ? listDiskRuns(fleetHome) : [];
+    const seenLive = new Set(liveAgents.map((a) => `${a.run_id || ""}::${a.agent_id}`));
+    const mergedRecent = [...liveAgents];
+    for (const run of diskRuns) {
+      for (const da of run.agents) {
+        const key = `${da.run_id || ""}::${da.agent_id}`;
+        if (!seenLive.has(key)) mergedRecent.push(da);
+      }
+    }
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
+      meta: {
+        title: swarmMeta.title || (boards[0] ? boards[0].board_id : "Pi Swarm"),
+        goal: swarmMeta.goal || "",
+      },
       kpis: {
         active: runningCount + idleCount,
         running: runningCount,
@@ -2247,6 +2328,7 @@ function createMcpDispatcher(options = {}) {
         cost_by_provider: costByProvider,
       },
       live_agents: liveAgents,
+      recent_agents: mergedRecent.slice(0, 40),
       ownership,
       boards,
       disk_runs: diskRuns,
@@ -2254,6 +2336,12 @@ function createMcpDispatcher(options = {}) {
   }
 
   function handlePiOpenUi(rawArgs) {
+    if (rawArgs && typeof rawArgs.title === "string" && rawArgs.title.trim()) {
+      swarmMeta.title = rawArgs.title.trim();
+    }
+    if (rawArgs && typeof rawArgs.goal === "string" && rawArgs.goal.trim()) {
+      swarmMeta.goal = rawArgs.goal.trim();
+    }
     const snap = buildUiSnapshot(true);
     const focusBoard = rawArgs && typeof rawArgs.board_id === "string" ? rawArgs.board_id.trim() : undefined;
     const focusAgent = rawArgs && typeof rawArgs.agent_id === "string" ? rawArgs.agent_id.trim() : undefined;

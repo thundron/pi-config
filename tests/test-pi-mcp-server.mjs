@@ -61,6 +61,9 @@ try {
 				if (mode === "hang") {
 					console.log(JSON.stringify({ type: "start", run_id: "r-hang", id: "hang1", model: "openai-codex/gpt-6.2-sol:low" }));
 					setInterval(() => {}, 10_000);
+				} else if (mode === "auth_error") {
+					console.log(JSON.stringify({ type: "start", run_id: "r-auth", id: "auth-w", model: "openai-codex/gpt-6.2-sol:low" }));
+					console.log(JSON.stringify({ type: "result", run_id: "r-auth", id: "auth-w", status: "auth_error", provider: "openai-codex", model: "gpt-6.2-sol", turns: 0, tool_calls: 0, cost_usd: 0, error: "401 unauthorized" }));
 				} else {
 					console.log(JSON.stringify({ type: "start", run_id: "r-1", id: "w1", model: "openai-codex/gpt-6.2-sol:medium", events_path: "/tmp/ev.jsonl" }));
 					console.log(JSON.stringify({ type: "turn", id: "w1", turn: 1, tool_calls: 1, cost_usd: 0.0025 }));
@@ -186,8 +189,9 @@ try {
 		allow_write: ["src/a.txt"],
 		deny_commands: ["cargo", "rustc"],
 		board_id: "wave-e2e",
+		thread: "Core Edits",
 		context_files: [{ path: "src/a.txt", start_line: 2, end_line: 3 }],
-		instruction: "Edit a.txt",
+		instruction: "# Edit a.txt\nPolish line 2",
 	});
 	assert.equal(sp1.isError, false);
 	assert.ok(sp1.data.session_file);
@@ -299,15 +303,42 @@ try {
 	assert.equal(closeRes.isError, false);
 	assert.equal(closeRes.data.status, "closing");
 
-	// 6b. MCP App UI tools: pi_open_ui, pi_ui_snapshot, pi_ui_worker_detail, pi_ui_board_tail, pi_ui_action
+	// 6b. 0-turn failed worker must NOT falsely attribute pre-existing git edits
+	process.env.TEST_CHILD_MODE = "auth_error";
+	const authSpawn = await callTool("pi_spawn", {
+		id: "auth-w",
+		role: "worker",
+		cwd: workDir,
+		allow_write: ["src/a.txt"],
+		board_id: "wave-e2e",
+		thread: "Auth Check",
+		instruction: "Should fail before editing",
+	});
+	assert.equal(authSpawn.isError, false);
+	const authWait = await callTool("pi_wait", { agent_ids: ["auth-w"], mode: "all", timeout_ms: 5_000 });
+	delete process.env.TEST_CHILD_MODE;
+	assert.equal(authWait.data.outcome, "settled");
+	assert.equal(authWait.data.settled[0].status, "auth_error");
+	assert.equal(authWait.data.settled[0].git, undefined, "0-turn auth_error worker must not report pre-existing git diff");
+
+	// 6c. MCP App UI tools: pi_open_ui (with title/goal), pi_ui_snapshot, pi_ui_worker_detail, pi_ui_board_tail, pi_ui_action
 	const openUiResp = await dispatcher.handleJsonRpcMessage({
 		id: 200,
 		isNotification: false,
 		method: "tools/call",
-		params: { name: "pi_open_ui", arguments: { board_id: "wave-e2e" } },
+		params: { name: "pi_open_ui", arguments: { board_id: "wave-e2e", title: "Sprint E2E", goal: "Verify 4-tab UI metadata" } },
 	});
 	assert.equal(openUiResp.result.structuredContent.focus_board_id, "wave-e2e");
+	assert.equal(openUiResp.result.structuredContent.meta.title, "Sprint E2E");
+	assert.equal(openUiResp.result.structuredContent.meta.goal, "Verify 4-tab UI metadata");
 	assert.ok(openUiResp.result.structuredContent.live_agents.length >= 2);
+	assert.ok(Array.isArray(openUiResp.result.structuredContent.recent_agents));
+	const w1Snap = openUiResp.result.structuredContent.live_agents.find((a) => a.agent_id === "w1");
+	assert.equal(w1Snap.task_title, "Follow-up polish");
+	assert.equal(w1Snap.thread, "Core Edits");
+	const authSnap = openUiResp.result.structuredContent.live_agents.find((a) => a.agent_id === "auth-w");
+	assert.equal(authSnap.task_title, "Should fail before editing");
+	assert.equal(authSnap.thread, "Auth Check");
 
 	const detailResp = await dispatcher.handleJsonRpcMessage({
 		id: 201,
@@ -317,6 +348,14 @@ try {
 	});
 	assert.deepEqual(detailResp.result.structuredContent.git.files_changed, ["src/a.txt"]);
 	assert.match(detailResp.result.structuredContent.git.diff_patch, /line2-edited/);
+
+	const authDetailResp = await dispatcher.handleJsonRpcMessage({
+		id: 203,
+		isNotification: false,
+		method: "tools/call",
+		params: { name: "pi_ui_worker_detail", arguments: { agent_id: "auth-w", include_diff: true } },
+	});
+	assert.equal(authDetailResp.result.structuredContent.git, undefined);
 
 	const uiActResp = await dispatcher.handleJsonRpcMessage({
 		id: 202,
