@@ -319,7 +319,7 @@ function hexPathD(pts) {
 	return `${pts.map(([x, y], idx) => `${idx === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ")} Z`;
 }
 
-function embedPixelSpriteInSvg(parent, agentId, x, y, size) {
+export function embedPixelSpriteInSvg(parent, agentId, x, y, size) {
 	const g = svgEl("g", { transform: `translate(${x.toFixed(1)},${y.toFixed(1)})` });
 	const isCoord = String(agentId || "").toLowerCase() === "coordinator";
 	const pal = getAgentPalette(agentId);
@@ -686,4 +686,91 @@ export function renderMentionsSvg(container, data) {
 
 	container.appendChild(svg);
 	return svg;
+}
+
+/**
+ * Bruls-Huizing-van Wijk squarified treemap layout.
+ * @param {Array<{weight: number}>} items
+ * @param {number} x
+ * @param {number} y
+ * @param {number} w
+ * @param {number} h
+ * @returns {Array<{item: any, x: number, y: number, w: number, h: number}>}
+ */
+export function computeSquarifiedTreemap(items, x, y, w, h) {
+	if (!Array.isArray(items) || items.length === 0 || w <= 1 || h <= 1) return [];
+	const weighted = items
+		.map((item) => ({ item, weight: Math.max(0.01, Number(item.weight) || 1) }))
+		.sort((a, b) => b.weight - a.weight);
+	const total = weighted.reduce((acc, it) => acc + it.weight, 0);
+	const areaScale = (w * h) / (total || 1);
+	const scaled = weighted.map((it) => ({ item: it.item, area: it.weight * areaScale }));
+
+	const out = [];
+	let rx = x;
+	let ry = y;
+	let rw = w;
+	let rh = h;
+	let idx = 0;
+
+	function worstRatio(row, shortSide) {
+		if (row.length === 0 || shortSide <= 0) return Infinity;
+		let sum = 0;
+		let maxA = 0;
+		let minA = Infinity;
+		for (const r of row) {
+			sum += r.area;
+			if (r.area > maxA) maxA = r.area;
+			if (r.area < minA) minA = r.area;
+		}
+		if (sum <= 0 || minA <= 0) return Infinity;
+		const s2 = shortSide * shortSide;
+		return Math.max((s2 * maxA) / (sum * sum), (sum * sum) / (s2 * minA));
+	}
+
+	function layoutRow(row) {
+		const rowArea = row.reduce((acc, r) => acc + r.area, 0);
+		if (rw >= rh) {
+			// Vertical strip on left
+			const stripW = rh > 0 ? rowArea / rh : 0;
+			let cy = ry;
+			for (const r of row) {
+				const ch = stripW > 0 ? r.area / stripW : 0;
+				out.push({ item: r.item, x: rx, y: cy, w: Math.max(0, stripW), h: Math.max(0, ch) });
+				cy += ch;
+			}
+			rx += stripW;
+			rw = Math.max(0, rw - stripW);
+		} else {
+			// Horizontal strip on top
+			const stripH = rw > 0 ? rowArea / rw : 0;
+			let cx = rx;
+			for (const r of row) {
+				const cw = stripH > 0 ? r.area / stripH : 0;
+				out.push({ item: r.item, x: cx, y: ry, w: Math.max(0, cw), h: Math.max(0, stripH) });
+				cx += cw;
+			}
+			ry += stripH;
+			rh = Math.max(0, rh - stripH);
+		}
+	}
+
+	while (idx < scaled.length) {
+		const shortSide = Math.min(rw, rh);
+		if (shortSide <= 0.5) break;
+		const row = [scaled[idx++]];
+		let bestWorst = worstRatio(row, shortSide);
+		while (idx < scaled.length) {
+			const candidate = [...row, scaled[idx]];
+			const nextWorst = worstRatio(candidate, shortSide);
+			if (nextWorst <= bestWorst) {
+				row.push(scaled[idx++]);
+				bestWorst = nextWorst;
+			} else {
+				break;
+			}
+		}
+		layoutRow(row);
+	}
+	return out;
 }

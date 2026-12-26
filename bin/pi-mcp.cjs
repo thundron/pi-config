@@ -73,7 +73,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.3.0";
+const SERVER_VERSION = "1.4.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
 const MAX_DIFF_PATCH_CHARS = 48_000;
@@ -434,6 +434,18 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
       const status = (stateDoc && stateDoc.status) || (alive ? "running" : "stopped");
       const instHead = readHeadFileBounded(join(aDir, "instruction.md"), 4096);
       const agentIdResolved = (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid;
+      let agentMtimeMs = entry.mtimeMs;
+      let stateMtimeMs = 0;
+      let eventsBytes = 0;
+      try { agentMtimeMs = statSync(join(aDir, "agent.json")).mtimeMs; } catch { /* ignore */ }
+      if (stateDoc) {
+        try { stateMtimeMs = statSync(join(aDir, "state.json")).mtimeMs; } catch { /* ignore */ }
+      }
+      try { eventsBytes = statSync(join(aDir, "events.jsonl")).size; } catch { /* ignore */ }
+      const rawWallMs = (stateDoc && typeof stateDoc.wall_ms === "number" && stateDoc.wall_ms > 0) ? stateDoc.wall_ms : 0;
+      const endedMs = stateDoc ? (stateMtimeMs || entry.mtimeMs) : (alive ? undefined : entry.mtimeMs);
+      const startedMs = (rawWallMs > 0 && endedMs) ? Math.max(0, endedMs - rawWallMs) : agentMtimeMs;
+      const elapsedMs = rawWallMs || (endedMs ? Math.max(0, endedMs - startedMs) : Math.max(0, Date.now() - startedMs));
       const model = stateDoc
         ? [stateDoc.provider ? `${stateDoc.provider}/${stateDoc.model}` : stateDoc.model, stateDoc.thinking ? `:${stateDoc.thinking}` : ""].filter(Boolean).join("")
         : (agentDoc ? [agentDoc.provider ? `${agentDoc.provider}/${agentDoc.model}` : agentDoc.model, agentDoc.thinking ? `:${agentDoc.thinking}` : ""].filter(Boolean).join("") : "");
@@ -452,10 +464,13 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
         turns: (stateDoc && stateDoc.turns) || 0,
         tool_calls: (stateDoc && stateDoc.tool_calls) || 0,
         stream_chars: (stateDoc && stateDoc.stream_chars) || 0,
+        events_bytes: eventsBytes,
         partial_result: Boolean(stateDoc && stateDoc.partial_result),
         cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
-        elapsed_ms: (stateDoc && stateDoc.wall_ms) || 0,
-        updated_at: new Date(entry.mtimeMs).toISOString(),
+        started_at: new Date(startedMs).toISOString(),
+        ended_at: endedMs ? new Date(endedMs).toISOString() : undefined,
+        elapsed_ms: elapsedMs,
+        updated_at: new Date(endedMs || entry.mtimeMs).toISOString(),
         error: stateDoc && stateDoc.error,
         events_path: join(aDir, "events.jsonl"),
         stderr_path: join(aDir, "stderr.log"),
