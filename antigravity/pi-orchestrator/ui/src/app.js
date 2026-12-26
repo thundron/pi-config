@@ -1,6 +1,6 @@
-// Pi Swarm Studio — Spatial Mission Control MCP App UI (v1.5.0)
-// Zero-list default, zero native <select> popups, zero-jank in-place telemetry patching,
-// corner-anchored morphing canvas controls, Perfetto swimlanes, squarified codebase treemap.
+// Pi Swarm Studio — Retained-Mode Spatial Mission Control MCP App UI (v1.6.0)
+// True keyed retained scene graph on Canvas (zero drag loss, zero boot jump, live edge bending)
+// + delta-only reconciliation across Header HUD, Board Feed, Inspector Drawer, Timeline, and Territory.
 
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import {
@@ -9,34 +9,29 @@ import {
 	renderRichMarkdown,
 } from "./render-helpers.js";
 import {
-	patchSpatialTelemetry,
-	renderSpatialCanvas,
+	SpatialCanvasEngine,
 	renderTerritoryView,
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const app = new App({ name: "Pi Swarm Studio", version: "1.5.0" }, {});
+const app = new App({ name: "Pi Swarm Studio", version: "1.6.0" }, {});
 
 const state = {
 	snapshot: null,
 	lens: "canvas", // "canvas" | "timeline" | "territory" | "board"
 	canvasLayout: "orbit", // "orbit" | "hive" | "mentions"
-	canvasViewports: {
-		orbit: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false, isInteracting: false },
-		hive: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false, isInteracting: false },
-		mentions: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false, isInteracting: false },
-	},
 	hideInactive: false,
 	expandAll: true,
-	replayMode: false, // morphs bottom-center dock between Quick Broadcast and Time-Travel Scrubber
+	replayMode: false,
 
 	// Timeline lens controls
-	timelineRange: "wave", // "wave" | "1h" | "all"
-	timelineZoom: 1, // 1 | 2 | 4
+	timelineRange: "wave",
+	timelineZoom: 1,
+	timelineHovering: false,
 
 	// Territory lens controls
-	territoryMode: "files", // "files" | "spend"
-	territoryMetric: "cost", // "cost" | "duration" | "turns"
+	territoryMode: "files",
+	territoryMetric: "cost",
 
 	// Replay scrubber
 	replayLive: true,
@@ -44,7 +39,6 @@ const state = {
 	replayPlaying: false,
 	replayTimer: null,
 	replaySpeed: 1,
-	lastCanvasSvg: null,
 
 	// Board state
 	selectedBoardId: "",
@@ -55,7 +49,7 @@ const state = {
 	boardTo: "",
 	boardFollow: true,
 	boardFiltersOpen: false,
-	composerMode: "board", // "board" | "rpc"
+	composerMode: "board",
 	rpcTargetId: "",
 	rpcBehavior: "steer",
 	tickerExpanded: false,
@@ -72,14 +66,33 @@ const state = {
 	timelineFilter: "all",
 	timelineSearch: "",
 
-	// Host & polling
+	// Delta fingerprints (prevent redundant DOM churn!)
+	hudActiveKey: "",
+	hudDoneKey: "",
+	tickerKey: "",
+	replayCardKey: "",
+	boardFilterKey: "",
+	boardRenderedCount: 0,
+	boardChipsKey: "",
+	drawerHeaderKey: "",
+	drawerBodyKey: "",
+	drawerFooterKey: "",
+	timelineKey: "",
+	territoryKey: "",
+
 	caps: {},
 	pollTimer: null,
 	toastTimer: null,
-	lastStructuralKey: "",
 };
 
 const $ = (id) => document.getElementById(id);
+let canvasEngine = null;
+
+function setText(el, val) {
+	if (!el) return;
+	const s = String(val ?? "");
+	if (el.textContent !== s) el.textContent = s;
+}
 
 function fmtCost(v) {
 	const n = Number(v) || 0;
@@ -143,7 +156,7 @@ function showToast(msg, isErr = false) {
 	}, 2600);
 }
 
-// ── CUSTOM OBSIDIAN GLASS POPOVER MENU (ZERO NATIVE <SELECT> CHROME) ─────────
+// ── CUSTOM OBSIDIAN GLASS POPOVER MENU ───────────────────────────────────────
 
 let activeMenuCleanup = null;
 
@@ -321,71 +334,79 @@ function getBoardParticipantSet() {
 
 // ── FLOATING HOVER MICRO-CARD ────────────────────────────────────────────────
 
+let lastHoverAgentKey = "";
+
 function showHoverCard(agent, pos) {
 	const card = $("hoverCard");
 	if (!card) return;
 	if (!agent || !pos) {
+		lastHoverAgentKey = "";
 		card.classList.add("hidden");
 		return;
 	}
-	card.textContent = "";
 
-	const top = document.createElement("div");
-	top.className = "hc-top";
-	top.appendChild(createAvatarSvg(agent.agent_id, 26));
-	const titles = document.createElement("div");
-	titles.className = "hc-titles";
-	const name = document.createElement("div");
-	name.className = "hc-name";
-	name.textContent = `@${agent.agent_id}`;
-	const meta = document.createElement("div");
-	meta.className = "hc-meta";
-	meta.textContent = `${agent.status} · ${agent.role || "worker"} · ${agent.model || "auto"}`;
-	titles.append(name, meta);
-	top.appendChild(titles);
-	card.appendChild(top);
+	const key = `${agent.agent_id}|${agent.status}|${agent.last_tool || ""}|${agent.turns}|${agent.tool_calls}|${agent.elapsed_ms}|${agent._focusFile || ""}`;
+	if (key !== lastHoverAgentKey) {
+		lastHoverAgentKey = key;
+		card.textContent = "";
 
-	if (agent._focusFile) {
-		const fp = document.createElement("div");
-		fp.className = "hc-scope";
-		fp.textContent = agent._focusFile;
-		card.appendChild(fp);
+		const top = document.createElement("div");
+		top.className = "hc-top";
+		top.appendChild(createAvatarSvg(agent.agent_id, 26));
+		const titles = document.createElement("div");
+		titles.className = "hc-titles";
+		const name = document.createElement("div");
+		name.className = "hc-name";
+		name.textContent = `@${agent.agent_id}`;
+		const meta = document.createElement("div");
+		meta.className = "hc-meta";
+		meta.textContent = `${agent.status} · ${agent.role || "worker"} · ${agent.model || "auto"}`;
+		titles.append(name, meta);
+		top.appendChild(titles);
+		card.appendChild(top);
+
+		if (agent._focusFile) {
+			const fp = document.createElement("div");
+			fp.className = "hc-scope";
+			fp.textContent = agent._focusFile;
+			card.appendChild(fp);
+		}
+
+		if (agent.task_title && agent.task_title !== agent.agent_id) {
+			const task = document.createElement("div");
+			task.className = "hc-task";
+			task.textContent = agent.task_title;
+			card.appendChild(task);
+		}
+
+		const stats = document.createElement("div");
+		stats.className = "hc-stats";
+		const chips = [
+			agent.last_tool && agent.status === "running" ? agent.last_tool : `${agent.turns || 0} turns`,
+			`${agent.tool_calls || 0} tools`,
+			fmtDur(agent.elapsed_ms),
+			fmtCost(agent.cost_usd),
+		];
+		for (const c of chips) {
+			const s = document.createElement("span");
+			s.className = "hc-chip";
+			s.textContent = c;
+			stats.appendChild(s);
+		}
+		card.appendChild(stats);
+
+		if (!agent._focusFile && Array.isArray(agent.allow_write) && agent.allow_write.length > 0) {
+			const scope = document.createElement("div");
+			scope.className = "hc-scope";
+			scope.textContent = `Owns: ${agent.allow_write.slice(0, 2).join(", ")}${agent.allow_write.length > 2 ? ` +${agent.allow_write.length - 2}` : ""}`;
+			card.appendChild(scope);
+		}
+
+		const hint = document.createElement("div");
+		hint.className = "hc-hint";
+		hint.textContent = state.lens === "canvas" ? "Click to inspect · Drag to arrange" : "Click to inspect in drawer";
+		card.appendChild(hint);
 	}
-
-	if (agent.task_title && agent.task_title !== agent.agent_id) {
-		const task = document.createElement("div");
-		task.className = "hc-task";
-		task.textContent = agent.task_title;
-		card.appendChild(task);
-	}
-
-	const stats = document.createElement("div");
-	stats.className = "hc-stats";
-	const chips = [
-		agent.last_tool && agent.status === "running" ? agent.last_tool : `${agent.turns || 0} turns`,
-		`${agent.tool_calls || 0} tools`,
-		fmtDur(agent.elapsed_ms),
-		fmtCost(agent.cost_usd),
-	];
-	for (const c of chips) {
-		const s = document.createElement("span");
-		s.className = "hc-chip";
-		s.textContent = c;
-		stats.appendChild(s);
-	}
-	card.appendChild(stats);
-
-	if (!agent._focusFile && Array.isArray(agent.allow_write) && agent.allow_write.length > 0) {
-		const scope = document.createElement("div");
-		scope.className = "hc-scope";
-		scope.textContent = `Owns: ${agent.allow_write.slice(0, 2).join(", ")}${agent.allow_write.length > 2 ? ` +${agent.allow_write.length - 2}` : ""}`;
-		card.appendChild(scope);
-	}
-
-	const hint = document.createElement("div");
-	hint.className = "hc-hint";
-	hint.textContent = state.lens === "canvas" ? "Click to inspect · Drag to arrange" : "Click to inspect in drawer";
-	card.appendChild(hint);
 
 	const vw = window.innerWidth || 960;
 	const vh = window.innerHeight || 640;
@@ -396,7 +417,7 @@ function showHoverCard(agent, pos) {
 	card.classList.remove("hidden");
 }
 
-// ── HEADER HUD (UNIFIED TITLE/BOARD SWITCHER — ZERO DUPLICATION) ─────────────
+// ── DELTA-ONLY HEADER HUD ────────────────────────────────────────────────────
 
 function renderHeaderHud() {
 	const snap = state.snapshot;
@@ -412,17 +433,16 @@ function renderHeaderHud() {
 		brand.appendChild(createAvatarSvg("coordinator", 24));
 	}
 
-	// Unified Title + Wave Switcher: NEVER duplicates wave name!
 	const customTitleEl = $("customSwarmTitle");
 	if (customTitleEl) {
-		customTitleEl.textContent = hasDistinctTitle ? metaTitle : "";
+		setText(customTitleEl, hasDistinctTitle ? metaTitle : "");
 		customTitleEl.classList.toggle("hidden", !hasDistinctTitle);
 	}
 	const switcherBtn = $("boardSwitcherBtn");
 	const switcherLbl = $("boardSwitcherLabel");
 	const switcherChev = $("boardSwitcherChevron");
 	if (switcherBtn && switcherLbl) {
-		switcherLbl.textContent = activeBoardId || "Pi Swarm";
+		setText(switcherLbl, activeBoardId || "Pi Swarm");
 		switcherBtn.classList.toggle("is-primary-title", !hasDistinctTitle);
 		switcherBtn.disabled = boards.length <= 1;
 		if (switcherChev) switcherChev.classList.toggle("hidden", boards.length <= 1);
@@ -435,48 +455,48 @@ function renderHeaderHud() {
 	const totalCost = getAllRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
 	const maxSlots = snap.kpis?.max_concurrent || 12;
 
-	const activeDial = $("dialActive");
-	if (activeDial) {
-		activeDial.textContent = "";
-		activeDial.appendChild(createProgressRingSvg(active, maxSlots, 17));
-		const span = document.createElement("span");
-		span.textContent = `${active}/${maxSlots}`;
-		activeDial.appendChild(span);
-		activeDial.classList.toggle("is-hot", active > 0);
+	const activeKey = `${active}/${maxSlots}`;
+	if (activeKey !== state.hudActiveKey) {
+		state.hudActiveKey = activeKey;
+		const activeDial = $("dialActive");
+		if (activeDial) {
+			activeDial.textContent = "";
+			activeDial.appendChild(createProgressRingSvg(active, maxSlots, 17));
+			const span = document.createElement("span");
+			span.textContent = activeKey;
+			activeDial.appendChild(span);
+			activeDial.classList.toggle("is-hot", active > 0);
+		}
 	}
 
-	const doneDial = $("dialDone");
-	if (doneDial) {
-		doneDial.textContent = "";
-		doneDial.appendChild(createProgressRingSvg(done, Math.max(1, total), 17));
-		const span = document.createElement("span");
-		span.textContent = `${done}/${total}`;
-		doneDial.appendChild(span);
+	const doneKey = `${done}/${total}`;
+	if (doneKey !== state.hudDoneKey) {
+		state.hudDoneKey = doneKey;
+		const doneDial = $("dialDone");
+		if (doneDial) {
+			doneDial.textContent = "";
+			doneDial.appendChild(createProgressRingSvg(done, Math.max(1, total), 17));
+			const span = document.createElement("span");
+			span.textContent = doneKey;
+			doneDial.appendChild(span);
+		}
 	}
 
-	const costEl = $("dialCost");
-	if (costEl) costEl.textContent = fmtCost(totalCost);
+	setText($("dialCost"), fmtCost(totalCost));
 
 	const livePill = $("livePill");
 	if (livePill) {
 		livePill.classList.toggle("idle", active === 0);
-		livePill.querySelector(".live-text").textContent = active > 0 ? "Live" : "Idle";
+		setText(livePill.querySelector(".live-text"), active > 0 ? "Live" : "Idle");
 	}
 
-	const bc = $("boardTabCount");
-	if (bc) bc.textContent = state.boardEntries.length > 0 ? String(state.boardEntries.length) : "";
+	setText($("boardTabCount"), state.boardEntries.length > 0 ? String(state.boardEntries.length) : "");
 }
 
-// ── LENS 1: SPATIAL CANVAS (ZERO-JANK STRUCTURAL VS TELEMETRY SPLIT) ─────────
+// ── LENS 1: RETAINED-MODE SPATIAL CANVAS ─────────────────────────────────────
 
-function renderCanvasLens(force = false) {
-	const mount = $("canvasMount");
-	if (!mount) return;
-
-	const vp = state.canvasViewports[state.canvasLayout];
-	// Never tear down or jitter while user is actively dragging/panning!
-	if (!force && vp.isInteracting) return;
-
+function syncCanvasLens() {
+	if (!canvasEngine) return;
 	const agents = getUniqueAgents();
 	const entries = state.boardEntries;
 	const maxIdx = Math.max(0, entries.length - 1);
@@ -486,27 +506,7 @@ function renderCanvasLens(force = false) {
 	const stepsUpToCursor = entries.length > 0 ? entries.slice(0, state.replayIndex + 1) : [];
 	const activeStep = entries.length > 0 ? entries[state.replayIndex] : null;
 
-	// Structural key: only changes when topology/statuses/selection/replay step actually changes!
-	const structuralKey = JSON.stringify({
-		layout: state.canvasLayout,
-		hide: state.hideInactive,
-		exp: state.expandAll,
-		sel: state.drawerAgentId,
-		idx: state.replayIndex,
-		ec: entries.length,
-		board: state.selectedBoardId,
-		roster: agents.map((a) => [a.agent_id, a.status, a.allow_write?.length || 0]),
-	});
-
-	if (!force && structuralKey === state.lastStructuralKey && state.lastCanvasSvg && state.canvasLayout === "orbit") {
-		// In-place 0-jank telemetry patch! Keeps pulse rings, equalizers, and light-packets silky!
-		patchSpatialTelemetry(state.lastCanvasSvg, agents);
-		updateCanvasControls(entries, activeStep);
-		return;
-	}
-	state.lastStructuralKey = structuralKey;
-
-	state.lastCanvasSvg = renderSpatialCanvas(mount, {
+	canvasEngine.sync({
 		agents,
 		boardParticipants: getBoardParticipantSet(),
 		activeStep,
@@ -514,11 +514,7 @@ function renderCanvasLens(force = false) {
 		layout: state.canvasLayout,
 		hideInactive: state.hideInactive,
 		expandAll: state.expandAll,
-		viewport: vp,
 		selectedId: state.drawerAgentId,
-		onSelectAgent: (id, tab) => openDrawer(id, tab),
-		onViewportChange: () => updateZoomLabel(),
-		onHoverAgent: (agent, pos) => showHoverCard(agent, pos),
 	});
 
 	updateCanvasControls(entries, activeStep);
@@ -526,44 +522,42 @@ function renderCanvasLens(force = false) {
 }
 
 function updateZoomLabel() {
-	const lbl = $("zoomPct");
-	if (!lbl) return;
-	const vp = state.canvasViewports[state.canvasLayout];
-	lbl.textContent = `${Math.round((vp?.scale || 1) * 100)}%`;
+	if (!canvasEngine) return;
+	setText($("zoomPct"), `${Math.round(canvasEngine.getScale() * 100)}%`);
 }
 
 function updateCanvasControls(entries, activeStep) {
-	// Morphing center capsule: Quick Broadcast vs Replay Scrubber
 	$("broadcastMode")?.classList.toggle("hidden", state.replayMode);
 	$("replayBarMode")?.classList.toggle("hidden", !state.replayMode);
 
-	const replayBtnCount = $("replayEnterCount");
-	if (replayBtnCount) replayBtnCount.textContent = entries.length > 0 ? String(entries.length) : "";
-	const replayEnter = $("replayEnterBtn");
-	if (replayEnter) replayEnter.classList.toggle("hidden", entries.length === 0);
+	setText($("replayEnterCount"), entries.length > 0 ? String(entries.length) : "");
+	$("replayEnterBtn")?.classList.toggle("hidden", entries.length === 0);
 
 	const slider = $("replaySlider");
 	if (slider) {
-		slider.max = String(Math.max(0, entries.length - 1));
-		slider.value = String(state.replayIndex);
+		const maxStr = String(Math.max(0, entries.length - 1));
+		if (slider.max !== maxStr) slider.max = maxStr;
+		const valStr = String(state.replayIndex);
+		if (slider.value !== valStr) slider.value = valStr;
 		slider.disabled = entries.length <= 1;
 	}
 	const playBtn = $("replayPlay");
 	if (playBtn) playBtn.dataset.playing = state.replayPlaying ? "1" : "0";
-	const liveBtn = $("replayLiveBtn");
-	if (liveBtn) liveBtn.classList.toggle("active", state.replayLive);
+	$("replayLiveBtn")?.classList.toggle("active", state.replayLive);
 
-	const info = $("replayStamp");
-	if (info) {
-		info.textContent = activeStep
+	setText(
+		$("replayStamp"),
+		activeStep
 			? `#${state.replayIndex + 1}/${entries.length} · ${fmtClock(activeStep.ts)} (${fmtDelta(entries[0]?.ts, activeStep.ts)})`
-			: "No events";
-	}
+			: "No events",
+	);
 
-	// Top subtle comms ticker (live mode)
+	// Delta-guarded Comms Ticker
 	const ticker = $("commsTicker");
-	if (ticker) {
-		if (!activeStep || state.replayMode) {
+	const nextTickerKey = !activeStep || state.replayMode ? "hidden" : `${activeStep.id || state.replayIndex}|${activeStep.sender}|${activeStep.ts}`;
+	if (ticker && nextTickerKey !== state.tickerKey) {
+		state.tickerKey = nextTickerKey;
+		if (nextTickerKey === "hidden") {
 			ticker.classList.add("hidden");
 		} else {
 			ticker.classList.remove("hidden");
@@ -587,10 +581,12 @@ function updateCanvasControls(entries, activeStep) {
 		}
 	}
 
-	// Floating Replay / Expanded Comms Detail Card (renders full Markdown over the corner!)
+	// Delta-guarded Replay / Expanded Comms Detail Card (never wipes user text selection!)
 	const card = $("replayStepCard");
-	if (card) {
-		const showCard = Boolean(activeStep && (state.replayMode || state.tickerExpanded));
+	const showCard = Boolean(activeStep && (state.replayMode || state.tickerExpanded));
+	const nextCardKey = showCard ? `${state.replayMode}|${state.replayIndex}|${activeStep.id || activeStep.ts}` : "hidden";
+	if (card && nextCardKey !== state.replayCardKey) {
+		state.replayCardKey = nextCardKey;
 		card.classList.toggle("hidden", !showCard);
 		if (showCard && activeStep) {
 			card.textContent = "";
@@ -648,19 +644,32 @@ function updateCanvasControls(entries, activeStep) {
 	$("optExpandAll")?.classList.toggle("active", state.expandAll);
 }
 
-// ── LENS 2: PERFETTO TIMELINE ────────────────────────────────────────────────
+// ── LENS 2: PERFETTO TIMELINE (FINGERPRINT-GUARDED + HOVER-SAFE) ─────────────
 
-function renderTimelineLens() {
+function renderTimelineLens(force = false) {
 	const mount = $("timelineMount");
 	if (!mount) return;
+	if (!force && state.timelineHovering) return;
+
 	document.querySelectorAll(".tl-range-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.tlrange === state.timelineRange);
 	});
 	document.querySelectorAll(".tl-zoom-btn").forEach((b) => {
 		b.classList.toggle("active", Number(b.dataset.tlzoom) === state.timelineZoom);
 	});
+
+	const runs = getAllRuns();
+	const key = JSON.stringify({
+		r: state.timelineRange,
+		z: state.timelineZoom,
+		b: state.boardEntries.length,
+		spans: runs.map((a) => [a.agent_id, a.status, a.turns, a.ended_at || Math.floor((a.elapsed_ms || 0) / 5000)]),
+	});
+	if (!force && key === state.timelineKey) return;
+	state.timelineKey = key;
+
 	renderTimelineView(mount, {
-		allRuns: getAllRuns(),
+		allRuns: runs,
 		boardEntries: state.boardEntries,
 		timeRange: state.timelineRange,
 		zoom: state.timelineZoom,
@@ -669,9 +678,9 @@ function renderTimelineLens() {
 	});
 }
 
-// ── LENS 3: TERRITORY TREEMAP ────────────────────────────────────────────────
+// ── LENS 3: TERRITORY TREEMAP (FINGERPRINT-GUARDED) ──────────────────────────
 
-function renderTerritoryLens() {
+function renderTerritoryLens(force = false) {
 	const mount = $("territoryMount");
 	if (!mount) return;
 	const agents = getUniqueAgents();
@@ -690,13 +699,16 @@ function renderTerritoryLens() {
 			for (const p of a.allow_write) ownedSet.add(String(p).replace(/\\/g, "/").toLowerCase());
 		}
 	}
-	const metricBar = $("terrMetricGroup");
-	if (metricBar) metricBar.classList.toggle("hidden", state.territoryMode === "files" && ownedSet.size > 0);
+	$("terrMetricGroup")?.classList.toggle("hidden", state.territoryMode === "files" && ownedSet.size > 0);
+	setText($("terrSummary"), `${ownedSet.size} owned files · ${activeWriters} live writer${activeWriters === 1 ? "" : "s"}`);
 
-	const summaryEl = $("terrSummary");
-	if (summaryEl) {
-		summaryEl.textContent = `${ownedSet.size} owned files · ${activeWriters} live writer${activeWriters === 1 ? "" : "s"}`;
-	}
+	const key = JSON.stringify({
+		m: state.territoryMode,
+		mt: state.territoryMetric,
+		agents: agents.map((a) => [a.agent_id, a.status, a.turns, a.cost_usd, a.allow_write?.join(",")]),
+	});
+	if (!force && key === state.territoryKey) return;
+	state.territoryKey = key;
 
 	renderTerritoryView(mount, {
 		agents,
@@ -708,7 +720,7 @@ function renderTerritoryLens() {
 	});
 }
 
-// ── LENS 4: EDITORIAL BOARD (ZERO NATIVE <SELECT>s) ──────────────────────────
+// ── LENS 4: APPEND-ONLY DELTA BOARD FEED (ZERO SELECTION / SCROLL LOSS!) ─────
 
 function getBoardParticipantsList() {
 	const participants = new Set(["coordinator"]);
@@ -720,130 +732,154 @@ function getBoardParticipantsList() {
 	return Array.from(participants);
 }
 
-function renderBoardLens() {
+function buildPostRowEl(e, globalIdx, agents) {
+	const row = document.createElement("article");
+	row.className = "post-row";
+	const avBtn = document.createElement("button");
+	avBtn.type = "button";
+	avBtn.className = "post-av-btn";
+	avBtn.appendChild(createAvatarSvg(e.sender || "coordinator", 26));
+	avBtn.addEventListener("click", () => {
+		if (e.sender && e.sender.toLowerCase() !== "coordinator") openDrawer(e.sender);
+	});
+
+	const body = document.createElement("div");
+	body.className = "post-body";
+	const head = document.createElement("div");
+	head.className = "post-head";
+	const who = document.createElement("div");
+	who.className = "post-who";
+	const senderSpan = document.createElement("span");
+	senderSpan.className = "post-sender";
+	senderSpan.textContent = `@${e.sender || "coordinator"}`;
+	who.appendChild(senderSpan);
+	if (e.mentions && e.mentions.length > 0) {
+		const arrow = document.createElement("span");
+		arrow.className = "post-arrow";
+		arrow.textContent = `→ ${e.mentions.map((m) => `@${m}`).join(" ")}`;
+		who.appendChild(arrow);
+	}
+	const meta = document.createElement("span");
+	meta.className = "post-time";
+	meta.textContent = `#${globalIdx} · ${fmtClock(e.ts)}`;
+	head.append(who, meta);
+
+	const content = document.createElement("div");
+	content.className = "post-content";
+	const cwdForSender = getAllAgentsById(e.sender)?.cwd || agents[0]?.cwd || "";
+	renderRichMarkdown(content, e.message || "", (fp) => openFileInHost(fp, cwdForSender));
+
+	body.append(head, content);
+	row.append(avBtn, body);
+	return row;
+}
+
+function renderBoardLens(forceRebuild = false) {
 	const agents = getUniqueAgents();
 	const entries = state.boardEntries;
 	const pList = getBoardParticipantsList();
 
-	const fromBtn = $("boardFromBtn");
-	if (fromBtn) fromBtn.textContent = state.boardFrom ? `From ${state.boardFrom} ▾` : "From anyone ▾";
-	const toBtn = $("boardToBtn");
-	if (toBtn) toBtn.textContent = state.boardTo ? `To ${state.boardTo} ▾` : "To anyone ▾";
+	setText($("boardFromBtn"), state.boardFrom ? `From ${state.boardFrom} ▾` : "From anyone ▾");
+	setText($("boardToBtn"), state.boardTo ? `To ${state.boardTo} ▾` : "To anyone ▾");
 
 	const counts = new Map();
 	for (const e of entries) {
 		const s = String(e.sender || "coordinator");
 		counts.set(s, (counts.get(s) || 0) + 1);
 	}
-	const chipsEl = $("boardChips");
-	if (chipsEl) {
-		chipsEl.textContent = "";
-		for (const name of pList) {
-			const c = counts.get(name) || 0;
-			if (c === 0 && name !== "coordinator" && !agents.some((a) => a.agent_id === name && (a.status === "running" || a.status === "idle"))) {
-				continue;
+	const chipsKey = JSON.stringify([state.boardFrom, pList.map((n) => [n, counts.get(n) || 0])]);
+	if (chipsKey !== state.boardChipsKey) {
+		state.boardChipsKey = chipsKey;
+		const chipsEl = $("boardChips");
+		if (chipsEl) {
+			chipsEl.textContent = "";
+			for (const name of pList) {
+				const c = counts.get(name) || 0;
+				if (c === 0 && name !== "coordinator" && !agents.some((a) => a.agent_id === name && (a.status === "running" || a.status === "idle"))) {
+					continue;
+				}
+				const btn = document.createElement("button");
+				btn.type = "button";
+				btn.className = `activity-chip ${state.boardFrom === name ? "active" : ""}`;
+				btn.appendChild(createAvatarSvg(name, 14, { bare: true }));
+				const nm = document.createElement("span");
+				nm.textContent = name;
+				const ct = document.createElement("span");
+				ct.className = "chip-count";
+				ct.textContent = String(c);
+				btn.append(nm, ct);
+				btn.addEventListener("click", () => {
+					state.boardFrom = state.boardFrom === name ? "" : name;
+					renderBoardLens(true);
+				});
+				chipsEl.appendChild(btn);
 			}
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = `activity-chip ${state.boardFrom === name ? "active" : ""}`;
-			btn.appendChild(createAvatarSvg(name, 14, { bare: true }));
-			const nm = document.createElement("span");
-			nm.textContent = name;
-			const ct = document.createElement("span");
-			ct.className = "chip-count";
-			ct.textContent = String(c);
-			btn.append(nm, ct);
-			btn.addEventListener("click", () => {
-				state.boardFrom = state.boardFrom === name ? "" : name;
-				renderBoardLens();
-			});
-			chipsEl.appendChild(btn);
 		}
 	}
 
-	const q = state.boardSearch.trim().toLowerCase();
-	const filtered = entries.filter((e) => {
-		if (state.boardFrom && String(e.sender || "").toLowerCase() !== state.boardFrom.toLowerCase()) return false;
-		if (state.boardTo) {
-			const tgt = state.boardTo.toLowerCase();
-			const ms = (e.mentions || []).map((m) => m.toLowerCase());
-			if (!ms.includes(tgt) && !ms.includes("all")) return false;
-		}
-		if (q && !`${e.sender} ${(e.mentions || []).join(" ")} ${e.message}`.toLowerCase().includes(q)) return false;
-		return true;
-	});
-
+	const filterKey = `${state.selectedBoardId}|${state.boardFrom}|${state.boardTo}|${state.boardSearch.trim().toLowerCase()}`;
 	const feed = $("boardFeed");
 	if (feed) {
-		feed.textContent = "";
-		if (filtered.length === 0) {
-			const empty = document.createElement("div");
-			empty.className = "empty-lens";
-			empty.textContent = state.selectedBoardId ? "No board messages match the current filters." : "No active swarm board yet.";
-			feed.appendChild(empty);
-		} else {
-			filtered.forEach((e) => {
-				const globalIdx = entries.indexOf(e) + 1;
-				const row = document.createElement("article");
-				row.className = "post-row";
-				const avBtn = document.createElement("button");
-				avBtn.type = "button";
-				avBtn.className = "post-av-btn";
-				avBtn.appendChild(createAvatarSvg(e.sender || "coordinator", 26));
-				avBtn.addEventListener("click", () => {
-					if (e.sender && e.sender.toLowerCase() !== "coordinator") openDrawer(e.sender);
-				});
+		const q = state.boardSearch.trim().toLowerCase();
+		const matchesFilter = (e) => {
+			if (state.boardFrom && String(e.sender || "").toLowerCase() !== state.boardFrom.toLowerCase()) return false;
+			if (state.boardTo) {
+				const tgt = state.boardTo.toLowerCase();
+				const ms = (e.mentions || []).map((m) => m.toLowerCase());
+				if (!ms.includes(tgt) && !ms.includes("all")) return false;
+			}
+			if (q && !`${e.sender} ${(e.mentions || []).join(" ")} ${e.message}`.toLowerCase().includes(q)) return false;
+			return true;
+		};
 
-				const body = document.createElement("div");
-				body.className = "post-body";
-				const head = document.createElement("div");
-				head.className = "post-head";
-				const who = document.createElement("div");
-				who.className = "post-who";
-				const senderSpan = document.createElement("span");
-				senderSpan.className = "post-sender";
-				senderSpan.textContent = `@${e.sender || "coordinator"}`;
-				who.appendChild(senderSpan);
-				if (e.mentions && e.mentions.length > 0) {
-					const arrow = document.createElement("span");
-					arrow.className = "post-arrow";
-					arrow.textContent = `→ ${e.mentions.map((m) => `@${m}`).join(" ")}`;
-					who.appendChild(arrow);
+		const mustRebuild = forceRebuild || filterKey !== state.boardFilterKey || entries.length < state.boardRenderedCount;
+		if (mustRebuild) {
+			state.boardFilterKey = filterKey;
+			state.boardRenderedCount = entries.length;
+			feed.textContent = "";
+			const filtered = entries.filter(matchesFilter);
+			if (filtered.length === 0) {
+				const empty = document.createElement("div");
+				empty.className = "empty-lens";
+				empty.textContent = state.selectedBoardId ? "No board messages match the current filters." : "No active swarm board yet.";
+				feed.appendChild(empty);
+			} else {
+				for (const e of filtered) {
+					feed.appendChild(buildPostRowEl(e, entries.indexOf(e) + 1, agents));
 				}
-				const meta = document.createElement("span");
-				meta.className = "post-time";
-				meta.textContent = `#${globalIdx} · ${fmtClock(e.ts)}`;
-				head.append(who, meta);
-
-				const content = document.createElement("div");
-				content.className = "post-content";
-				const cwdForSender = getAllAgentsById(e.sender)?.cwd || agents[0]?.cwd || "";
-				renderRichMarkdown(content, e.message || "", (fp) => openFileInHost(fp, cwdForSender));
-
-				body.append(head, content);
-				row.append(avBtn, body);
-				feed.appendChild(row);
-			});
-			if (state.boardFollow) feed.scrollTop = feed.scrollHeight;
+				if (state.boardFollow) feed.scrollTop = feed.scrollHeight;
+			}
+		} else if (entries.length > state.boardRenderedCount) {
+			// Append ONLY newly arrived entries — zero wipe, zero scroll jump, zero selection loss!
+			const emptyEl = feed.querySelector(".empty-lens");
+			let added = 0;
+			for (let i = state.boardRenderedCount; i < entries.length; i++) {
+				const e = entries[i];
+				if (!matchesFilter(e)) continue;
+				if (emptyEl) emptyEl.remove();
+				feed.appendChild(buildPostRowEl(e, i + 1, agents));
+				added += 1;
+			}
+			state.boardRenderedCount = entries.length;
+			if (added > 0 && state.boardFollow) feed.scrollTop = feed.scrollHeight;
 		}
 	}
 
-	// Custom glass RPC target / behavior buttons
 	const rpcAgents = agents.filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
 	if (!state.rpcTargetId && rpcAgents.length > 0) state.rpcTargetId = rpcAgents[0].agent_id;
 	const tgtBtn = $("composerTargetBtn");
 	if (tgtBtn) {
-		tgtBtn.textContent = state.rpcTargetId ? `${state.rpcTargetId} ▾` : "No live RPC ▾";
+		setText(tgtBtn, state.rpcTargetId ? `${state.rpcTargetId} ▾` : "No live RPC ▾");
 		tgtBtn.classList.toggle("hidden", state.composerMode !== "rpc");
 	}
 	const behBtn = $("composerBehaviorBtn");
 	if (behBtn) {
-		behBtn.textContent = `${state.rpcBehavior} ▾`;
+		setText(behBtn, `${state.rpcBehavior} ▾`);
 		behBtn.classList.toggle("hidden", state.composerMode !== "rpc");
 	}
 }
 
-// ── SLIDE-OVER INSPECTOR DRAWER (SMART TAB + DIRECT STEER) ───────────────────
+// ── DELTA-GUARDED SLIDE-OVER INSPECTOR DRAWER ────────────────────────────────
 
 async function openDrawer(agentId, preferredTab = "") {
 	if (!agentId || agentId.toLowerCase() === "coordinator") return;
@@ -861,13 +897,16 @@ async function openDrawer(agentId, preferredTab = "") {
 	state.eventsList = [];
 	state.streamTail = "";
 	state.resultText = "";
+	state.drawerHeaderKey = "";
+	state.drawerBodyKey = "";
+	state.drawerFooterKey = "";
 
 	const bd = $("drawerBackdrop");
 	bd?.classList.remove("hidden");
 	requestAnimationFrame(() => bd?.classList.add("open"));
 
-	renderDrawer();
-	if (state.lens === "canvas") renderCanvasLens(true);
+	renderDrawer(true);
+	if (state.lens === "canvas") syncCanvasLens();
 	await refreshDrawerDetail(smartTab === "diff");
 }
 
@@ -879,7 +918,7 @@ function closeDrawer() {
 	setTimeout(() => {
 		if (!state.drawerAgentId) bd?.classList.add("hidden");
 	}, 160);
-	if (state.lens === "canvas") renderCanvasLens(true);
+	if (state.lens === "canvas") syncCanvasLens();
 }
 
 async function refreshDrawerDetail(includeDiff = false) {
@@ -913,293 +952,323 @@ async function refreshDrawerDetail(includeDiff = false) {
 				state.resultText = sc.result;
 			}
 		}
-		renderDrawer();
+		renderDrawer(false);
 	} catch {
 		/* retry on next poll */
 	}
 }
 
-function renderDrawer() {
+function renderDrawer(force = false) {
 	const d = state.detail;
 	const a = d?.agent || getAllAgentsById(state.drawerAgentId);
 	if (!a) return;
 
-	const header = $("drawerHeaderInfo");
-	if (header) {
-		header.textContent = "";
-		header.appendChild(createAvatarSvg(a.agent_id, 30));
-		const meta = document.createElement("div");
-		meta.className = "dh-meta";
-		const top = document.createElement("div");
-		top.className = "dh-name";
-		top.textContent = `@${a.agent_id}`;
-		const badge = document.createElement("span");
-		badge.className = `status-pill st-${a.status || "stopped"}`;
-		badge.textContent = a.status || "stopped";
-		top.appendChild(badge);
-		const sub = document.createElement("div");
-		sub.className = "dh-sub";
-		sub.textContent = `${a.model || "auto"} · ${a.turns || 0}t · ${a.tool_calls || 0} tools · ${fmtCost(a.cost_usd)} · ${fmtDur(a.elapsed_ms)}`;
-		meta.append(top, sub);
-		header.appendChild(meta);
+	// Delta-guarded Drawer Header
+	const hKey = `${a.agent_id}|${a.status}|${a.turns}|${a.tool_calls}|${a.cost_usd}|${Math.floor((a.elapsed_ms || 0) / 1000)}`;
+	if (force || hKey !== state.drawerHeaderKey) {
+		state.drawerHeaderKey = hKey;
+		const header = $("drawerHeaderInfo");
+		if (header) {
+			header.textContent = "";
+			header.appendChild(createAvatarSvg(a.agent_id, 30));
+			const meta = document.createElement("div");
+			meta.className = "dh-meta";
+			const top = document.createElement("div");
+			top.className = "dh-name";
+			top.textContent = `@${a.agent_id}`;
+			const badge = document.createElement("span");
+			badge.className = `status-pill st-${a.status || "stopped"}`;
+			badge.textContent = a.status || "stopped";
+			top.appendChild(badge);
+			const sub = document.createElement("div");
+			sub.className = "dh-sub";
+			sub.textContent = `${a.model || "auto"} · ${a.turns || 0}t · ${a.tool_calls || 0} tools · ${fmtCost(a.cost_usd)} · ${fmtDur(a.elapsed_ms)}`;
+			meta.append(top, sub);
+			header.appendChild(meta);
+		}
 	}
 
 	document.querySelectorAll(".drawer-tab").forEach((b) => {
 		b.classList.toggle("active", b.dataset.dtab === state.drawerTab);
 	});
 
+	// Delta-guarded Drawer Body (preserves scroll & text selection when content hasn't changed!)
+	const bodyKey = JSON.stringify({
+		id: a.agent_id,
+		tab: state.drawerTab,
+		st: a.status,
+		err: a.error || "",
+		evN: state.eventsList.length,
+		tailLen: state.streamTail.length,
+		resLen: state.resultText.length,
+		f: state.timelineFilter,
+		q: state.timelineSearch,
+		diffLen: d?.git?.diff_patch?.length || d?.git?.diff_stat?.length || 0,
+		artN: d?.artifacts?.length || 0,
+		stderrLen: d?.stderr_tail?.length || 0,
+	});
+
 	const body = $("drawerBody");
-	if (!body) return;
-	body.textContent = "";
+	if (body && (force || bodyKey !== state.drawerBodyKey)) {
+		const savedScrollTop = body.scrollTop;
+		const wasAtBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+		state.drawerBodyKey = bodyKey;
+		body.textContent = "";
 
-	if (state.drawerTab === "timeline") {
-		const bar = document.createElement("div");
-		bar.className = "d-toolbar";
-		for (const f of ["all", "tools", "output", "errors"]) {
-			const b = document.createElement("button");
-			b.type = "button";
-			b.className = `mini-pill ${state.timelineFilter === f ? "active" : ""}`;
-			b.textContent = f[0].toUpperCase() + f.slice(1);
-			b.addEventListener("click", () => {
-				state.timelineFilter = f;
-				renderDrawer();
+		if (state.drawerTab === "timeline") {
+			const bar = document.createElement("div");
+			bar.className = "d-toolbar";
+			for (const f of ["all", "tools", "output", "errors"]) {
+				const b = document.createElement("button");
+				b.type = "button";
+				b.className = `mini-pill ${state.timelineFilter === f ? "active" : ""}`;
+				b.textContent = f[0].toUpperCase() + f.slice(1);
+				b.addEventListener("click", () => {
+					state.timelineFilter = f;
+					renderDrawer(true);
+				});
+				bar.appendChild(b);
+			}
+			const inp = document.createElement("input");
+			inp.type = "search";
+			inp.className = "mini-search";
+			inp.placeholder = "Filter events…";
+			inp.value = state.timelineSearch;
+			inp.addEventListener("input", () => {
+				state.timelineSearch = inp.value;
+				renderDrawer(true);
 			});
-			bar.appendChild(b);
-		}
-		const inp = document.createElement("input");
-		inp.type = "search";
-		inp.className = "mini-search";
-		inp.placeholder = "Filter events…";
-		inp.value = state.timelineSearch;
-		inp.addEventListener("input", () => {
-			state.timelineSearch = inp.value;
-			renderDrawer();
-		});
-		bar.appendChild(inp);
-		body.appendChild(bar);
+			bar.appendChild(inp);
+			body.appendChild(bar);
 
-		const list = document.createElement("div");
-		list.className = "d-timeline";
-		const q = state.timelineSearch.trim().toLowerCase();
-		const filtered = state.eventsList.filter((ev) => {
-			if (state.timelineFilter === "tools" && ev.kind !== "tool_start" && ev.kind !== "tool_end") return false;
-			if (state.timelineFilter === "output" && ev.kind !== "assistant" && ev.kind !== "thinking") return false;
-			if (state.timelineFilter === "errors" && ev.kind !== "error") return false;
-			if (q && !`${ev.summary} ${ev.detail || ""}`.toLowerCase().includes(q)) return false;
-			return true;
-		});
+			const list = document.createElement("div");
+			list.className = "d-timeline";
+			const q = state.timelineSearch.trim().toLowerCase();
+			const filtered = state.eventsList.filter((ev) => {
+				if (state.timelineFilter === "tools" && ev.kind !== "tool_start" && ev.kind !== "tool_end") return false;
+				if (state.timelineFilter === "output" && ev.kind !== "assistant" && ev.kind !== "thinking") return false;
+				if (state.timelineFilter === "errors" && ev.kind !== "error") return false;
+				if (q && !`${ev.summary} ${ev.detail || ""}`.toLowerCase().includes(q)) return false;
+				return true;
+			});
 
-		if (filtered.length === 0 && !state.streamTail) {
-			const empty = document.createElement("div");
-			empty.className = "d-empty";
-			empty.textContent = a.status === "running"
-				? `Streaming live… (${d?.stream_chars || a.stream_chars || 0} chars)`
-				: "No events recorded for this run.";
-			list.appendChild(empty);
-		} else {
-			for (const ev of filtered.slice(-120)) {
-				const row = document.createElement("div");
-				row.className = `ev-row ev-${ev.kind}`;
-				const sum = document.createElement("div");
-				sum.className = "ev-sum";
-				sum.textContent = ev.summary || ev.kind;
-				row.appendChild(sum);
-				if (ev.detail) {
-					const det = document.createElement("pre");
-					det.className = "ev-det";
-					det.textContent = ev.detail.slice(0, 1200);
-					row.appendChild(det);
+			if (filtered.length === 0 && !state.streamTail) {
+				const empty = document.createElement("div");
+				empty.className = "d-empty";
+				empty.textContent = a.status === "running"
+					? `Streaming live… (${d?.stream_chars || a.stream_chars || 0} chars)`
+					: "No events recorded for this run.";
+				list.appendChild(empty);
+			} else {
+				for (const ev of filtered.slice(-120)) {
+					const row = document.createElement("div");
+					row.className = `ev-row ev-${ev.kind}`;
+					const sum = document.createElement("div");
+					sum.className = "ev-sum";
+					sum.textContent = ev.summary || ev.kind;
+					row.appendChild(sum);
+					if (ev.detail) {
+						const det = document.createElement("pre");
+						det.className = "ev-det";
+						det.textContent = ev.detail.slice(0, 1200);
+						row.appendChild(det);
+					}
+					list.appendChild(row);
 				}
-				list.appendChild(row);
 			}
-		}
 
-		if (state.streamTail) {
-			const live = document.createElement("div");
-			live.className = "ev-row ev-stream";
-			const hdr = document.createElement("div");
-			hdr.className = "ev-sum";
-			hdr.textContent = a.status === "running" ? "Live stream" : "Recovered stream tail";
-			const pre = document.createElement("pre");
-			pre.className = "ev-det";
-			pre.textContent = state.streamTail.slice(-4000);
-			live.append(hdr, pre);
-			list.appendChild(live);
-		}
-		body.appendChild(list);
-	} else if (state.drawerTab === "result") {
-		const actions = document.createElement("div");
-		actions.className = "d-toolbar";
-		const mkBtn = (label, fn) => {
-			const b = document.createElement("button");
-			b.type = "button";
-			b.className = "action-btn";
-			b.textContent = label;
-			b.addEventListener("click", fn);
-			return b;
-		};
-		actions.appendChild(
-			mkBtn("Copy", async () => {
-				try {
-					await navigator.clipboard.writeText(state.resultText || "");
-					showToast("Copied result");
-				} catch {
-					showToast("Copy unavailable", true);
-				}
-			}),
-		);
-		if (state.caps.updateModelContext) {
+			if (state.streamTail) {
+				const live = document.createElement("div");
+				live.className = "ev-row ev-stream";
+				const hdr = document.createElement("div");
+				hdr.className = "ev-sum";
+				hdr.textContent = a.status === "running" ? "Live stream" : "Recovered stream tail";
+				const pre = document.createElement("pre");
+				pre.className = "ev-det";
+				pre.textContent = state.streamTail.slice(-4000);
+				live.append(hdr, pre);
+				list.appendChild(live);
+			}
+			body.appendChild(list);
+			body.scrollTop = wasAtBottom ? body.scrollHeight : savedScrollTop;
+		} else if (state.drawerTab === "result") {
+			const actions = document.createElement("div");
+			actions.className = "d-toolbar";
+			const mkBtn = (label, fn) => {
+				const b = document.createElement("button");
+				b.type = "button";
+				b.className = "action-btn";
+				b.textContent = label;
+				b.addEventListener("click", fn);
+				return b;
+			};
 			actions.appendChild(
-				mkBtn("Attach to prompt", async () => {
-					await app.updateModelContext({
-						content: [
-							{
-								type: "text",
-								text: `Worker ${a.agent_id} (${a.status}):\n${state.resultText || ""}`,
-								_meta: { "com.google.antigravity/ui": { label: `Pi: ${a.agent_id}` } },
-							},
-						],
-					});
-					showToast(`Attached ${a.agent_id}`);
+				mkBtn("Copy", async () => {
+					try {
+						await navigator.clipboard.writeText(state.resultText || "");
+						showToast("Copied result");
+					} catch {
+						showToast("Copy unavailable", true);
+					}
 				}),
 			);
-		}
-		if (state.caps.message) {
-			actions.appendChild(
-				mkBtn("Send to chat", async () => {
-					await app.sendMessage({
-						role: "user",
-						content: [{ type: "text", text: `Review Pi worker ${a.agent_id} (${a.status}):\n${(state.resultText || "").slice(0, 3000)}` }],
-					});
-					showToast("Sent to chat");
-				}),
-			);
-		}
-		body.appendChild(actions);
+			if (state.caps.updateModelContext) {
+				actions.appendChild(
+					mkBtn("Attach to prompt", async () => {
+						await app.updateModelContext({
+							content: [
+								{
+									type: "text",
+									text: `Worker ${a.agent_id} (${a.status}):\n${state.resultText || ""}`,
+									_meta: { "com.google.antigravity/ui": { label: `Pi: ${a.agent_id}` } },
+								},
+							],
+						});
+						showToast(`Attached ${a.agent_id}`);
+					}),
+				);
+			}
+			if (state.caps.message) {
+				actions.appendChild(
+					mkBtn("Send to chat", async () => {
+						await app.sendMessage({
+							role: "user",
+							content: [{ type: "text", text: `Review Pi worker ${a.agent_id} (${a.status}):\n${(state.resultText || "").slice(0, 3000)}` }],
+						});
+						showToast("Sent to chat");
+					}),
+				);
+			}
+			body.appendChild(actions);
 
-		if (a.error) {
-			const err = document.createElement("div");
-			err.className = "d-err-box";
-			err.textContent = a.error;
-			body.appendChild(err);
-		}
-		const resWrap = document.createElement("div");
-		resWrap.className = "d-result-md";
-		if (state.resultText) {
-			renderRichMarkdown(resWrap, state.resultText, (fp) => openFileInHost(fp, a.cwd));
-		} else {
-			resWrap.className = "d-empty";
-			resWrap.textContent = "No result text yet.";
-		}
-		body.appendChild(resWrap);
-	} else if (state.drawerTab === "diff") {
-		const git = d?.git;
-		if (!git) {
-			const empty = document.createElement("div");
-			empty.className = "d-empty";
-			empty.textContent = "No scoped git diff (read-only explorer, 0-turn error, or clean scope).";
-			body.appendChild(empty);
-		} else {
-			if (git.files_changed?.length) {
-				const filesRow = document.createElement("div");
-				filesRow.className = "d-files-row";
-				for (const fp of git.files_changed) {
-					const b = document.createElement("button");
-					b.type = "button";
-					b.className = "md-code clickable";
-					b.textContent = fp;
-					b.addEventListener("click", () => openFileInHost(fp, a.worktree || a.cwd));
-					filesRow.appendChild(b);
+			if (a.error) {
+				const err = document.createElement("div");
+				err.className = "d-err-box";
+				err.textContent = a.error;
+				body.appendChild(err);
+			}
+			const resWrap = document.createElement("div");
+			resWrap.className = "d-result-md";
+			if (state.resultText) {
+				renderRichMarkdown(resWrap, state.resultText, (fp) => openFileInHost(fp, a.cwd));
+			} else {
+				resWrap.className = "d-empty";
+				resWrap.textContent = "No result text yet.";
+			}
+			body.appendChild(resWrap);
+			body.scrollTop = savedScrollTop;
+		} else if (state.drawerTab === "diff") {
+			const git = d?.git;
+			if (!git) {
+				const empty = document.createElement("div");
+				empty.className = "d-empty";
+				empty.textContent = "No scoped git diff (read-only explorer, 0-turn error, or clean scope).";
+				body.appendChild(empty);
+			} else {
+				if (git.files_changed?.length) {
+					const filesRow = document.createElement("div");
+					filesRow.className = "d-files-row";
+					for (const fp of git.files_changed) {
+						const b = document.createElement("button");
+						b.type = "button";
+						b.className = "md-code clickable";
+						b.textContent = fp;
+						b.addEventListener("click", () => openFileInHost(fp, a.worktree || a.cwd));
+						filesRow.appendChild(b);
+					}
+					body.appendChild(filesRow);
 				}
-				body.appendChild(filesRow);
+				const pre = document.createElement("pre");
+				pre.className = "d-diff-pre";
+				pre.textContent = git.diff_patch || git.diff_stat || "No diff patch.";
+				body.appendChild(pre);
 			}
-			const pre = document.createElement("pre");
-			pre.className = "d-diff-pre";
-			pre.textContent = git.diff_patch || git.diff_stat || "No diff patch.";
-			body.appendChild(pre);
-		}
-	} else if (state.drawerTab === "artifacts") {
-		const arts = d?.artifacts || [];
-		if (arts.length === 0) {
-			const empty = document.createElement("div");
-			empty.className = "d-empty";
-			empty.textContent = "No PNG/JPEG/WebP artifacts referenced by this worker.";
-			body.appendChild(empty);
-		} else {
-			const grid = document.createElement("div");
-			grid.className = "d-art-grid";
-			for (const art of arts) {
-				const fig = document.createElement("figure");
-				fig.className = "d-art-card";
-				const img = document.createElement("img");
-				img.src = art.dataUrl;
-				img.alt = art.path;
-				const cap = document.createElement("figcaption");
-				cap.textContent = art.path;
-				fig.append(img, cap);
-				grid.appendChild(fig);
+			body.scrollTop = savedScrollTop;
+		} else if (state.drawerTab === "artifacts") {
+			const arts = d?.artifacts || [];
+			if (arts.length === 0) {
+				const empty = document.createElement("div");
+				empty.className = "d-empty";
+				empty.textContent = "No PNG/JPEG/WebP artifacts referenced by this worker.";
+				body.appendChild(empty);
+			} else {
+				const grid = document.createElement("div");
+				grid.className = "d-art-grid";
+				for (const art of arts) {
+					const fig = document.createElement("figure");
+					fig.className = "d-art-card";
+					const img = document.createElement("img");
+					img.src = art.dataUrl;
+					img.alt = art.path;
+					const cap = document.createElement("figcaption");
+					cap.textContent = art.path;
+					fig.append(img, cap);
+					grid.appendChild(fig);
+				}
+				body.appendChild(grid);
 			}
-			body.appendChild(grid);
-		}
-	} else if (state.drawerTab === "guardrails") {
-		const kv = document.createElement("div");
-		kv.className = "d-kv";
-		const rows = [
-			["Role / Mode", `${a.role || "worker"} · ${a.mode || "oneshot"}`],
-			["Model", a.model || "auto"],
-			["CWD", a.cwd || "—"],
-			["Worktree", a.worktree || "shared tree"],
-			["Allow write", a.allow_write?.length ? a.allow_write.join(", ") : "(read-only / none)"],
-			["Deny cmds", a.deny_commands?.length ? a.deny_commands.join(", ") : "(none)"],
-			["Session", a.session_file || "—"],
-		];
-		for (const [k, v] of rows) {
-			const r = document.createElement("div");
-			r.className = "d-kv-row";
-			const kl = document.createElement("span");
-			kl.className = "d-kv-k";
-			kl.textContent = k;
-			const vl = document.createElement("code");
-			vl.className = "d-kv-v";
-			vl.textContent = v;
-			r.append(kl, vl);
-			kv.appendChild(r);
-		}
-		body.appendChild(kv);
+		} else if (state.drawerTab === "guardrails") {
+			const kv = document.createElement("div");
+			kv.className = "d-kv";
+			const rows = [
+				["Role / Mode", `${a.role || "worker"} · ${a.mode || "oneshot"}`],
+				["Model", a.model || "auto"],
+				["CWD", a.cwd || "—"],
+				["Worktree", a.worktree || "shared tree"],
+				["Allow write", a.allow_write?.length ? a.allow_write.join(", ") : "(read-only / none)"],
+				["Deny cmds", a.deny_commands?.length ? a.deny_commands.join(", ") : "(none)"],
+				["Session", a.session_file || "—"],
+			];
+			for (const [k, v] of rows) {
+				const r = document.createElement("div");
+				r.className = "d-kv-row";
+				const kl = document.createElement("span");
+				kl.className = "d-kv-k";
+				kl.textContent = k;
+				const vl = document.createElement("code");
+				vl.className = "d-kv-v";
+				vl.textContent = v;
+				r.append(kl, vl);
+				kv.appendChild(r);
+			}
+			body.appendChild(kv);
 
-		const ctrl = document.createElement("div");
-		ctrl.className = "d-toolbar";
-		if (a.status === "running" || a.status === "idle") {
-			const ab = document.createElement("button");
-			ab.type = "button";
-			ab.className = "action-btn danger";
-			ab.textContent = "Abort worker";
-			ab.addEventListener("click", () => runUiAction({ action: "abort", agent_id: a.agent_id }));
-			ctrl.appendChild(ab);
-			if (a.mode === "rpc") {
-				const cl = document.createElement("button");
-				cl.type = "button";
-				cl.className = "action-btn";
-				cl.textContent = "Close RPC";
-				cl.addEventListener("click", () => runUiAction({ action: "close", agent_id: a.agent_id }));
-				ctrl.appendChild(cl);
+			const ctrl = document.createElement("div");
+			ctrl.className = "d-toolbar";
+			if (a.status === "running" || a.status === "idle") {
+				const ab = document.createElement("button");
+				ab.type = "button";
+				ab.className = "action-btn danger";
+				ab.textContent = "Abort worker";
+				ab.addEventListener("click", () => runUiAction({ action: "abort", agent_id: a.agent_id }));
+				ctrl.appendChild(ab);
+				if (a.mode === "rpc") {
+					const cl = document.createElement("button");
+					cl.type = "button";
+					cl.className = "action-btn";
+					cl.textContent = "Close RPC";
+					cl.addEventListener("click", () => runUiAction({ action: "close", agent_id: a.agent_id }));
+					ctrl.appendChild(cl);
+				}
 			}
-		}
-		if (ctrl.childElementCount > 0) body.appendChild(ctrl);
+			if (ctrl.childElementCount > 0) body.appendChild(ctrl);
 
-		if (d?.stderr_tail) {
-			const pre = document.createElement("pre");
-			pre.className = "d-diff-pre";
-			pre.textContent = d.stderr_tail;
-			body.appendChild(pre);
+			if (d?.stderr_tail) {
+				const pre = document.createElement("pre");
+				pre.className = "d-diff-pre";
+				pre.textContent = d.stderr_tail;
+				body.appendChild(pre);
+			}
 		}
 	}
 
-	// Persistent Drawer Footer: Live Direct Steer OR Warm Resume!
+	// Delta-guarded Drawer Footer (NEVER kills input focus while typing a steer message!)
+	const isLive = a.status === "running" || a.status === "idle";
+	const footerKey = `${a.agent_id}|${isLive ? "live" : (a.session_file ? "resume" : "none")}|${a.mode || ""}`;
 	const footer = $("drawerFooter");
-	if (footer) {
+	if (footer && (force || footerKey !== state.drawerFooterKey)) {
+		state.drawerFooterKey = footerKey;
 		footer.textContent = "";
-		const isLive = a.status === "running" || a.status === "idle";
 		if (isLive) {
 			footer.classList.remove("hidden");
 			const inp = document.createElement("input");
@@ -1273,19 +1342,19 @@ function scheduleReplayTick() {
 	if (state.replayIndex >= entries.length - 1) {
 		state.replayLive = true;
 		stopReplay();
-		renderCanvasLens(true);
+		syncCanvasLens();
 		return;
 	}
 	const delay = Math.max(240, Math.round(950 / (state.replaySpeed || 1)));
 	state.replayTimer = setTimeout(() => {
 		state.replayIndex = Math.min(entries.length - 1, state.replayIndex + 1);
-		renderCanvasLens(true);
+		syncCanvasLens();
 		scheduleReplayTick();
 	}, delay);
 }
 
 function exportCanvasSvg() {
-	const svg = state.lastCanvasSvg;
+	const svg = canvasEngine?.getActiveSvg();
 	if (!svg) return showToast("Nothing to export", true);
 	const raw = new XMLSerializer().serializeToString(svg);
 	const blob = new Blob([raw], { type: "image/svg+xml;charset=utf-8" });
@@ -1326,13 +1395,14 @@ function applySnapshot(snap) {
 		state.selectedBoardId = snap.focus_board_id;
 		state.boardOffset = 0;
 		state.boardEntries = [];
+		state.boardRenderedCount = 0;
 	} else if (!state.selectedBoardId && boards.length > 0) {
 		state.selectedBoardId = boards[0].board_id;
 	}
 	if (snap.focus_agent_id && !state.drawerAgentId) {
 		void openDrawer(snap.focus_agent_id);
 	}
-	renderAll();
+	renderAll(false);
 }
 
 async function pollSnapshot() {
@@ -1355,16 +1425,20 @@ async function pollBoard() {
 		if (state.selectedBoardId !== reqBoard) return;
 		const sc = res?.structuredContent;
 		if (!sc) return;
+		let hadNew = false;
 		if (Array.isArray(sc.entries) && sc.entries.length > 0) {
 			state.boardEntries.push(...sc.entries);
 			if (state.boardEntries.length > 400) state.boardEntries = state.boardEntries.slice(-400);
 			if (state.replayLive) state.replayIndex = Math.max(0, state.boardEntries.length - 1);
+			hadNew = true;
 		}
 		if (typeof sc.next_offset === "number") state.boardOffset = sc.next_offset;
-		renderHeaderHud();
-		if (state.lens === "canvas") renderCanvasLens();
-		if (state.lens === "timeline") renderTimelineLens();
-		if (state.lens === "board") renderBoardLens();
+		if (hadNew) {
+			renderHeaderHud();
+			if (state.lens === "canvas") syncCanvasLens();
+			if (state.lens === "timeline") renderTimelineLens(false);
+			if (state.lens === "board") renderBoardLens(false);
+		}
 	} catch {
 		/* silent retry */
 	}
@@ -1386,10 +1460,10 @@ function switchLens(lens) {
 
 function renderAll(force = false) {
 	renderHeaderHud();
-	if (state.lens === "canvas") renderCanvasLens(force);
-	if (state.lens === "timeline") renderTimelineLens();
-	if (state.lens === "territory") renderTerritoryLens();
-	if (state.lens === "board") renderBoardLens();
+	if (state.lens === "canvas") syncCanvasLens();
+	if (state.lens === "timeline") renderTimelineLens(force);
+	if (state.lens === "territory") renderTerritoryLens(force);
+	if (state.lens === "board") renderBoardLens(force);
 }
 
 function scheduleNextPoll() {
@@ -1407,6 +1481,21 @@ function scheduleNextPoll() {
 // ── EVENT WIRING ─────────────────────────────────────────────────────────────
 
 function wireEvents() {
+	// Instantiate persistent retained-mode SpatialCanvasEngine ONCE!
+	const mount = $("canvasMount");
+	if (mount) {
+		canvasEngine = new SpatialCanvasEngine(mount, {
+			onSelectAgent: (id, tab) => openDrawer(id, tab),
+			onHoverAgent: (agent, pos) => showHoverCard(agent, pos),
+			onZoomChange: () => updateZoomLabel(),
+		});
+	}
+
+	// Track hover on Timeline so polls never interrupt playhead scrubbing
+	const tlMount = $("timelineMount");
+	tlMount?.addEventListener("pointerenter", () => { state.timelineHovering = true; });
+	tlMount?.addEventListener("pointerleave", () => { state.timelineHovering = false; });
+
 	// Unified Obsidian Glass Board/Wave Switcher
 	$("boardSwitcherBtn")?.addEventListener("click", (ev) => {
 		ev.stopPropagation();
@@ -1427,11 +1516,12 @@ function wireEvents() {
 				state.selectedBoardId = boardId;
 				state.boardOffset = 0;
 				state.boardEntries = [];
+				state.boardRenderedCount = 0;
 				state.replayLive = true;
 				state.replayIndex = 0;
 				state.tickerExpanded = false;
-				state.canvasViewports.orbit.initialized = false;
 				renderHeaderHud();
+				if (state.lens === "board") renderBoardLens(true);
 				void pollBoard();
 			},
 			{ header: "Swarm boards" },
@@ -1443,7 +1533,7 @@ function wireEvents() {
 		btn.addEventListener("click", () => switchLens(btn.dataset.lens));
 	});
 
-	// Top comms ticker expands floating glass preview card on Canvas
+	// Top comms ticker expands floating glass preview card
 	$("commsTicker")?.addEventListener("click", () => {
 		state.tickerExpanded = !state.tickerExpanded;
 		updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
@@ -1453,37 +1543,21 @@ function wireEvents() {
 	document.querySelectorAll(".layout-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.canvasLayout = btn.dataset.layout;
-			renderCanvasLens(true);
+			syncCanvasLens();
 		});
 	});
 	$("optHideInactive")?.addEventListener("click", () => {
 		state.hideInactive = !state.hideInactive;
-		state.canvasViewports.orbit.initialized = false;
-		renderCanvasLens(true);
+		syncCanvasLens();
+		canvasEngine?.fitToContent(false);
 	});
 	$("optExpandAll")?.addEventListener("click", () => {
 		state.expandAll = !state.expandAll;
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
-	$("zoomIn")?.addEventListener("click", () => {
-		const vp = state.canvasViewports[state.canvasLayout];
-		vp.scale = Math.min(2.4, vp.scale * 1.18);
-		renderCanvasLens(true);
-	});
-	$("zoomOut")?.addEventListener("click", () => {
-		const vp = state.canvasViewports[state.canvasLayout];
-		vp.scale = Math.max(0.4, vp.scale * 0.85);
-		renderCanvasLens(true);
-	});
-	$("zoomFit")?.addEventListener("click", () => {
-		const vp = state.canvasViewports[state.canvasLayout];
-		vp.initialized = false;
-		vp.tx = 0;
-		vp.ty = 0;
-		vp.scale = 1;
-		vp.nodeOffsets.clear();
-		renderCanvasLens(true);
-	});
+	$("zoomIn")?.addEventListener("click", () => canvasEngine?.zoomBy(1.18));
+	$("zoomOut")?.addEventListener("click", () => canvasEngine?.zoomBy(0.85));
+	$("zoomFit")?.addEventListener("click", () => canvasEngine?.fitToContent(true));
 	$("exportSvgBtn")?.addEventListener("click", exportCanvasSvg);
 
 	// Morphing Center Capsule: Broadcast <-> Time-Travel Replay
@@ -1497,25 +1571,25 @@ function wireEvents() {
 		state.replayMode = false;
 		state.replayLive = true;
 		state.replayIndex = Math.max(0, state.boardEntries.length - 1);
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
 	$("replayFirst")?.addEventListener("click", () => {
 		stopReplay();
 		state.replayLive = false;
 		state.replayIndex = 0;
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
 	$("replayPrev")?.addEventListener("click", () => {
 		stopReplay();
 		state.replayLive = false;
 		state.replayIndex = Math.max(0, state.replayIndex - 1);
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
 	$("replayNext")?.addEventListener("click", () => {
 		stopReplay();
 		state.replayIndex = Math.min(Math.max(0, state.boardEntries.length - 1), state.replayIndex + 1);
 		state.replayLive = state.replayIndex >= state.boardEntries.length - 1;
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
 	$("replayPlay")?.addEventListener("click", () => {
 		if (state.replayPlaying) {
@@ -1524,7 +1598,7 @@ function wireEvents() {
 			if (state.replayIndex >= state.boardEntries.length - 1) state.replayIndex = 0;
 			state.replayLive = false;
 			state.replayPlaying = true;
-			renderCanvasLens(true);
+			syncCanvasLens();
 			scheduleReplayTick();
 		}
 	});
@@ -1532,13 +1606,13 @@ function wireEvents() {
 		stopReplay();
 		state.replayIndex = Number(ev.target.value) || 0;
 		state.replayLive = state.replayIndex >= state.boardEntries.length - 1;
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
 	$("replayLiveBtn")?.addEventListener("click", () => {
 		stopReplay();
 		state.replayLive = true;
 		state.replayIndex = Math.max(0, state.boardEntries.length - 1);
-		renderCanvasLens(true);
+		syncCanvasLens();
 	});
 
 	// Quick Broadcast input on Canvas
@@ -1562,13 +1636,13 @@ function wireEvents() {
 	document.querySelectorAll(".tl-range-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.timelineRange = btn.dataset.tlrange;
-			renderTimelineLens();
+			renderTimelineLens(true);
 		});
 	});
 	document.querySelectorAll(".tl-zoom-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.timelineZoom = Number(btn.dataset.tlzoom) || 1;
-			renderTimelineLens();
+			renderTimelineLens(true);
 		});
 	});
 
@@ -1576,20 +1650,20 @@ function wireEvents() {
 	document.querySelectorAll(".terr-mode-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.territoryMode = btn.dataset.tmode;
-			renderTerritoryLens();
+			renderTerritoryLens(true);
 		});
 	});
 	document.querySelectorAll(".terr-metric-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.territoryMetric = btn.dataset.tmetric;
-			renderTerritoryLens();
+			renderTerritoryLens(true);
 		});
 	});
 
-	// Board filters (custom glass popovers — zero native selects!)
+	// Board filters
 	$("boardSearch")?.addEventListener("input", (ev) => {
 		state.boardSearch = ev.target.value;
-		renderBoardLens();
+		renderBoardLens(true);
 	});
 	$("boardFilterToggle")?.addEventListener("click", () => {
 		state.boardFiltersOpen = !state.boardFiltersOpen;
@@ -1604,7 +1678,7 @@ function wireEvents() {
 		];
 		openGlassMenu($("boardFromBtn"), items, (v) => {
 			state.boardFrom = v;
-			renderBoardLens();
+			renderBoardLens(true);
 		});
 	});
 	$("boardToBtn")?.addEventListener("click", (ev) => {
@@ -1615,7 +1689,7 @@ function wireEvents() {
 		];
 		openGlassMenu($("boardToBtn"), items, (v) => {
 			state.boardTo = v;
-			renderBoardLens();
+			renderBoardLens(true);
 		});
 	});
 	$("boardFollow")?.addEventListener("change", (ev) => {
@@ -1625,7 +1699,7 @@ function wireEvents() {
 		btn.addEventListener("click", () => {
 			state.composerMode = btn.dataset.cmode;
 			document.querySelectorAll(".comp-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.cmode === state.composerMode));
-			renderBoardLens();
+			renderBoardLens(false);
 		});
 	});
 	$("composerTargetBtn")?.addEventListener("click", (ev) => {
@@ -1635,7 +1709,7 @@ function wireEvents() {
 		const items = rpcAgents.map((a) => ({ value: a.agent_id, label: a.agent_id, meta: a.status, avatarId: a.agent_id, active: state.rpcTargetId === a.agent_id }));
 		openGlassMenu($("composerTargetBtn"), items, (v) => {
 			state.rpcTargetId = v;
-			renderBoardLens();
+			renderBoardLens(false);
 		});
 	});
 	$("composerBehaviorBtn")?.addEventListener("click", (ev) => {
@@ -1647,7 +1721,7 @@ function wireEvents() {
 		];
 		openGlassMenu($("composerBehaviorBtn"), items, (v) => {
 			state.rpcBehavior = v;
-			renderBoardLens();
+			renderBoardLens(false);
 		});
 	});
 
@@ -1681,7 +1755,7 @@ function wireEvents() {
 	document.querySelectorAll(".drawer-tab").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.drawerTab = btn.dataset.dtab;
-			renderDrawer();
+			renderDrawer(true);
 			if (state.drawerTab === "diff") void refreshDrawerDetail(true);
 		});
 	});
@@ -1706,7 +1780,7 @@ function wireEvents() {
 		else if (ev.key === "2") switchLens("timeline");
 		else if (ev.key === "3") switchLens("territory");
 		else if (ev.key === "4") switchLens("board");
-		else if (ev.key === "f" || ev.key === "F") $("zoomFit")?.click();
+		else if (ev.key === "f" || ev.key === "F") canvasEngine?.fitToContent(true);
 		else if (ev.key === "r" || ev.key === "R") {
 			if (state.lens === "canvas" && state.boardEntries.length > 0) {
 				state.replayMode = !state.replayMode;
@@ -1730,20 +1804,15 @@ function wireEvents() {
 		}
 	});
 
+	// Only re-layout Timeline / Territory on window resize (Canvas is handled cleanly by ResizeObserver!)
 	let resizeTimer = null;
 	window.addEventListener("resize", () => {
 		closeGlassMenu();
 		if (resizeTimer) clearTimeout(resizeTimer);
 		resizeTimer = setTimeout(() => {
-			if (state.lens === "canvas") {
-				state.canvasViewports.orbit.initialized = false;
-				renderCanvasLens(true);
-			} else if (state.lens === "timeline") {
-				renderTimelineLens();
-			} else if (state.lens === "territory") {
-				renderTerritoryLens();
-			}
-		}, 120);
+			if (state.lens === "timeline") renderTimelineLens(true);
+			else if (state.lens === "territory") renderTerritoryLens(true);
+		}, 140);
 	});
 }
 
