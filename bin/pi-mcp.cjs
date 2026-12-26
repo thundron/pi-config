@@ -262,6 +262,8 @@ function readWorkerEventsRange(eventsPath, sinceOffset) {
     if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart };
 
     const items = [];
+    let streamChars = 0;
+    let streamTail = "";
     let pos = sliceStart;
     while (pos <= lastNl) {
       const nl = view.indexOf(0x0a, pos);
@@ -270,9 +272,25 @@ function readWorkerEventsRange(eventsPath, sinceOffset) {
       const offset = readStart + pos;
       pos = nl + 1;
       const parsed = parseWorkerEventRecord(line);
-      if (parsed) items.push({ ...parsed, offset });
+      if (parsed) {
+        items.push({ ...parsed, offset });
+        if (parsed.kind === "assistant") streamTail = "";
+      } else if (line.includes('"message_update"') && line.includes('"delta"')) {
+        try {
+          const ev = JSON.parse(line);
+          const ae = ev && ev.assistantMessageEvent;
+          if (ae && typeof ae.delta === "string" && ae.delta.length > 0) {
+            streamChars += ae.delta.length;
+            if (ae.type === "text_delta") {
+              streamTail = (streamTail + ae.delta).slice(-8192);
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
     }
-    return { items, nextOffset: readStart + lastNl + 1 };
+    return { items, nextOffset: readStart + lastNl + 1, streamChars, streamTail };
   } catch {
     return { items: [], nextOffset: requested };
   } finally {
@@ -382,6 +400,8 @@ function listDiskRuns(fleetHome, maxRuns = 16) {
         allow_write: (agentDoc && agentDoc.allowWrite) || [],
         turns: (stateDoc && stateDoc.turns) || 0,
         tool_calls: (stateDoc && stateDoc.tool_calls) || 0,
+        stream_chars: (stateDoc && stateDoc.stream_chars) || 0,
+        partial_result: Boolean(stateDoc && stateDoc.partial_result),
         cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
         elapsed_ms: (stateDoc && stateDoc.wall_ms) || 0,
         error: stateDoc && stateDoc.error,
@@ -1007,6 +1027,9 @@ function createMcpDispatcher(options = {}) {
       branch: rec.branch,
       turns: rec.turns,
       tool_calls: rec.toolCalls,
+      stream_chars: rec.streamChars || 0,
+      partial_result: rec.partialResult || undefined,
+      idle_ms: rec.status === "running" ? Math.max(0, now - (rec.lastActivityAt || rec.startedAt)) : undefined,
       cost_usd: Number(rec.costUsd.toFixed(6)),
       error_streak: rec.errorStreak,
       last_tool: rec.lastTool,
@@ -1127,9 +1150,12 @@ function createMcpDispatcher(options = {}) {
       branch: undefined,
       eventsPath: undefined,
       startedAt: Date.now(),
+      lastActivityAt: Date.now(),
       endedAt: undefined,
       turns: 0,
       toolCalls: 0,
+      streamChars: 0,
+      partialResult: false,
       costUsd: 0,
       errorStreak: 0,
       lastTool: undefined,
@@ -1163,23 +1189,32 @@ function createMcpDispatcher(options = {}) {
       }
       if (!ev || typeof ev !== "object") return;
       if (ev.type === "start") {
+        rec.lastActivityAt = Date.now();
         rec.runId = ev.run_id || rec.runId;
         rec.resolvedModel = ev.model || rec.resolvedModel;
         rec.eventsPath = ev.events_path || rec.eventsPath;
         rec.worktree = ev.worktree || rec.worktree;
         pushEvent({ type: "start", model: rec.resolvedModel, ts: Date.now() });
+      } else if (ev.type === "stream") {
+        rec.lastActivityAt = Date.now();
+        if (typeof ev.stream_chars === "number") rec.streamChars = ev.stream_chars;
       } else if (ev.type === "turn") {
+        rec.lastActivityAt = Date.now();
         if (typeof ev.turn === "number") rec.turns = ev.turn;
         if (typeof ev.tool_calls === "number") rec.toolCalls = ev.tool_calls;
         if (typeof ev.cost_usd === "number") rec.costUsd = ev.cost_usd;
       } else if (ev.type === "tool_start") {
+        rec.lastActivityAt = Date.now();
         if (typeof ev.tool_calls === "number") rec.toolCalls = ev.tool_calls;
         rec.lastTool = ev.detail ? `${ev.tool}: ${String(ev.detail).slice(0, 100)}` : ev.tool;
       } else if (ev.type === "tool_end") {
+        rec.lastActivityAt = Date.now();
         if (typeof ev.error_streak === "number") rec.errorStreak = ev.error_streak;
       } else if (ev.type === "stage" || ev.type === "verify") {
+        rec.lastActivityAt = Date.now();
         pushEvent(ev);
       } else if (ev.type === "result") {
+        rec.lastActivityAt = Date.now();
         rec.runId = ev.run_id || rec.runId;
         rec.status = typeof ev.status === "string" ? ev.status : rec.status;
         if (ev.model) {
@@ -1193,6 +1228,8 @@ function createMcpDispatcher(options = {}) {
         if (typeof ev.session_file === "string") rec.sessionFile = ev.session_file;
         if (typeof ev.turns === "number") rec.turns = ev.turns;
         if (typeof ev.tool_calls === "number") rec.toolCalls = ev.tool_calls;
+        if (typeof ev.stream_chars === "number") rec.streamChars = ev.stream_chars;
+        if (typeof ev.partial_result === "boolean") rec.partialResult = ev.partial_result;
         if (typeof ev.cost_usd === "number") rec.costUsd = ev.cost_usd;
         if (typeof ev.verify_ok === "boolean") rec.verifyOk = ev.verify_ok;
         if (typeof ev.route_decision === "string") rec.routeDecision = ev.route_decision;
@@ -1353,9 +1390,13 @@ function createMcpDispatcher(options = {}) {
       branch: undefined,
       eventsPath: join(agentDirOut, "events.jsonl"),
       startedAt: Date.now(),
+      lastActivityAt: Date.now(),
       endedAt: undefined,
       turns: 0,
       toolCalls: 0,
+      streamChars: 0,
+      partialResult: false,
+      partialStreamText: "",
       costUsd: 0,
       errorStreak: 0,
       lastTool: undefined,
@@ -1492,13 +1533,25 @@ function createMcpDispatcher(options = {}) {
       }
 
       // 3. Session streaming events.
-      if (ev.type === "tool_execution_start") {
+      if (ev.type === "message_update" && ev.assistantMessageEvent && typeof ev.assistantMessageEvent === "object") {
+        const ae = ev.assistantMessageEvent;
+        if (typeof ae.delta === "string" && ae.delta.length > 0) {
+          rec.lastActivityAt = Date.now();
+          rec.streamChars += ae.delta.length;
+          if (ae.type === "text_delta" && rec.partialStreamText.length < MAX_RESULT_CHARS) {
+            rec.partialStreamText += ae.delta;
+          }
+        }
+      } else if (ev.type === "tool_execution_start") {
+        rec.lastActivityAt = Date.now();
         rec.toolCalls += 1;
         rec.lastTool = typeof ev.toolName === "string" ? ev.toolName : "tool";
       } else if (ev.type === "tool_execution_end") {
+        rec.lastActivityAt = Date.now();
         rec.errorStreak = ev.isError ? rec.errorStreak + 1 : 0;
         checkRpcRunaway();
       } else if (ev.type === "message_end" && ev.message && ev.message.role === "assistant") {
+        rec.lastActivityAt = Date.now();
         rec.turns += 1;
         const totalCost = ev.message.usage && ev.message.usage.cost && ev.message.usage.cost.total;
         if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
@@ -1512,11 +1565,19 @@ function createMcpDispatcher(options = {}) {
           for (const block of ev.message.content) {
             if (block && block.type === "text" && typeof block.text === "string") texts.push(block.text);
           }
-          if (texts.length > 0) rec.result = texts.join("\n");
+          if (texts.length > 0) {
+            rec.result = texts.join("\n");
+            rec.partialStreamText = "";
+            rec.partialResult = false;
+          }
         }
         checkRpcRunaway();
       } else if (ev.type === "agent_settled") {
         if (watchdogTimer) clearTimeout(watchdogTimer);
+        if (!rec.result && rec.partialStreamText) {
+          rec.result = rec.partialStreamText;
+          rec.partialResult = true;
+        }
         pushEvent({ type: "agent_settled", aborted: Boolean(ev.aborted), ts: Date.now() });
         if (rec.status === "running") {
           rec.status = "idle";
@@ -2231,15 +2292,19 @@ function createMcpDispatcher(options = {}) {
     const liveRec = agents.get(agentId);
     if (liveRec && (!runId || !liveRec.runId || liveRec.runId === runId)) {
       const ev = readWorkerEventsRange(liveRec.eventsPath, eventsOffset);
-      const git = includeDiff ? await collectScopedGitSummary(liveRec, true) : await collectScopedGitSummary(liveRec, false);
-      const resultText = liveRec.result || "";
+      // Only spawn git.exe when the user is actually inspecting the Scoped Diff tab!
+      const git = includeDiff ? await collectScopedGitSummary(liveRec, true) : undefined;
+      const resultText = liveRec.result || liveRec.partialStreamText || ev.streamTail || "";
       const imgPaths = extractImagePathsFromText(resultText, 4);
       const artifacts = loadImageArtifacts(imgPaths, 4);
       const detail = {
         agent: summarizeAgent(liveRec, false),
         events: ev.items,
         next_events_offset: ev.nextOffset,
+        stream_chars: liveRec.streamChars || ev.streamChars || 0,
+        stream_tail: ev.streamTail || "",
         result: truncateResultText(resultText, MAX_RESULT_CHARS).text,
+        partial_result: Boolean(liveRec.partialResult || (!liveRec.result && Boolean(liveRec.partialStreamText || ev.streamTail))),
         stderr_tail: liveRec.stderrTail || "",
         git,
         artifacts,
@@ -2256,7 +2321,7 @@ function createMcpDispatcher(options = {}) {
         const stateDoc = readJsonSafe(join(aDir, "state.json")) || {};
         const agentDoc = readJsonSafe(join(aDir, "agent.json")) || {};
         const ev = readWorkerEventsRange(join(aDir, "events.jsonl"), eventsOffset);
-        const resultText = readTailFileBounded(join(aDir, "result.md"), MAX_RESULT_CHARS) || stateDoc.result || "";
+        const resultText = readTailFileBounded(join(aDir, "result.md"), MAX_RESULT_CHARS) || stateDoc.result || ev.streamTail || "";
         const stderrTail = readTailFileBounded(join(aDir, "stderr.log"), 8192);
         const instruction = readTailFileBounded(join(aDir, "instruction.md"), 16384);
         const artifacts = loadImageArtifacts(extractImagePathsFromText(resultText, 4), 4);
@@ -2274,6 +2339,8 @@ function createMcpDispatcher(options = {}) {
             allow_write: agentDoc.allowWrite || [],
             turns: stateDoc.turns || 0,
             tool_calls: stateDoc.tool_calls || 0,
+            stream_chars: stateDoc.stream_chars || ev.streamChars || 0,
+            partial_result: Boolean(stateDoc.partial_result || (!stateDoc.result && Boolean(ev.streamTail))),
             cost_usd: stateDoc.cost_usd || 0,
             elapsed_ms: stateDoc.wall_ms || 0,
             error: stateDoc.error,
@@ -2281,7 +2348,10 @@ function createMcpDispatcher(options = {}) {
           },
           events: ev.items,
           next_events_offset: ev.nextOffset,
+          stream_chars: stateDoc.stream_chars || ev.streamChars || 0,
+          stream_tail: ev.streamTail || "",
           result: resultText,
+          partial_result: Boolean(stateDoc.partial_result || (!stateDoc.result && Boolean(ev.streamTail))),
           instruction,
           stderr_tail: stderrTail,
           artifacts,

@@ -56,6 +56,12 @@ function fmtMs(ms) {
 	return `${m}m ${rem}s`;
 }
 
+function fmtChars(n) {
+	const v = Number(n) || 0;
+	if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+	return String(v);
+}
+
 function fmtCost(usd) {
 	const v = Number(usd) || 0;
 	if (v === 0) return "$0.00";
@@ -371,6 +377,12 @@ function renderRoster() {
 		stPill.className = `pill ${statusClass(a.status)}`;
 		stPill.textContent = a.status;
 		badges.appendChild(stPill);
+		if (a.partial_result) {
+			const pp = document.createElement("span");
+			pp.className = "pill pill-all";
+			pp.textContent = "partial";
+			badges.appendChild(pp);
+		}
 		if (a.mode === "rpc") {
 			const m = document.createElement("span");
 			m.className = "pill pill-rpc";
@@ -388,7 +400,12 @@ function renderRoster() {
 
 		const meta = document.createElement("div");
 		meta.className = "wc-meta";
-		meta.textContent = `${a.model || "auto"} · ${a.turns || 0}t · ${a.tool_calls || 0} tools · ${fmtCost(a.cost_usd)} · ${fmtMs(a.elapsed_ms)}`;
+		const streamPart = a.stream_chars > 0 ? ` · ${fmtChars(a.stream_chars)} chars` : "";
+		const activityPart =
+			a.status === "running" && typeof a.idle_ms === "number"
+				? (a.idle_ms >= 20_000 ? ` · silent ${fmtMs(a.idle_ms)}` : ` · active ${fmtMs(a.idle_ms)} ago`)
+				: "";
+		meta.textContent = `${a.model || "auto"} · ${a.turns || 0}t · ${a.tool_calls || 0} tools${streamPart} · ${fmtCost(a.cost_usd)} · ${fmtMs(a.elapsed_ms)}${activityPart}`;
 		card.appendChild(meta);
 
 		if (a.last_tool) {
@@ -435,7 +452,13 @@ function renderRoster() {
 				steerBtn.addEventListener("click", (ev) => {
 					ev.stopPropagation();
 					state.selectedAgentId = a.agent_id;
-					if (a.mode === "rpc") {
+					if (a.partial_result) {
+			const pp = document.createElement("span");
+			pp.className = "pill pill-all";
+			pp.textContent = "partial";
+			badges.appendChild(pp);
+		}
+		if (a.mode === "rpc") {
 						state.composerMode = "rpc";
 					} else {
 						state.composerMode = "board";
@@ -451,7 +474,13 @@ function renderRoster() {
 				});
 				acts.appendChild(steerBtn);
 
-				if (a.mode === "rpc") {
+				if (a.partial_result) {
+			const pp = document.createElement("span");
+			pp.className = "pill pill-all";
+			pp.textContent = "partial";
+			badges.appendChild(pp);
+		}
+		if (a.mode === "rpc") {
 					const closeBtn = document.createElement("button");
 					closeBtn.type = "button";
 					closeBtn.className = "mini-btn";
@@ -567,13 +596,34 @@ function renderInspector() {
 			return true;
 		});
 
+		if (d && d.stream_tail && (sel.status === "running" || d.partial_result)) {
+			const liveCard = document.createElement("div");
+			liveCard.className = "ev-card ev-assistant";
+			const top = document.createElement("div");
+			top.className = "ev-head";
+			const tag = document.createElement("span");
+			tag.className = "pill pill-all";
+			tag.textContent = sel.status === "running" ? "live stream" : "partial stream";
+			const sum = document.createElement("span");
+			sum.className = "ev-sum";
+			sum.textContent = `${fmtChars(d.stream_chars || d.stream_tail.length)} chars streamed`;
+			top.append(tag, sum);
+			const pre = document.createElement("pre");
+			pre.className = "result-pre";
+			pre.textContent = d.stream_tail;
+			liveCard.append(top, pre);
+			body.appendChild(liveCard);
+		}
+
 		if (filtered.length === 0) {
-			const empty = document.createElement("div");
-			empty.className = "empty";
-			empty.textContent = state.events.length === 0
-				? "Waiting for events.jsonl entries…"
-				: "No timeline events match the current filter.";
-			body.appendChild(empty);
+			if (!(d && d.stream_tail)) {
+				const empty = document.createElement("div");
+				empty.className = "empty";
+				empty.textContent = state.events.length === 0
+					? "Waiting for events.jsonl entries…"
+					: "No timeline events match the current filter.";
+				body.appendChild(empty);
+			}
 			return;
 		}
 
@@ -965,7 +1015,7 @@ function syncPolling() {
 		pollTimer = null;
 	}
 	if (state.live) {
-		pollTimer = setInterval(() => void refreshSnapshot(), 1500);
+		pollTimer = setInterval(() => void refreshSnapshot(), 2500);
 	}
 }
 

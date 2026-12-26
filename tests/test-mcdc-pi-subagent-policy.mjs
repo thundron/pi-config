@@ -342,6 +342,8 @@ assert.deepEqual(p.extractSubagentJsonlSummary(""), {
 	toolCalls: 0,
 	costUsd: 0,
 	result: "",
+	partialResult: false,
+	streamChars: 0,
 	stopReason: undefined,
 	errorMessage: undefined,
 });
@@ -352,6 +354,12 @@ const jsonl = [
 	"null",
 	"123",
 	JSON.stringify({ type: "tool_execution_start" }),
+	JSON.stringify({ type: "message_update" }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: "bad" }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: 123 } }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "" } }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "plan" } }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "draft" } }),
 	JSON.stringify({ type: "other" }),
 	JSON.stringify({ type: "message_end" }),
 	JSON.stringify({ type: "message_end", message: { role: "user", content: [] } }),
@@ -395,9 +403,23 @@ assert.deepEqual(p.extractSubagentJsonlSummary(jsonl), {
 	toolCalls: 1,
 	costUsd: 0.125,
 	result: "line 1\nline 2",
+	partialResult: false,
+	streamChars: 9,
 	stopReason: "stop",
 	errorMessage: "warn",
 });
+
+// Partial stream recovery when killed mid-turn before message_end (with MAX_PARTIAL_STREAM_CHARS cap)
+const partialJsonl = [
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part1-" } }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x".repeat(p.MAX_PARTIAL_STREAM_CHARS) } }),
+	JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "overflow" } }),
+].join("\n");
+const partialRes = p.extractSubagentJsonlSummary(partialJsonl);
+assert.equal(partialRes.partialResult, true);
+assert.equal(partialRes.result.length, p.MAX_PARTIAL_STREAM_CHARS);
+assert.ok(partialRes.result.startsWith("part1-"));
+assert.equal(partialRes.streamChars, 6 + p.MAX_PARTIAL_STREAM_CHARS + 8);
 
 // ── 8. selectProvidersForFilter & formatters ─────────────────────────────────
 

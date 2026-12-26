@@ -693,6 +693,7 @@ function resolveSubagentCliModelAndThinking(input) {
 }
 
 const MAX_ARGV_INSTRUCTION_BYTES = 16_384;
+const MAX_PARTIAL_STREAM_CHARS = 131_072;
 
 function shouldPassInstructionViaStdin(instruction) {
   return Buffer.byteLength(instruction, "utf8") > MAX_ARGV_INSTRUCTION_BYTES;
@@ -729,6 +730,10 @@ function extractSubagentJsonlSummary(jsonlText) {
   let toolCalls = 0;
   let costUsd = 0;
   let result = "";
+  let partialResult = false;
+  let streamChars = 0;
+  let activeStreamChars = 0;
+  let activeStreamChunks = [];
   let stopReason;
   let errorMessage;
 
@@ -747,6 +752,19 @@ function extractSubagentJsonlSummary(jsonlText) {
       toolCalls += 1;
       continue;
     }
+    if (ev.type === "message_update" && ev.assistantMessageEvent && typeof ev.assistantMessageEvent === "object") {
+      const ae = ev.assistantMessageEvent;
+      if (typeof ae.delta === "string" && ae.delta.length > 0) {
+        streamChars += ae.delta.length;
+        if (ae.type === "text_delta" && activeStreamChars < MAX_PARTIAL_STREAM_CHARS) {
+          const room = MAX_PARTIAL_STREAM_CHARS - activeStreamChars;
+          const piece = ae.delta.length <= room ? ae.delta : ae.delta.slice(0, room);
+          activeStreamChunks.push(piece);
+          activeStreamChars += piece.length;
+        }
+      }
+      continue;
+    }
     if (ev.type !== "message_end" || !ev.message || ev.message.role !== "assistant") continue;
     turns += 1;
     const msg = ev.message;
@@ -762,11 +780,20 @@ function extractSubagentJsonlSummary(jsonlText) {
           texts.push(block.text);
         }
       }
-      if (texts.length > 0) result = texts.join("\n");
+      if (texts.length > 0) {
+        result = texts.join("\n");
+        activeStreamChunks = [];
+        activeStreamChars = 0;
+      }
     }
   }
 
-  return { turns, toolCalls, costUsd, result, stopReason, errorMessage };
+  if (!result && activeStreamChunks.length > 0) {
+    result = activeStreamChunks.join("");
+    partialResult = true;
+  }
+
+  return { turns, toolCalls, costUsd, result, partialResult, streamChars, stopReason, errorMessage };
 }
 
 function selectProvidersForFilter(routing, filter) {
@@ -983,6 +1010,7 @@ module.exports = {
   AUTH_READY_TTL_MS,
   AUTH_FAILED_TTL_MS,
   MAX_ARGV_INSTRUCTION_BYTES,
+  MAX_PARTIAL_STREAM_CHARS,
   matchesWildcardPattern,
   parseModelRoutingJson,
   classifyModelForProvider,

@@ -494,6 +494,8 @@ async function runSingleChildInvocation({
   let liveToolCalls = 0;
   let liveCostUsd = 0;
   let liveErrorStreak = 0;
+  let liveStreamChars = 0;
+  let lastStreamProgressAt = 0;
 
   const checkLiveRunaway = (state) => {
     if (!hasLiveLimits || runawayTrigger || timedOut || aborted) return;
@@ -517,6 +519,23 @@ async function runSingleChildInvocation({
       return;
     }
     if (!ev || typeof ev !== "object") return;
+    if (ev.type === "message_update" && ev.assistantMessageEvent && typeof ev.assistantMessageEvent === "object") {
+      const delta = ev.assistantMessageEvent.delta;
+      if (typeof delta === "string" && delta.length > 0) {
+        liveStreamChars += delta.length;
+        const now = Date.now();
+        if (onProgress && now - lastStreamProgressAt >= 1000) {
+          lastStreamProgressAt = now;
+          onProgress({
+            type: "stream",
+            id: agentId,
+            stream_chars: liveStreamChars,
+            wall_ms: now - startedAt,
+          });
+        }
+      }
+      return;
+    }
     if (ev.type === "message_end" && ev.message && ev.message.role === "assistant") {
       liveTurns += 1;
       const totalCost = ev.message.usage && ev.message.usage.cost && ev.message.usage.cost.total;
@@ -1311,6 +1330,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     wall_ms: totalWallMs,
     turns: totalTurns,
     tool_calls: totalToolCalls,
+    stream_chars: summary.streamChars || 0,
+    partial_result: summary.partialResult || undefined,
     cost_usd: Number(totalCostUsd.toFixed(6)),
     stop_reason: summary.stopReason,
     verify_ok: verifyRes ? verifyRes.ok : undefined,
