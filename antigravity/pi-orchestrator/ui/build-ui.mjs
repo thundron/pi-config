@@ -130,6 +130,15 @@ button { cursor: pointer; }
   background: rgba(255, 255, 255, 0.06); border-color: var(--border-hi); color: var(--text);
 }
 .title-switcher:disabled { cursor: default; }
+.title-switcher.is-archive {
+  border-color: rgba(251, 191, 36, 0.35); color: #fcd34d; background: rgba(251, 191, 36, 0.08);
+}
+.back-live-btn {
+  padding: 3px 8px; border-radius: 7px; border: 1px solid rgba(52, 211, 153, 0.38);
+  background: rgba(52, 211, 153, 0.12); color: #6ee7b7; font-size: 11px; font-weight: 500;
+  white-space: nowrap;
+}
+.back-live-btn:hover { background: rgba(52, 211, 153, 0.22); }
 .ts-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ts-chev { width: 12px; height: 12px; opacity: 0.55; flex-shrink: 0; }
 
@@ -647,11 +656,12 @@ const html = `<!doctype html>
   <header class="hud-bar">
     <div class="hud-left">
       <div id="brandLogo" class="brand-logo"></div>
-      <span id="customSwarmTitle" class="custom-title hidden"></span>
-      <button type="button" id="boardSwitcherBtn" class="title-switcher is-primary-title" title="Switch swarm board">
-        <span id="boardSwitcherLabel" class="ts-label">Pi Swarm</span>
+      <span id="customSwarmTitle" class="custom-title">Pi Swarm</span>
+      <button type="button" id="boardSwitcherBtn" class="title-switcher hidden" title="Active wave & history">
+        <span id="boardSwitcherLabel" class="ts-label">Live</span>
         <svg id="boardSwitcherChevron" class="ico ts-chev hidden" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
       </button>
+      <button type="button" id="backToLiveBtn" class="back-live-btn hidden" title="Return to live swarm">Back to Live</button>
     </div>
 
     <nav class="lens-bar" aria-label="Visual Lenses">

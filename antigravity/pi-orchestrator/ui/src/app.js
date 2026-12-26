@@ -14,10 +14,11 @@ import {
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const app = new App({ name: "Pi Swarm Studio", version: "1.6.0" }, {});
+const app = new App({ name: "Pi Swarm Studio", version: "1.7.0" }, {});
 
 const state = {
 	snapshot: null,
+	viewScope: "live", // "live" (auto-follows active swarm) | "<archived-board-id>"
 	lens: "canvas", // "canvas" | "timeline" | "territory" | "board"
 	canvasLayout: "orbit", // "orbit" | "hive" | "mentions"
 	hideInactive: false,
@@ -298,9 +299,22 @@ function getAllRuns() {
 	return snap.live_agents || [];
 }
 
+function getScopedRuns() {
+	const all = getAllRuns();
+	if (state.viewScope === "live") return all;
+	const target = state.viewScope.toLowerCase();
+	const part = getBoardParticipantSet();
+	const matched = all.filter(
+		(a) =>
+			(a.board_id && String(a.board_id).toLowerCase() === target) ||
+			part.has(String(a.agent_id || a.id || "").toLowerCase()),
+	);
+	return matched.length > 0 ? matched : all;
+}
+
 function getUniqueAgents() {
 	const seen = new Map();
-	for (const a of getAllRuns()) {
+	for (const a of getScopedRuns()) {
 		const id = a.agent_id || a.id;
 		if (!id) continue;
 		const key = id.toLowerCase();
@@ -404,7 +418,7 @@ function showHoverCard(agent, pos) {
 
 		const hint = document.createElement("div");
 		hint.className = "hc-hint";
-		hint.textContent = state.lens === "canvas" ? "Click to inspect · Drag to arrange" : "Click to inspect in drawer";
+		hint.textContent = "Click to inspect & steer";
 		card.appendChild(hint);
 	}
 
@@ -435,24 +449,29 @@ function renderHeaderHud() {
 
 	const customTitleEl = $("customSwarmTitle");
 	if (customTitleEl) {
-		setText(customTitleEl, hasDistinctTitle ? metaTitle : "");
-		customTitleEl.classList.toggle("hidden", !hasDistinctTitle);
+		setText(customTitleEl, hasDistinctTitle ? metaTitle : "Pi Swarm");
+		customTitleEl.classList.remove("hidden");
 	}
 	const switcherBtn = $("boardSwitcherBtn");
 	const switcherLbl = $("boardSwitcherLabel");
 	const switcherChev = $("boardSwitcherChevron");
+	const backLiveBtn = $("backToLiveBtn");
+	const isArchive = state.viewScope !== "live";
 	if (switcherBtn && switcherLbl) {
-		setText(switcherLbl, activeBoardId || "Pi Swarm");
-		switcherBtn.classList.toggle("is-primary-title", !hasDistinctTitle);
-		switcherBtn.disabled = boards.length <= 1;
-		if (switcherChev) switcherChev.classList.toggle("hidden", boards.length <= 1);
+		setText(switcherLbl, isArchive ? `Archive · ${state.viewScope}` : (activeBoardId || "Live"));
+		switcherBtn.classList.remove("is-primary-title");
+		switcherBtn.classList.toggle("is-archive", isArchive);
+		switcherBtn.classList.toggle("hidden", boards.length === 0);
+		switcherBtn.disabled = boards.length <= 1 && !isArchive;
+		if (switcherChev) switcherChev.classList.toggle("hidden", boards.length <= 1 && !isArchive);
 	}
+	if (backLiveBtn) backLiveBtn.classList.toggle("hidden", !isArchive);
 
 	const agents = getUniqueAgents();
 	const active = agents.filter((a) => a.status === "running" || a.status === "idle").length;
 	const done = agents.filter((a) => a.status === "done").length;
 	const total = agents.length;
-	const totalCost = getAllRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
+	const totalCost = getScopedRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
 	const maxSlots = snap.kpis?.max_concurrent || 12;
 
 	const activeKey = `${active}/${maxSlots}`;
@@ -658,8 +677,9 @@ function renderTimelineLens(force = false) {
 		b.classList.toggle("active", Number(b.dataset.tlzoom) === state.timelineZoom);
 	});
 
-	const runs = getAllRuns();
+	const runs = getScopedRuns();
 	const key = JSON.stringify({
+		sc: state.viewScope,
 		r: state.timelineRange,
 		z: state.timelineZoom,
 		b: state.boardEntries.length,
@@ -1392,12 +1412,18 @@ function applySnapshot(snap) {
 	state.snapshot = snap;
 	const boards = snap.boards || [];
 	if (snap.focus_board_id && snap.focus_board_id !== state.selectedBoardId) {
+		state.viewScope = "live";
 		state.selectedBoardId = snap.focus_board_id;
 		state.boardOffset = 0;
 		state.boardEntries = [];
 		state.boardRenderedCount = 0;
-	} else if (!state.selectedBoardId && boards.length > 0) {
+	} else if (state.viewScope === "live" && boards.length > 0 && boards[0].board_id !== state.selectedBoardId) {
+		// Auto-follow the newest active wave seamlessly in Live Swarm mode!
 		state.selectedBoardId = boards[0].board_id;
+		state.boardOffset = 0;
+		state.boardEntries = [];
+		state.boardRenderedCount = 0;
+		void pollBoard();
 	}
 	if (snap.focus_agent_id && !state.drawerAgentId) {
 		void openDrawer(snap.focus_agent_id);
@@ -1496,36 +1522,48 @@ function wireEvents() {
 	tlMount?.addEventListener("pointerenter", () => { state.timelineHovering = true; });
 	tlMount?.addEventListener("pointerleave", () => { state.timelineHovering = false; });
 
-	// Unified Obsidian Glass Board/Wave Switcher
+	// Unified Swarm Scope / Wave History Switcher
+	const switchToScope = (scope) => {
+		const boards = state.snapshot?.boards || [];
+		state.viewScope = scope;
+		const nextBoard = scope === "live" ? (boards[0]?.board_id || "") : scope;
+		if (nextBoard !== state.selectedBoardId) {
+			state.selectedBoardId = nextBoard;
+			state.boardOffset = 0;
+			state.boardEntries = [];
+			state.boardRenderedCount = 0;
+		}
+		state.replayLive = true;
+		state.replayIndex = 0;
+		state.tickerExpanded = false;
+		renderAll(true);
+		canvasEngine?.fitToContent();
+		void pollBoard();
+	};
+
+	$("backToLiveBtn")?.addEventListener("click", () => switchToScope("live"));
+
 	$("boardSwitcherBtn")?.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		const boards = state.snapshot?.boards || [];
-		if (boards.length <= 1) return;
-		const items = boards.map((b, idx) => ({
-			value: b.board_id,
-			label: b.board_id,
-			meta: `${fmtRelative(b.updated_at)} · ${fmtBytes(b.bytes)}`,
-			dot: idx === 0 ? "live" : "dim",
-			active: b.board_id === state.selectedBoardId,
-		}));
-		openGlassMenu(
-			$("boardSwitcherBtn"),
-			items,
-			(boardId) => {
-				if (boardId === state.selectedBoardId) return;
-				state.selectedBoardId = boardId;
-				state.boardOffset = 0;
-				state.boardEntries = [];
-				state.boardRenderedCount = 0;
-				state.replayLive = true;
-				state.replayIndex = 0;
-				state.tickerExpanded = false;
-				renderHeaderHud();
-				if (state.lens === "board") renderBoardLens(true);
-				void pollBoard();
+		if (boards.length <= 1 && state.viewScope === "live") return;
+		const items = [
+			{
+				value: "live",
+				label: "Live Swarm",
+				meta: boards[0] ? `auto · ${boards[0].board_id}` : "auto-follow",
+				dot: "live",
+				active: state.viewScope === "live",
 			},
-			{ header: "Swarm boards" },
-		);
+			...boards.slice(1).map((b) => ({
+				value: b.board_id,
+				label: b.board_id,
+				meta: `${fmtRelative(b.updated_at)} · ${fmtBytes(b.bytes)}`,
+				dot: "dim",
+				active: state.viewScope === b.board_id,
+			})),
+		];
+		openGlassMenu($("boardSwitcherBtn"), items, switchToScope, { header: "Active & wave history" });
 	});
 
 	// Lens switcher
@@ -1549,7 +1587,7 @@ function wireEvents() {
 	$("optHideInactive")?.addEventListener("click", () => {
 		state.hideInactive = !state.hideInactive;
 		syncCanvasLens();
-		canvasEngine?.fitToContent(false);
+		canvasEngine?.fitToContent();
 	});
 	$("optExpandAll")?.addEventListener("click", () => {
 		state.expandAll = !state.expandAll;
@@ -1557,7 +1595,7 @@ function wireEvents() {
 	});
 	$("zoomIn")?.addEventListener("click", () => canvasEngine?.zoomBy(1.18));
 	$("zoomOut")?.addEventListener("click", () => canvasEngine?.zoomBy(0.85));
-	$("zoomFit")?.addEventListener("click", () => canvasEngine?.fitToContent(true));
+	$("zoomFit")?.addEventListener("click", () => canvasEngine?.fitToContent());
 	$("exportSvgBtn")?.addEventListener("click", exportCanvasSvg);
 
 	// Morphing Center Capsule: Broadcast <-> Time-Travel Replay
@@ -1780,7 +1818,7 @@ function wireEvents() {
 		else if (ev.key === "2") switchLens("timeline");
 		else if (ev.key === "3") switchLens("territory");
 		else if (ev.key === "4") switchLens("board");
-		else if (ev.key === "f" || ev.key === "F") canvasEngine?.fitToContent(true);
+		else if (ev.key === "f" || ev.key === "F") canvasEngine?.fitToContent();
 		else if (ev.key === "r" || ev.key === "R") {
 			if (state.lens === "canvas" && state.boardEntries.length > 0) {
 				state.replayMode = !state.replayMode;

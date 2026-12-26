@@ -158,14 +158,16 @@ export class SpatialCanvasEngine {
 		this.coordNode = null;
 		this.innerRingEl = null;
 		this.outerRingEl = null;
+		this.innerRingLbl = null;
+		this.outerRingLbl = null;
 
-		// Keyed retained scene maps
-		this.pods = new Map(); // lowId -> { g, agent, baseX, baseY, x, y, els, ... }
+		// Keyed retained scene maps (state-driven auto-layout — zero manual pod dragging!)
+		this.pods = new Map(); // lowId -> { g, agent, targetX, targetY, fromX, fromY, x, y, els }
 		this.tethers = new Map(); // lowId -> <line>
 		this.commArcs = new Map(); // "from->to" -> { path, packet, anim, from, to }
-		this.pinnedCoords = new Map(); // lowId -> { x, y } (exact user-placed world coords!)
-		this.draggingId = null;
 		this.hoveredId = null;
+		this.animRaf = 0;
+		this.animStart = 0;
 
 		// Viewport transform for Orbit
 		this.vp = { tx: 0, ty: 0, scale: 1, fitted: false };
@@ -208,9 +210,13 @@ export class SpatialCanvasEngine {
 		const world = svgEl("g", { class: "spatial-world" });
 		const radar = svgEl("g", { class: "radar-layer" });
 		radar.appendChild(svgEl("circle", { cx: 0, cy: 0, r: 98, fill: "url(#coord-glow)" }));
-		this.innerRingEl = svgEl("ellipse", { cx: 0, cy: 0, rx: 0, ry: 0, fill: "none", stroke: "rgba(52, 211, 153, 0.10)", "stroke-width": 1, "stroke-dasharray": "4 6", class: "hidden" });
-		this.outerRingEl = svgEl("ellipse", { cx: 0, cy: 0, rx: 0, ry: 0, fill: "none", stroke: "rgba(255,255,255,0.04)", "stroke-width": 1, "stroke-dasharray": "2 8", class: "hidden" });
-		radar.append(this.innerRingEl, this.outerRingEl);
+		this.innerRingEl = svgEl("ellipse", { cx: 0, cy: 0, rx: 0, ry: 0, fill: "none", stroke: "rgba(52, 211, 153, 0.11)", "stroke-width": 1, "stroke-dasharray": "4 6", class: "hidden" });
+		this.outerRingEl = svgEl("ellipse", { cx: 0, cy: 0, rx: 0, ry: 0, fill: "none", stroke: "rgba(255,255,255,0.045)", "stroke-width": 1, "stroke-dasharray": "2 8", class: "hidden" });
+		this.innerRingLbl = svgEl("text", { x: 0, y: 0, "text-anchor": "middle", fill: "rgba(52, 211, 153, 0.38)", "font-size": 9, "font-weight": 600, "letter-spacing": "0.14em", "font-family": "var(--mono)", class: "hidden" });
+		this.innerRingLbl.textContent = "ACTIVE";
+		this.outerRingLbl = svgEl("text", { x: 0, y: 0, "text-anchor": "middle", fill: "rgba(255, 255, 255, 0.22)", "font-size": 9, "font-weight": 600, "letter-spacing": "0.14em", "font-family": "var(--mono)", class: "hidden" });
+		this.outerRingLbl.textContent = "COMPLETED";
+		radar.append(this.innerRingEl, this.outerRingEl, this.innerRingLbl, this.outerRingLbl);
 
 		const tetherLayer = svgEl("g", { class: "tether-layer" });
 		const commLayer = svgEl("g", { class: "comm-layer" });
@@ -401,20 +407,11 @@ export class SpatialCanvasEngine {
 		}
 	}
 
-	fitToContent(resetOffsets = true) {
+	fitToContent() {
 		if (this.layout !== "orbit") {
 			this.altVp = { tx: 0, ty: 0, scale: 1 };
 			this._applyAltTransform();
 			return;
-		}
-		if (resetOffsets) {
-			this.pinnedCoords.clear();
-			for (const entry of this.pods.values()) {
-				entry.x = entry.baseX;
-				entry.y = entry.baseY;
-				this._applyPodPosition(entry);
-			}
-			this._updateAllEdgeGeometry();
 		}
 		if (this.vw < 80 || this.vh < 80) {
 			const r = this.mountEl.getBoundingClientRect();
@@ -432,10 +429,12 @@ export class SpatialCanvasEngine {
 		let minY = -70;
 		let maxY = 70;
 		for (const p of this.pods.values()) {
-			minX = Math.min(minX, p.x - POD_W / 2 - 16);
-			maxX = Math.max(maxX, p.x + POD_W / 2 + 16);
-			minY = Math.min(minY, p.y - POD_H / 2 - 16);
-			maxY = Math.max(maxY, p.y + POD_H / 2 + 16);
+			const px = p.targetX ?? p.x;
+			const py = p.targetY ?? p.y;
+			minX = Math.min(minX, px - POD_W / 2 - 16);
+			maxX = Math.max(maxX, px + POD_W / 2 + 16);
+			minY = Math.min(minY, py - POD_H / 2 - 16);
+			maxY = Math.max(maxY, py + POD_H / 2 + 16);
 		}
 		const contentW = Math.max(240, maxX - minX);
 		const contentH = Math.max(200, maxY - minY);
@@ -452,6 +451,29 @@ export class SpatialCanvasEngine {
 		this.vp.ty = padTop + availH / 2 - cy * fitScale;
 		this.vp.fitted = true;
 		this._applyTransform();
+	}
+
+	_startGlideAnimation() {
+		if (this.animRaf) cancelAnimationFrame(this.animRaf);
+		const DURATION = 420;
+		this.animStart = performance.now();
+		const tick = (now) => {
+			const t = Math.min(1, (now - this.animStart) / DURATION);
+			// Cubic ease-out for calm physical deceleration
+			const ease = 1 - Math.pow(1 - t, 3);
+			for (const entry of this.pods.values()) {
+				entry.x = entry.fromX + (entry.targetX - entry.fromX) * ease;
+				entry.y = entry.fromY + (entry.targetY - entry.fromY) * ease;
+				this._applyPodPosition(entry);
+			}
+			this._updateAllEdgeGeometry();
+			if (t < 1) {
+				this.animRaf = requestAnimationFrame(tick);
+			} else {
+				this.animRaf = 0;
+			}
+		};
+		this.animRaf = requestAnimationFrame(tick);
 	}
 
 	_applyPodPosition(entry) {
@@ -564,56 +586,28 @@ export class SpatialCanvasEngine {
 			lowId,
 			agent: a,
 			g,
-			baseX: 0,
-			baseY: 0,
+			fromX: 0,
+			fromY: 0,
+			targetX: 0,
+			targetY: 0,
 			x: 0,
 			y: 0,
+			isNew: true,
 			els: { pulse, bg, topRail, stDot, nameEl, statEl, eq, doneSeal, footLeft, footRight, energyBar },
 		};
 
-		// Bulletproof drag handler: pod DOM node is NEVER detached during polls -> grip NEVER drops!
-		let drag = null;
-		g.addEventListener("pointerdown", (ev) => {
-			if (ev.button !== 0) return;
+		// Clean instant click-to-inspect (zero manual dragging!)
+		g.addEventListener("click", (ev) => {
 			ev.stopPropagation();
-			g.setPointerCapture?.(ev.pointerId);
-			this.draggingId = lowId;
-			drag = { startX: ev.clientX, startY: ev.clientY, origX: entry.x, origY: entry.y, moved: false };
+			this.callbacks.onSelectAgent?.(entry.agent.agent_id);
 		});
-		g.addEventListener("pointermove", (ev) => {
-			if (!drag) {
-				this.callbacks.onHoverAgent?.(entry.agent, { x: ev.clientX, y: ev.clientY });
-				return;
-			}
-			const dx = (ev.clientX - drag.startX) / this.vp.scale;
-			const dy = (ev.clientY - drag.startY) / this.vp.scale;
-			if (Math.hypot(dx, dy) > 4) {
-				drag.moved = true;
-				this.callbacks.onHoverAgent?.(null, null);
-			}
-			if (drag.moved) {
-				entry.x = drag.origX + dx;
-				entry.y = drag.origY + dy;
-				this.pinnedCoords.set(lowId, { x: entry.x, y: entry.y });
-				this._applyPodPosition(entry);
-				this._updateEdgesForPod(lowId);
-			}
-		});
-		const endDrag = (ev) => {
-			if (!drag) return;
-			const wasClick = !drag.moved;
-			drag = null;
-			this.draggingId = null;
-			g.releasePointerCapture?.(ev.pointerId);
-			if (wasClick) this.callbacks.onSelectAgent?.(entry.agent.agent_id);
-		};
-		g.addEventListener("pointerup", endDrag);
-		g.addEventListener("pointercancel", endDrag);
-
 		g.addEventListener("pointerenter", (ev) => {
 			this.hoveredId = lowId;
 			this._applyHoverHighlight();
-			if (!drag) this.callbacks.onHoverAgent?.(entry.agent, { x: ev.clientX, y: ev.clientY });
+			this.callbacks.onHoverAgent?.(entry.agent, { x: ev.clientX, y: ev.clientY });
+		});
+		g.addEventListener("pointermove", (ev) => {
+			this.callbacks.onHoverAgent?.(entry.agent, { x: ev.clientX, y: ev.clientY });
 		});
 		g.addEventListener("pointerleave", () => {
 			if (this.hoveredId === lowId) {
@@ -729,18 +723,24 @@ export class SpatialCanvasEngine {
 			return;
 		}
 
-		// ── RETAINED-MODE DELTA SYNC FOR ORBIT ──
+		// ── RETAINED-MODE STATE-DRIVEN AUTO-LAYOUT FOR ORBIT ──
+		// Inner orbit = Active (running/idle) + Attention (timeout/error/stalled/auth_error, spotlighted at top!)
+		// Outer orbit = Completed (done/stopped/aborted), softly dimmed
+		const isAttention = (st) => st === "error" || st === "timeout" || st === "stalled" || st === "auth_error" || st === "verify_failed";
 		const activeList = agents.filter((a) => a.status === "running" || a.status === "idle");
-		const retiredPool = agents.filter((a) => a.status !== "running" && a.status !== "idle");
+		const attentionList = hideInactive ? [] : agents.filter((a) => isAttention(a.status)).slice(0, 3);
+		const innerOrbitList = [...attentionList, ...activeList];
+
+		const completedPool = agents.filter((a) => a.status !== "running" && a.status !== "idle" && !isAttention(a.status));
 		const boardSet = boardParticipants || new Set();
-		retiredPool.sort((a, b) => {
+		completedPool.sort((a, b) => {
 			const ab = boardSet.has(a.agent_id.toLowerCase()) ? 1 : 0;
 			const bb = boardSet.has(b.agent_id.toLowerCase()) ? 1 : 0;
 			if (ab !== bb) return bb - ab;
 			return (Date.parse(b.updated_at || "") || 0) - (Date.parse(a.updated_at || "") || 0);
 		});
-		const retiredList = hideInactive ? [] : retiredPool.slice(0, activeList.length > 0 ? 8 : 10);
-		const visibleWorkers = [...activeList, ...retiredList];
+		const outerOrbitList = hideInactive ? [] : completedPool.slice(0, innerOrbitList.length > 0 ? 8 : 10);
+		const visibleWorkers = [...innerOrbitList, ...outerOrbitList];
 		const visibleSet = new Set(visibleWorkers.map((a) => a.agent_id.toLowerCase()));
 
 		// Collision-free polar radii
@@ -748,21 +748,30 @@ export class SpatialCanvasEngine {
 			if (n <= 1) return baseMin;
 			return Math.max(baseMin, Math.ceil((n * (POD_W * 0.96 + 34)) / (2 * Math.PI)));
 		};
-		const innerR = activeList.length > 0 ? minRadiusForCount(activeList.length, 188) : 0;
-		const outerR = retiredList.length > 0
-			? Math.max(activeList.length > 0 ? innerR + 156 : 196, minRadiusForCount(retiredList.length, 224))
+		const innerR = innerOrbitList.length > 0 ? minRadiusForCount(innerOrbitList.length, 188) : 0;
+		const outerR = outerOrbitList.length > 0
+			? Math.max(innerOrbitList.length > 0 ? innerR + 156 : 196, minRadiusForCount(outerOrbitList.length, 224))
 			: 0;
 
-		// Update radar rings strictly in place
+		// Update radar rings & etched semantic labels strictly in place
 		this.innerRingEl.classList.toggle("hidden", innerR <= 0);
+		this.innerRingLbl.classList.toggle("hidden", innerR <= 0);
 		if (innerR > 0) {
-			setAttrIfDiff(this.innerRingEl, "rx", (innerR * 1.24).toFixed(1));
-			setAttrIfDiff(this.innerRingEl, "ry", (innerR * 0.86).toFixed(1));
+			const rx = (innerR * 1.24).toFixed(1);
+			const ry = (innerR * 0.86).toFixed(1);
+			setAttrIfDiff(this.innerRingEl, "rx", rx);
+			setAttrIfDiff(this.innerRingEl, "ry", ry);
+			setAttrIfDiff(this.innerRingLbl, "y", (Number(ry) + 14).toFixed(1));
+			setTextIfDiff(this.innerRingLbl, activeList.length > 0 ? "ACTIVE" : "NEEDS ATTENTION");
 		}
 		this.outerRingEl.classList.toggle("hidden", outerR <= 0);
+		this.outerRingLbl.classList.toggle("hidden", outerR <= 0);
 		if (outerR > 0) {
-			setAttrIfDiff(this.outerRingEl, "rx", (outerR * 1.24).toFixed(1));
-			setAttrIfDiff(this.outerRingEl, "ry", (outerR * 0.86).toFixed(1));
+			const rx = (outerR * 1.24).toFixed(1);
+			const ry = (outerR * 0.86).toFixed(1);
+			setAttrIfDiff(this.outerRingEl, "rx", rx);
+			setAttrIfDiff(this.outerRingEl, "ry", ry);
+			setAttrIfDiff(this.outerRingLbl, "y", (Number(ry) + 15).toFixed(1));
 		}
 
 		// Update Coordinator hex core in place
@@ -776,7 +785,7 @@ export class SpatialCanvasEngine {
 			activeList.length > 0 ? `${activeList.length} live · ${doneTasks}/${totalTasks}` : `${doneTasks}/${totalTasks} done`,
 		);
 
-		// Compute target polar positions for visible workers
+		// Compute target semantic polar positions for visible workers
 		const targetPos = new Map();
 		const placeRing = (list, radius, phase) => {
 			const n = list.length;
@@ -784,21 +793,22 @@ export class SpatialCanvasEngine {
 				const a = list[i];
 				const ang = -Math.PI / 2 + phase + (2 * Math.PI * i) / n;
 				targetPos.set(a.agent_id.toLowerCase(), {
-					baseX: Math.cos(ang) * radius * 1.24,
-					baseY: Math.sin(ang) * radius * 0.86,
+					x: Math.cos(ang) * radius * 1.24,
+					y: Math.sin(ang) * radius * 0.86,
 				});
 			}
 		};
-		if (activeList.length > 0) {
-			placeRing(activeList, innerR, activeList.length === 4 ? Math.PI / 4 : 0);
-			placeRing(retiredList, outerR, Math.PI / Math.max(4, retiredList.length));
+		if (innerOrbitList.length > 0) {
+			const phase = attentionList.length > 0 ? 0 : (innerOrbitList.length === 4 ? Math.PI / 4 : 0);
+			placeRing(innerOrbitList, innerR, phase);
+			placeRing(outerOrbitList, outerR, Math.PI / Math.max(4, outerOrbitList.length));
 		} else {
-			placeRing(retiredList, outerR, 0);
+			placeRing(outerOrbitList, outerR, 0);
 		}
 
-		// 1. Remove pods & tethers that left the visible set (never remove a pod being dragged!)
+		// 1. Remove pods & tethers that left the visible set
 		for (const [lowId, entry] of this.pods.entries()) {
-			if (!visibleSet.has(lowId) && lowId !== this.draggingId) {
+			if (!visibleSet.has(lowId)) {
 				entry.g.remove();
 				this.pods.delete(lowId);
 				const t = this.tethers.get(lowId);
@@ -809,8 +819,9 @@ export class SpatialCanvasEngine {
 			}
 		}
 
-		// 2. Upsert pods & tethers strictly by delta!
+		// 2. Upsert pods & tethers — smoothly glide any pod whose semantic target moved!
 		const hadPodsBefore = this.pods.size > 0;
+		let needsGlide = false;
 		for (const a of visibleWorkers) {
 			const lowId = a.agent_id.toLowerCase();
 			let entry = this.pods.get(lowId);
@@ -819,19 +830,28 @@ export class SpatialCanvasEngine {
 				this.pods.set(lowId, entry);
 			}
 
-			const tp = targetPos.get(lowId) || { baseX: 0, baseY: 0 };
-			entry.baseX = tp.baseX;
-			entry.baseY = tp.baseY;
-			// If dragging OR manually pinned by user, preserve exact world coordinates!
-			if (this.draggingId !== lowId) {
-				const pinned = this.pinnedCoords.get(lowId);
-				entry.x = pinned ? pinned.x : entry.baseX;
-				entry.y = pinned ? pinned.y : entry.baseY;
+			const tp = targetPos.get(lowId) || { x: 0, y: 0 };
+			if (entry.isNew) {
+				entry.isNew = false;
+				// First-boot roster appears immediately in place; later newly spawned workers glide out from Coordinator!
+				entry.fromX = hadPodsBefore ? 0 : tp.x;
+				entry.fromY = hadPodsBefore ? 0 : tp.y;
+				entry.x = entry.fromX;
+				entry.y = entry.fromY;
+				entry.targetX = tp.x;
+				entry.targetY = tp.y;
 				this._applyPodPosition(entry);
+				if (hadPodsBefore) needsGlide = true;
+			} else if (Math.hypot(tp.x - entry.targetX, tp.y - entry.targetY) > 1) {
+				entry.fromX = entry.x;
+				entry.fromY = entry.y;
+				entry.targetX = tp.x;
+				entry.targetY = tp.y;
+				needsGlide = true;
 			}
 
 			const isSel = Boolean(selectedId && selectedId.toLowerCase() === lowId);
-			this._updatePodVisuals(entry, a, isSel, activeList.length > 0);
+			this._updatePodVisuals(entry, a, isSel, innerOrbitList.length > 0 && !isAttention(a.status));
 
 			// Upsert radial tether
 			let tether = this.tethers.get(lowId);
@@ -841,11 +861,12 @@ export class SpatialCanvasEngine {
 				this.tethers.set(lowId, tether);
 			}
 			const isRun = a.status === "running";
+			const isAttn = isAttention(a.status);
 			setAttrIfDiff(tether, "x2", entry.x.toFixed(1));
 			setAttrIfDiff(tether, "y2", entry.y.toFixed(1));
-			setAttrIfDiff(tether, "stroke", isRun ? "rgba(52, 211, 153, 0.24)" : "rgba(255,255,255,0.05)");
-			setAttrIfDiff(tether, "stroke-width", isRun ? 1.4 : 1);
-			setAttrIfDiff(tether, "stroke-dasharray", isRun ? null : "3 6");
+			setAttrIfDiff(tether, "stroke", isRun ? "rgba(52, 211, 153, 0.26)" : (isAttn ? "rgba(251, 191, 36, 0.34)" : "rgba(255,255,255,0.05)"));
+			setAttrIfDiff(tether, "stroke-width", isRun || isAttn ? 1.4 : 1);
+			setAttrIfDiff(tether, "stroke-dasharray", isRun || isAttn ? null : "3 6");
 		}
 
 		// 3. Upsert curved @mention communication arcs strictly by delta!
@@ -939,9 +960,12 @@ export class SpatialCanvasEngine {
 			}
 		}
 
+		// Trigger smooth 420ms cubic-out glide if any worker changed state ring or joined!
+		if (needsGlide) this._startGlideAnimation();
+
 		// Fit ONCE when the very first populated roster lands (never re-centers later on polls!)
 		if (!this.vp.fitted && (!hadPodsBefore || this.pods.size > 0) && this.pods.size > 0) {
-			this.fitToContent(false);
+			this.fitToContent();
 		}
 	}
 }

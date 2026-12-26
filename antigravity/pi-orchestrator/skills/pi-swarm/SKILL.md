@@ -10,7 +10,7 @@ Use this workflow when a task decomposes into 2–12 parallel, independent resea
 ## 1. Scope & Partition Before Spawning
 
 - Keep edits `< 60` lines in the coordinator; delegate genuine parallel tracks.
-- Choose one `board_id` per wave (e.g. `wave-auth-refactor`, matching `[A-Za-z0-9._-]{1,64}`).
+- Reuse **one** stable `board_id` across the entire session (e.g. the workspace/repo name like `victory`, matching `[A-Za-z0-9._-]{1,64}`), and pass `thread` (e.g. `thread: "wave-auth-refactor"`) to label sequential waves or workstreams inside that single swarm.
 - Partition write ownership strictly: `pi_spawn` enforces Windows-aware (`realpathSync`, case-insensitive) **disjoint `allow_write` overlap rejection** for concurrent `role: "worker"` agents in the same tree. (Workers in distinct `worktree_root` directories may edit overlapping paths safely.)
 - Keep heavy builds and `git commit` in the coordinator (`no_commit: true`, plus `deny_commands: ["cargo", "rustc"]` or similar project build binaries).
 

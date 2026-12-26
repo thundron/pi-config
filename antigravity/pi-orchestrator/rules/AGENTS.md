@@ -19,7 +19,8 @@ Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`
      - explicit `cwd` and non-negotiable invariants in `instruction`
      - targeted `context_files` (`path`, `start_line`, `end_line`) so workers start warm
    - For read-only research/audits, pass `role: "explorer"`.
-4. **Warm continuation & live bidirectional steering:**
+4. **Single swarm board per session + warm continuation & live bidirectional steering:**
+   - **One board per session, waves via `thread`:** Reuse **one** stable `board_id` across the entire session (e.g. the project/repo name like `"victory"`) so all waves stay in one unified swarm, and pass `thread` (e.g. `thread: "wave1-fix6"`) to group parallel tracks/waves cleanly in the Pi Swarm UI.
    - **Mid-run steering (all workers):** Pass `board_id`; `board.ts` automatically pushes unread `@<worker>` / `@all` messages between turns without busting prompt caches. Pass `board_id` to `pi_wait` to wake immediately when a worker posts `@coordinator` (`outcome: "board_message"`).
    - **Follow-up tweaks after exit:** Use `pi_resume(agent_id, instruction)` to reuse the worker's persisted `--session` and prompt cache instead of cold-respawning.
    - **Live mid-generation steering / multi-turn hot workers:** Pass `persistent: true` on `pi_spawn` (uses `pi --mode rpc` on `v1.12.0+`), steer with `pi_send_input(agent_id, message, behavior: "steer" | "follow_up" | "prompt")`, and close cleanly with `pi_close(agent_id)`.
