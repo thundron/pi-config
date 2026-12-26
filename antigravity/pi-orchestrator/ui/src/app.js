@@ -14,11 +14,10 @@ import {
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const app = new App({ name: "Pi Swarm Studio", version: "1.7.0" }, {});
+const app = new App({ name: "Pi Swarm Studio", version: "1.8.0" }, {});
 
 const state = {
 	snapshot: null,
-	viewScope: "live", // "live" (auto-follows active swarm) | "<archived-board-id>"
 	lens: "canvas", // "canvas" | "timeline" | "territory" | "board"
 	canvasLayout: "orbit", // "orbit" | "hive" | "mentions"
 	hideInactive: false,
@@ -299,22 +298,9 @@ function getAllRuns() {
 	return snap.live_agents || [];
 }
 
-function getScopedRuns() {
-	const all = getAllRuns();
-	if (state.viewScope === "live") return all;
-	const target = state.viewScope.toLowerCase();
-	const part = getBoardParticipantSet();
-	const matched = all.filter(
-		(a) =>
-			(a.board_id && String(a.board_id).toLowerCase() === target) ||
-			part.has(String(a.agent_id || a.id || "").toLowerCase()),
-	);
-	return matched.length > 0 ? matched : all;
-}
-
 function getUniqueAgents() {
 	const seen = new Map();
-	for (const a of getScopedRuns()) {
+	for (const a of getAllRuns()) {
 		const id = a.agent_id || a.id;
 		if (!id) continue;
 		const key = id.toLowerCase();
@@ -439,39 +425,31 @@ function renderHeaderHud() {
 
 	const boards = snap.boards || [];
 	const metaTitle = (snap.meta?.title || "").trim();
-	const activeBoardId = state.selectedBoardId || (boards[0] ? boards[0].board_id : "");
-	const hasDistinctTitle = Boolean(metaTitle && !boards.some((b) => b.board_id === metaTitle));
+	const isRawBoardName = Boolean(metaTitle && boards.some((b) => b.board_id === metaTitle));
+	const firstCwd = getAllRuns()[0]?.cwd || "";
+	const wsName = firstCwd ? String(firstCwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "" : "";
+	const displayTitle = (!isRawBoardName && metaTitle) || wsName || "Pi Swarm";
 
 	const brand = $("brandLogo");
 	if (brand && brand.childElementCount === 0) {
 		brand.appendChild(createAvatarSvg("coordinator", 24));
 	}
 
-	const customTitleEl = $("customSwarmTitle");
-	if (customTitleEl) {
-		setText(customTitleEl, hasDistinctTitle ? metaTitle : "Pi Swarm");
-		customTitleEl.classList.remove("hidden");
+	const titleEl = $("swarmTitle");
+	if (titleEl) setText(titleEl, displayTitle);
+
+	const goalEl = $("canvasGoalCaption");
+	const goalText = (snap.meta?.goal || "").trim();
+	if (goalEl) {
+		setText(goalEl, goalText);
+		goalEl.classList.toggle("hidden", !goalText);
 	}
-	const switcherBtn = $("boardSwitcherBtn");
-	const switcherLbl = $("boardSwitcherLabel");
-	const switcherChev = $("boardSwitcherChevron");
-	const backLiveBtn = $("backToLiveBtn");
-	const isArchive = state.viewScope !== "live";
-	if (switcherBtn && switcherLbl) {
-		setText(switcherLbl, isArchive ? `Archive · ${state.viewScope}` : (activeBoardId || "Live"));
-		switcherBtn.classList.remove("is-primary-title");
-		switcherBtn.classList.toggle("is-archive", isArchive);
-		switcherBtn.classList.toggle("hidden", boards.length === 0);
-		switcherBtn.disabled = boards.length <= 1 && !isArchive;
-		if (switcherChev) switcherChev.classList.toggle("hidden", boards.length <= 1 && !isArchive);
-	}
-	if (backLiveBtn) backLiveBtn.classList.toggle("hidden", !isArchive);
 
 	const agents = getUniqueAgents();
 	const active = agents.filter((a) => a.status === "running" || a.status === "idle").length;
 	const done = agents.filter((a) => a.status === "done").length;
 	const total = agents.length;
-	const totalCost = getScopedRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
+	const totalCost = getAllRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
 	const maxSlots = snap.kpis?.max_concurrent || 12;
 
 	const activeKey = `${active}/${maxSlots}`;
@@ -677,9 +655,8 @@ function renderTimelineLens(force = false) {
 		b.classList.toggle("active", Number(b.dataset.tlzoom) === state.timelineZoom);
 	});
 
-	const runs = getScopedRuns();
+	const runs = getAllRuns();
 	const key = JSON.stringify({
-		sc: state.viewScope,
 		r: state.timelineRange,
 		z: state.timelineZoom,
 		b: state.boardEntries.length,
@@ -1411,15 +1388,9 @@ function applySnapshot(snap) {
 	if (!snap) return;
 	state.snapshot = snap;
 	const boards = snap.boards || [];
-	if (snap.focus_board_id && snap.focus_board_id !== state.selectedBoardId) {
-		state.viewScope = "live";
-		state.selectedBoardId = snap.focus_board_id;
-		state.boardOffset = 0;
-		state.boardEntries = [];
-		state.boardRenderedCount = 0;
-	} else if (state.viewScope === "live" && boards.length > 0 && boards[0].board_id !== state.selectedBoardId) {
-		// Auto-follow the newest active wave seamlessly in Live Swarm mode!
-		state.selectedBoardId = boards[0].board_id;
+	const targetBoard = snap.focus_board_id || snap.active_board_id || (boards[0] ? boards[0].board_id : "");
+	if (targetBoard && targetBoard !== state.selectedBoardId) {
+		state.selectedBoardId = targetBoard;
 		state.boardOffset = 0;
 		state.boardEntries = [];
 		state.boardRenderedCount = 0;
@@ -1521,50 +1492,6 @@ function wireEvents() {
 	const tlMount = $("timelineMount");
 	tlMount?.addEventListener("pointerenter", () => { state.timelineHovering = true; });
 	tlMount?.addEventListener("pointerleave", () => { state.timelineHovering = false; });
-
-	// Unified Swarm Scope / Wave History Switcher
-	const switchToScope = (scope) => {
-		const boards = state.snapshot?.boards || [];
-		state.viewScope = scope;
-		const nextBoard = scope === "live" ? (boards[0]?.board_id || "") : scope;
-		if (nextBoard !== state.selectedBoardId) {
-			state.selectedBoardId = nextBoard;
-			state.boardOffset = 0;
-			state.boardEntries = [];
-			state.boardRenderedCount = 0;
-		}
-		state.replayLive = true;
-		state.replayIndex = 0;
-		state.tickerExpanded = false;
-		renderAll(true);
-		canvasEngine?.fitToContent();
-		void pollBoard();
-	};
-
-	$("backToLiveBtn")?.addEventListener("click", () => switchToScope("live"));
-
-	$("boardSwitcherBtn")?.addEventListener("click", (ev) => {
-		ev.stopPropagation();
-		const boards = state.snapshot?.boards || [];
-		if (boards.length <= 1 && state.viewScope === "live") return;
-		const items = [
-			{
-				value: "live",
-				label: "Live Swarm",
-				meta: boards[0] ? `auto · ${boards[0].board_id}` : "auto-follow",
-				dot: "live",
-				active: state.viewScope === "live",
-			},
-			...boards.slice(1).map((b) => ({
-				value: b.board_id,
-				label: b.board_id,
-				meta: `${fmtRelative(b.updated_at)} · ${fmtBytes(b.bytes)}`,
-				dot: "dim",
-				active: state.viewScope === b.board_id,
-			})),
-		];
-		openGlassMenu($("boardSwitcherBtn"), items, switchToScope, { header: "Active & wave history" });
-	});
 
 	// Lens switcher
 	document.querySelectorAll(".lens-btn").forEach((btn) => {

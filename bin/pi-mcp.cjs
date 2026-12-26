@@ -73,7 +73,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.7.0";
+const SERVER_VERSION = "1.8.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
 const MAX_DIFF_PATCH_CHARS = 48_000;
@@ -1064,7 +1064,12 @@ function createMcpDispatcher(options = {}) {
   const spawnRpcChildFn = options.spawnRpcChildFn || defaultSpawnRpcProcess;
   const agents = new Map();
   const coordinatorBoardCursors = new Map();
-  const swarmMeta = { title: "", goal: "" };
+  const planFilePath = join(fleetHome, "active-plan.json");
+  const savedPlan = readJsonSafe(planFilePath);
+  const swarmMeta = {
+    title: savedPlan && typeof savedPlan.title === "string" ? savedPlan.title : "",
+    goal: savedPlan && typeof savedPlan.goal === "string" ? savedPlan.goal : "",
+  };
   let seqCounter = 0;
 
   function defaultSpawnSubagentProcess(cliArgs, opts) {
@@ -2353,11 +2358,17 @@ function createMcpDispatcher(options = {}) {
         if (!seenLive.has(key)) mergedRecent.push(da);
       }
     }
+    const firstCwd = (mergedRecent[0] && mergedRecent[0].cwd) || "";
+    const workspaceName = firstCwd
+      ? String(firstCwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || ""
+      : "";
+    const activeBoardId = boards[0] ? boards[0].board_id : "";
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
+      active_board_id: activeBoardId,
       meta: {
-        title: swarmMeta.title || (boards[0] ? boards[0].board_id : "Pi Swarm"),
+        title: swarmMeta.title || workspaceName || "Pi Swarm",
         goal: swarmMeta.goal || "",
       },
       kpis: {
@@ -2381,11 +2392,22 @@ function createMcpDispatcher(options = {}) {
   }
 
   function handlePiOpenUi(rawArgs) {
+    let planChanged = false;
     if (rawArgs && typeof rawArgs.title === "string" && rawArgs.title.trim()) {
       swarmMeta.title = rawArgs.title.trim();
+      planChanged = true;
     }
     if (rawArgs && typeof rawArgs.goal === "string" && rawArgs.goal.trim()) {
       swarmMeta.goal = rawArgs.goal.trim();
+      planChanged = true;
+    }
+    if (planChanged) {
+      try {
+        mkdirSync(fleetHome, { recursive: true });
+        writeFileSync(planFilePath, JSON.stringify({ title: swarmMeta.title, goal: swarmMeta.goal, updated_at: new Date().toISOString() }, null, 2), "utf8");
+      } catch {
+        /* non-fatal */
+      }
     }
     const snap = buildUiSnapshot(true);
     const focusBoard = rawArgs && typeof rawArgs.board_id === "string" ? rawArgs.board_id.trim() : undefined;

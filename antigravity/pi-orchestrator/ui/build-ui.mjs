@@ -108,39 +108,17 @@ button { cursor: pointer; }
   .lens-btn .ico { display: none; }
   .lens-btn { padding: 5px 9px; }
 }
-.hud-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.hud-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .brand-logo { display: flex; align-items: center; flex-shrink: 0; }
-.custom-title {
+.swarm-title {
   font-size: 13.5px; font-weight: 600; letter-spacing: -0.015em;
   color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.title-switcher {
-  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 220px;
-  padding: 4px 9px; border-radius: 8px;
-  background: var(--surface); border: 1px solid var(--border);
-  font-size: 12px; font-weight: 500; color: var(--text-2);
-  transition: background 120ms, border-color 120ms, color 120ms;
+.canvas-goal-caption {
+  position: absolute; top: 14px; left: 16px; z-index: 18; max-width: 320px;
+  font-size: 11.5px; color: var(--text-3); pointer-events: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.title-switcher.is-primary-title {
-  background: transparent; border-color: transparent;
-  padding: 4px 8px; font-size: 13.5px; font-weight: 600; color: var(--text);
-  letter-spacing: -0.015em;
-}
-.title-switcher:not(:disabled):hover {
-  background: rgba(255, 255, 255, 0.06); border-color: var(--border-hi); color: var(--text);
-}
-.title-switcher:disabled { cursor: default; }
-.title-switcher.is-archive {
-  border-color: rgba(251, 191, 36, 0.35); color: #fcd34d; background: rgba(251, 191, 36, 0.08);
-}
-.back-live-btn {
-  padding: 3px 8px; border-radius: 7px; border: 1px solid rgba(52, 211, 153, 0.38);
-  background: rgba(52, 211, 153, 0.12); color: #6ee7b7; font-size: 11px; font-weight: 500;
-  white-space: nowrap;
-}
-.back-live-btn:hover { background: rgba(52, 211, 153, 0.22); }
-.ts-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ts-chev { width: 12px; height: 12px; opacity: 0.55; flex-shrink: 0; }
 
 /* 4-Lens Segmented Pill */
 .lens-bar {
@@ -656,12 +634,7 @@ const html = `<!doctype html>
   <header class="hud-bar">
     <div class="hud-left">
       <div id="brandLogo" class="brand-logo"></div>
-      <span id="customSwarmTitle" class="custom-title">Pi Swarm</span>
-      <button type="button" id="boardSwitcherBtn" class="title-switcher hidden" title="Active wave & history">
-        <span id="boardSwitcherLabel" class="ts-label">Live</span>
-        <svg id="boardSwitcherChevron" class="ico ts-chev hidden" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
-      </button>
-      <button type="button" id="backToLiveBtn" class="back-live-btn hidden" title="Return to live swarm">Back to Live</button>
+      <span id="swarmTitle" class="swarm-title">Pi Swarm</span>
     </div>
 
     <nav class="lens-bar" aria-label="Visual Lenses">
@@ -693,6 +666,7 @@ const html = `<!doctype html>
 
   <!-- LENS 1: SPATIAL MISSION CONTROL CANVAS (DEFAULT) -->
   <section id="viewCanvas" class="lens-pane canvas-pane">
+    <div id="canvasGoalCaption" class="canvas-goal-caption hidden"></div>
     <div id="commsTicker" class="comms-ticker hidden" title="Click to preview message"></div>
     <div id="replayStepCard" class="replay-step-card hidden"></div>
     <div id="canvasMount" class="canvas-mount"></div>
