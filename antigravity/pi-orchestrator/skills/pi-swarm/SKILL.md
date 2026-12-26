@@ -35,12 +35,16 @@ Issue all independent `pi_spawn` calls in parallel in the same turn (do **not** 
 - **Warm start:** pass `context_files: [{ "path": "src/parser.ts", "start_line": 1, "end_line": 180 }]` (chunk-read, binary-safe) so workers start warm.
 - **Persistent live RPC track (optional):** pass `persistent: true` when you expect multi-turn back-and-forth or mid-generation steering via `pi_send_input` (`steer` / `follow_up` / `prompt`). Always finish with `pi_close` when done.
 
-## 4. Collect, Wake on Board, & Steer
+## 4. Non-Blocking Reactive Collection & Steering (Zero Chat Blocking)
 
-- Call `pi_wait` with `mode: "any"` (rolling waves) or `mode: "all"` (barriers). Pass `board_id` + `board_since_offset` to wake immediately (`outcome: "board_message"`) whenever a worker posts `@coordinator` or `@all`.
+- **Default reactive wakeup (keeps regular chat 100% unblocked!):** After fanning out `pi_spawn`, launch ONE tiny zero-CPU kernel `fs.watch` background task via `run_command(..., WaitMsBeforeAsync: 500)`:
+  ```powershell
+  node "$env:USERPROFILE\.local\bin\pi-watch.cjs" --ids worker-a,worker-b --mode any --board victory
+  ```
+  Then **end your turn cleanly** (call no more tools). The user can chat normally while workers run for as long as needed, and Antigravity automatically wakes you with a `<SYSTEM_MESSAGE>` containing the JSON summary the millisecond any target finishes or posts `@coordinator` / `@all`. Follow up with `pi_result` for full output + scoped git diff.
+- Reserve synchronous `pi_wait` strictly for brief waits (`<= 10 s`); never loop `pi_wait(timeout_ms: 120000)` in a way that locks out the user's conversation.
 - To steer a running worker without RPC, post `@<worker_id> ...` (or `@all ...`) with `pi_board_post`; `board.ts` automatically pushes unread mentions between turns via `turn_end` steering without busting prompt caches.
 - To steer a persistent RPC worker mid-flight (or start a new turn while `idle`), call `pi_send_input`.
-- Each `pi_wait` call caps at `120000` ms. On `outcome === "timeout"`, inspect `still_running` (`turns`, `tool_calls`, `last_tool`, `error_streak`, `cost_usd`) and either wait again or `pi_abort`.
 
 ## 5. Review, Resume, Verify, Commit
 

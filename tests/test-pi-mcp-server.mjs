@@ -469,7 +469,53 @@ try {
 	);
 	assert.equal(extCheck.status, 0, extCheck.stderr || extCheck.stdout);
 
-	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e (board byte-offsets, @all, turn_end inbox, board wakeup, overlap guard, deny_commands, scoped git diff, pi_resume, persistent RPC, stdin drain, hook warnings) passed");
+	// 10. Non-blocking reactive pi-watch.cjs (kernel fs.watch wakeup on state.json & @coordinator board post)
+	const watchHome = join(scratch, "watch-fleet");
+	const watchAgentDir = join(watchHome, "runs", "cli-test-1", "agents", "rw1");
+	mkdirSync(watchAgentDir, { recursive: true });
+	mkdirSync(join(watchHome, "boards"), { recursive: true });
+	writeFileSync(join(watchAgentDir, "agent.json"), JSON.stringify({ id: "rw1", role: "worker" }), "utf8");
+	writeFileSync(join(watchAgentDir, "pi.pid"), `${process.pid}\n`, "utf8");
+	const watchBoardFile = join(watchHome, "boards", "wboard.jsonl");
+	writeFileSync(watchBoardFile, "", "utf8");
+
+	const watchScript = resolve(repoRoot, "bin/pi-watch.cjs");
+	// 10a. Wakes immediately on @coordinator board message
+	const wBoardChild = spawn(process.execPath, [watchScript, "--ids", "rw1", "--mode", "any", "--board", "wboard", "--fleet-home", watchHome], {
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+	});
+	let wbOut = "";
+	wBoardChild.stdout.setEncoding("utf8");
+	wBoardChild.stdout.on("data", (c) => { wbOut += c; });
+	setTimeout(() => {
+		writeFileSync(watchBoardFile, JSON.stringify({ id: "b1", ts: new Date().toISOString(), sender: "rw1", mentions: ["coordinator"], message: "@coordinator ready for review" }) + "\n", "utf8");
+	}, 120);
+	const wbCode = await new Promise((res) => wBoardChild.once("close", res));
+	assert.equal(wbCode, 0);
+	const wbJson = JSON.parse(wbOut.trim());
+	assert.equal(wbJson.outcome, "board_message");
+	assert.match(wbJson.board_messages[0].message, /ready for review/);
+
+	// 10b. Wakes immediately when state.json is written
+	const wSettleChild = spawn(process.execPath, [watchScript, "--ids", "rw1", "--mode", "all", "--fleet-home", watchHome], {
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+	});
+	let wsOut = "";
+	wSettleChild.stdout.setEncoding("utf8");
+	wSettleChild.stdout.on("data", (c) => { wsOut += c; });
+	setTimeout(() => {
+		writeFileSync(join(watchAgentDir, "state.json"), JSON.stringify({ id: "rw1", status: "done", turns: 3, tool_calls: 5, wall_ms: 4200, cost_usd: 0.01, result: "all fixed" }), "utf8");
+	}, 120);
+	const wsCode = await new Promise((res) => wSettleChild.once("close", res));
+	assert.equal(wsCode, 0);
+	const wsJson = JSON.parse(wsOut.trim());
+	assert.equal(wsJson.outcome, "settled");
+	assert.equal(wsJson.settled[0].agent_id, "rw1");
+	assert.equal(wsJson.settled[0].status, "done");
+
+	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch reactive wakeup passed");
 } finally {
 	rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }

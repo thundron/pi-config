@@ -119,6 +119,7 @@ $links = @(
     @("$BinDir\pi-subagent-policy.cjs", "bin/pi-subagent-policy.cjs"),
     @("$BinDir\pi-mcp.cjs", "bin/pi-mcp.cjs"),
     @("$BinDir\pi-mcp-policy.cjs", "bin/pi-mcp-policy.cjs"),
+    @("$BinDir\pi-watch.cjs", "bin/pi-watch.cjs"),
     @("$BinDir\pi-router.cjs", "bin/pi-router.cjs"),
     @("$BinDir\pi-router-policy.cjs", "bin/pi-router-policy.cjs"),
     @("$BinDir\pi-router-features.cjs", "bin/pi-router-features.cjs"),

@@ -664,6 +664,93 @@ function parseDoctorSubcommand(rest) {
   return { action: "doctor", opts };
 }
 
+function parseWatchSubcommand(rest) {
+  const opts = {
+    ids: [],
+    mode: "any",
+    boardId: undefined,
+    boardOffset: undefined,
+    sinceMs: undefined,
+    fleetHome: undefined,
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--help" || arg === "-h") return { action: "help" };
+    if (arg === "--ids") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parts = taken.value.split(",").map((s) => s.trim()).filter(Boolean);
+      for (const id of parts) {
+        if (!SAFE_ID_RE.test(id)) return { action: "error", message: `Invalid agent ID "${id}" in --ids` };
+        if (!opts.ids.includes(id)) opts.ids.push(id);
+      }
+      if (parts.length === 0) return { action: "error", message: 'Invalid --ids "" (expected comma-separated agent IDs)' };
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--mode") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (taken.value !== "any" && taken.value !== "all") {
+        return { action: "error", message: `Invalid --mode "${taken.value}" (expected "any" or "all")` };
+      }
+      opts.mode = taken.value;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--board") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!SAFE_ID_RE.test(taken.value)) return { action: "error", message: `Invalid --board "${taken.value}"` };
+      opts.boardId = taken.value;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--board-offset") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, 0, Number.MAX_SAFE_INTEGER);
+      if (parsed === undefined) return { action: "error", message: `Invalid --board-offset "${taken.value}"` };
+      opts.boardOffset = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--since-ms") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, 0, Number.MAX_SAFE_INTEGER);
+      if (parsed === undefined) return { action: "error", message: `Invalid --since-ms "${taken.value}"` };
+      opts.sinceMs = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--fleet-home") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!taken.value.trim()) return { action: "error", message: 'Invalid --fleet-home ""' };
+      opts.fleetHome = taken.value;
+      i = taken.nextIndex;
+      continue;
+    }
+    return { action: "error", message: `Unknown option for "pi subagent watch": ${arg}` };
+  }
+  return { action: "watch", opts };
+}
+
+function evaluateWatchCompletion(targetIds, settledIds, mode) {
+  const settledSet = new Set(settledIds);
+  const settled = [];
+  const pending = [];
+  for (let i = 0; i < targetIds.length; i++) {
+    const id = targetIds[i];
+    if (settledSet.has(id)) settled.push(id);
+    else pending.push(id);
+  }
+  if (targetIds.length === 0) return { done: true, settled, pending };
+  const done = mode === "all" ? pending.length === 0 : settled.length > 0;
+  return { done, settled, pending };
+}
+
 function parseSubagentCliArgs(args) {
   if (args.length === 0) return { action: "help" };
   const cmd = args[0];
@@ -673,8 +760,9 @@ function parseSubagentCliArgs(args) {
   if (cmd === "route") return parseRouteSubcommand(args.slice(1));
   if (cmd === "calibrate") return parseCalibrateSubcommand(args.slice(1));
   if (cmd === "doctor") return parseDoctorSubcommand(args.slice(1));
+  if (cmd === "watch") return parseWatchSubcommand(args.slice(1));
   if (cmd === "mcp") return { action: "mcp" };
-  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, doctor, mcp, or --help.` };
+  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, doctor, watch, mcp, or --help.` };
 }
 
 function resolveSubagentCliModelAndThinking(input) {
@@ -911,6 +999,7 @@ function formatSubagentHelp(routing) {
     "  pi subagent calibrate --refit [--json]",
     "  pi subagent models [filter] [--json]",
     "  pi subagent doctor [--prune] [--reset-auth] [--json]",
+    "  pi subagent watch [--ids a,b] [--mode any|all] [--board id]",
     "  pi subagent --help",
     "",
     "Run options:",
@@ -1081,4 +1170,5 @@ module.exports = {
   isProviderHealthFresh,
   evaluateLiveRunawayLimit,
   evaluateSubagentDeadline,
+  evaluateWatchCompletion,
 };

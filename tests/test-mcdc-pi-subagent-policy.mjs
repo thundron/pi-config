@@ -633,7 +633,7 @@ assert.equal(p.evaluateSubagentDeadline(180_000, p.ACTIVE_GRACE_IDLE_MS, { timeo
 // Actively streaming past soft 180s timeout (even for 2 hours!) -> NEVER killed while making progress!
 assert.deepEqual(p.evaluateSubagentDeadline(7_200_000, 2_000, { timeoutMs: 180_000, hasActivity: true }), { stop: false });
 
-// ── 13. parseSubagentCliArgs doctor subcommand ───────────────────────────────
+// ── 13. parseSubagentCliArgs doctor & watch subcommands ──────────────────────
 assert.equal(p.parseSubagentCliArgs(["doctor", "--help"]).action, "help");
 assert.equal(p.parseSubagentCliArgs(["doctor", "-h"]).action, "help");
 assert.deepEqual(p.parseSubagentCliArgs(["doctor", "--prune", "--reset-auth", "--json"]), {
@@ -641,5 +641,37 @@ assert.deepEqual(p.parseSubagentCliArgs(["doctor", "--prune", "--reset-auth", "-
 	opts: { prune: true, resetAuth: true, json: true },
 });
 assert.equal(p.parseSubagentCliArgs(["doctor", "--bogus"]).action, "error");
+
+assert.equal(p.parseSubagentCliArgs(["watch", "--help"]).action, "help");
+assert.equal(p.parseSubagentCliArgs(["watch", "-h"]).action, "help");
+assert.equal(p.parseSubagentCliArgs(["watch", "--ids"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--ids", " , "]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--ids", "../bad"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--mode"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--mode", "weird"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--board"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--board", "../bad"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--board-offset"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--board-offset", "-1"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--since-ms"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--since-ms", "nope"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--fleet-home"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--fleet-home", "   "]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--unknown"]).action, "error");
+assert.deepEqual(
+	p.parseSubagentCliArgs(["watch", "--ids", "w1,w2,w1", "--mode", "all", "--board", "victory", "--board-offset", "64", "--since-ms", "1000", "--fleet-home", "/tmp/f"]),
+	{
+		action: "watch",
+		opts: { ids: ["w1", "w2"], mode: "all", boardId: "victory", boardOffset: 64, sinceMs: 1000, fleetHome: "/tmp/f" },
+	},
+);
+assert.equal(p.parseSubagentCliArgs(["watch", "--mode", "any"]).opts.mode, "any");
+
+// evaluateWatchCompletion
+assert.deepEqual(p.evaluateWatchCompletion([], [], "any"), { done: true, settled: [], pending: [] });
+assert.deepEqual(p.evaluateWatchCompletion(["w1", "w2"], [], "any"), { done: false, settled: [], pending: ["w1", "w2"] });
+assert.deepEqual(p.evaluateWatchCompletion(["w1", "w2"], ["w1"], "any"), { done: true, settled: ["w1"], pending: ["w2"] });
+assert.deepEqual(p.evaluateWatchCompletion(["w1", "w2"], ["w1"], "all"), { done: false, settled: ["w1"], pending: ["w2"] });
+assert.deepEqual(p.evaluateWatchCompletion(["w1", "w2"], ["w1", "w2"], "all"), { done: true, settled: ["w1", "w2"], pending: [] });
 
 console.log("✓ pi-subagent-policy MC/DC vectors passed");

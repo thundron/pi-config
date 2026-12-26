@@ -1872,6 +1872,10 @@ async function runSubagentCli(args) {
   if (parsed.action === "doctor") {
     return executeSubagentDoctor(parsed);
   }
+  if (parsed.action === "watch") {
+    const { runWatchParsed } = require("./pi-watch.cjs");
+    return runWatchParsed(parsed);
+  }
   if (parsed.action === "mcp") {
     const { runMcpServer } = require("./pi-mcp.cjs");
     return runMcpServer();

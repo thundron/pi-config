@@ -25,7 +25,8 @@ Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`
    - **Mid-run steering (all workers):** Pass `board_id`; `board.ts` automatically pushes unread `@<worker>` / `@all` messages between turns without busting prompt caches. Pass `board_id` to `pi_wait` to wake immediately when a worker posts `@coordinator` (`outcome: "board_message"`).
    - **Follow-up tweaks after exit:** Use `pi_resume(agent_id, instruction)` to reuse the worker's persisted `--session` and prompt cache instead of cold-respawning.
    - **Live mid-generation steering / multi-turn hot workers:** Pass `persistent: true` on `pi_spawn` (uses `pi --mode rpc` on `v1.12.0+`), steer with `pi_send_input(agent_id, message, behavior: "steer" | "follow_up" | "prompt")`, and close cleanly with `pi_close(agent_id)`.
-5. **Event-driven collection:**
-   - Call `pi_wait` with `mode: "any"` (for rolling waves) or `mode: "all"` (for wave barriers). If `outcome === "timeout"` (capped at 120s per call), inspect `still_running` progress and call `pi_wait` again or `pi_abort` stalled workers.
+5. **Non-blocking reactive collection (never block regular chat with long `pi_wait`):**
+   - **Default for waves (> ~10 s):** After fanning out `pi_spawn` calls, launch ONE ultra-lightweight kernel `fs.watch` background watcher via `run_command` with `WaitMsBeforeAsync: 500` (e.g. `node "$env:USERPROFILE\.local\bin\pi-watch.cjs" --ids id1,id2 --mode any --board <board_id>`) and **end your turn cleanly** (no more tool calls). Your conversation stays 100% responsive to the user while workers run at ~0% CPU, and Antigravity's native background-task messaging automatically wakes you the millisecond a worker settles or posts `@coordinator`. Then read full outputs/diffs with `pi_result`.
+   - Use synchronous `pi_wait` ONLY for very short waits (`<= 10 s`) or quick board handshakes where blocking the turn is harmless.
 6. **Single builder / verifier:**
    - Keep heavy builds, GPU/hardware runs, and git commits in the coordinator unless workers are isolated in separate `worktree_root` worktrees.

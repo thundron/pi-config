@@ -37,6 +37,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 | `~/.local/bin/pi-wrapper*.cjs`, `anthropic-prompt.ts` | `bin/pi-wrapper.cjs`, `bin/pi-wrapper-policy.cjs`, `bin/anthropic-prompt.ts` |
 | `~/.local/bin/pi-subagent*.cjs` | `bin/pi-subagent.cjs`, `bin/pi-subagent-policy.cjs` |
 | `~/.local/bin/pi-mcp*.cjs` | `bin/pi-mcp.cjs`, `bin/pi-mcp-policy.cjs` |
+| `~/.local/bin/pi-watch.cjs` | `bin/pi-watch.cjs` (zero-CPU kernel `fs.watch` reactive waiter for non-blocking background wakeups) |
 | `~/.local/bin/pi-router*.cjs` | `bin/pi-router.cjs`, `bin/pi-router-policy.cjs`, `bin/pi-router-features.cjs` |
 | `~/.gemini/config/plugins/pi-orchestrator/` | `antigravity/pi-orchestrator/*` (Antigravity plugin, MCP server, quota-guard hook, Pi Swarm Studio UI) |
 | `~/.pi/agent/{system-prompt.txt,model-routing.json}` | `agent/system-prompt.txt`, `agent/model-routing.json` |

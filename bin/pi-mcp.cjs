@@ -879,7 +879,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "pi_wait",
     description:
-      'Wait (event-driven, zero polling) for one or more Pi subagents to settle (or become idle for persistent RPC workers), bounded by timeout_ms (default 60000, max 120000). Optionally pass board_id to wake immediately on @coordinator or @all board messages (outcome: "board_message").',
+      'Synchronous wait for one or more Pi subagents (max 120000 ms). IMPORTANT: prefer launching non-blocking `node ~/.local/bin/pi-watch.cjs --ids ... --mode any --board ...` via run_command(WaitMsBeforeAsync: 500) and ending your turn so regular conversation is NEVER blocked; use pi_wait only for brief <=10s checks.',
     inputSchema: {
       type: "object",
       properties: {
