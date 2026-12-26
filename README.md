@@ -36,7 +36,9 @@ Set-ExecutionPolicy -Scope Process Bypass
 | `~/.local/bin/pi` (+ `pi.ps1`, `pi.cmd` on Windows) | `bin/pi` (+ `bin/pi.ps1`, `bin/pi.cmd`) |
 | `~/.local/bin/pi-wrapper*.cjs`, `anthropic-prompt.ts` | `bin/pi-wrapper.cjs`, `bin/pi-wrapper-policy.cjs`, `bin/anthropic-prompt.ts` |
 | `~/.local/bin/pi-subagent*.cjs` | `bin/pi-subagent.cjs`, `bin/pi-subagent-policy.cjs` |
+| `~/.local/bin/pi-mcp*.cjs` | `bin/pi-mcp.cjs`, `bin/pi-mcp-policy.cjs` |
 | `~/.local/bin/pi-router*.cjs` | `bin/pi-router.cjs`, `bin/pi-router-policy.cjs`, `bin/pi-router-features.cjs` |
+| `~/.gemini/config/plugins/pi-orchestrator/` | `antigravity/pi-orchestrator/*` (Antigravity plugin, MCP server, quota-guard hook, Pi Swarm Studio UI) |
 | `~/.pi/agent/{system-prompt.txt,model-routing.json}` | `agent/system-prompt.txt`, `agent/model-routing.json` |
 | `~/.pi/agent/router-{core.wasm,encoder.json,arms.json}` | `agent/router-core.wasm`, `agent/router-encoder.json`, `agent/router-arms.json` |
 | `~/.pi/agent/benchmarks/routing/{tasks,verify}.mjs` | `benchmarks/routing/tasks.mjs`, `benchmarks/routing/verify.mjs` |
@@ -71,6 +73,8 @@ Powered by [**CDEngine**](https://github.com/thundron/CDEngine) ([`CDE-Cortex-1`
 - `pi subagent route [--role ...] [--verify-cmd ...] [--explain] [--json] "<instruction>"` — dry-run inspection of 4-channel Context Digest features, posterior predictions, and decision rationale.
 - `pi subagent calibrate <provider/model> [--efforts "low,medium"] [--max-probes 12]` — runs 12 live calibration tasks against `benchmarks/routing/` and persists calibrated model profiles locally to `~/.pi/agent/router-arms.local.json` (never committed).
 - `pi subagent models [filter] [--json]` — lists authenticated models with costs and routing tiers.
+- `pi subagent doctor [--prune] [--reset-auth] [--json]` — inspects active/orphaned worker PIDs, `~/.pi/fleet/` disk footprint, and cached provider auth health (`--prune` zstd-compresses settled `events.jsonl` logs and cleans stale temp instruction files; `--reset-auth` clears `provider-health.json`).
+- **Activity-aware watchdog (zero artificial caps):** By default, active workers making forward progress run for as long as the task requires while a 5-minute silence/stall watchdog catches genuinely hung processes. Settled `events.jsonl` logs auto-compress to `.jsonl.zst`.
 - **Passive online calibration & drift detection:** Verified runs (both `auto` and explicit `--model`) update local posteriors and track CUSUM drift automatically; unverified failures trigger symmetric quarantine so broken arms stop burning quota.
 - **Companion scripts:**
   - `node scripts/sync-cdengine.mjs [path/to/CDEngine]` — syncs `router-core.wasm`, encoder/arms JSON, and the CAT benchmark suite from a local `CDEngine` checkout.
@@ -80,7 +84,8 @@ Powered by [**CDEngine**](https://github.com/thundron/CDEngine) ([`CDE-Cortex-1`
 
 | Extension | Purpose & runtime surface |
 | --- | --- |
-| `guardian.ts` | Loaded inside every sub-agent child: enforces role tool allowlists (`explorer`/`worker`/`awaiter`), prefix-rule execpolicy (`~/.pi/agent/execpolicy.json`), banned-phrase auto-steer, chronological `<clock>` persistence, and `/done`, `/halt`, `/guardian`. |
+| `guardian.ts` | Loaded inside every sub-agent child: enforces role tool allowlists (`explorer`/`worker`/`awaiter`), prefix-rule execpolicy + `deny_commands`, banned-phrase auto-steer, chronological `<clock>` persistence, 2-turn wrap-up steering before explicit turn caps, and `/done`, `/halt`, `/guardian`. |
+| `board.ts` | Optional lock-free byte-offset shared board (`board_post` / `board_read`) with EOF-initialized `turn_end` auto-inbox steering (`@self` / `@all`) without mutating `systemPrompt`. |
 | `subagents.ts` | Model-driven parallel dispatch (`subagent_spawn`, `subagent_wait`, `subagent_list`, `subagent_close`) with `model: "auto"` routing, live runaway kill switches (`budget_usd`, `max_turns`, `max_error_streak`), ephemeral git worktree cleanup, and `/subagents [ls\|route\|mode\|abort\|fire\|cap]`. |
 | `goal-mode.ts` | Persistent autonomous objective across turns (`/goal [text\|pause\|resume\|clear\|budget ...]`, `update_goal` tool) with token budgets, worker token attribution, and stall-streak classification. |
 | `compaction.ts` | Proactive compaction trigger at 50% usage on large-context models plus bounded chunked summarization (`/compaction [on\|off\|trigger\|diet]`). |
@@ -89,7 +94,12 @@ Powered by [**CDEngine**](https://github.com/thundron/CDEngine) ([`CDE-Cortex-1`
 | `tool-pairing-guard.ts` | Repairs orphaned Anthropic `tool_result` / dangling `tool_use` blocks right before API dispatch (`/tool-pairing-guard on\|off\|show`, `PI_TOOL_PAIRING_GUARD_DISABLE=1`). |
 | `background-procs.ts` | Background process tracking and cleanup (`bg_register` tool, `/ps`, `/stop <id\|all>`, `/bg cleanup`). |
 
-### 4. Skills (`agent/skills/`)
+### 4. Antigravity Plugin & Pi Swarm Studio (`antigravity/pi-orchestrator/`, `bin/pi-mcp*.cjs`)
+
+- **`pi-orchestrator` MCP server (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, `pi_open_ui`):** Makes Pi the default subagent & swarm engine in Antigravity with Windows-aware `allow_write` overlap rejection, warm `--session` resume, opt-in persistent `--mode rpc` live steering, and a `PreToolUse` quota-guard hook (`hooks/enforce-pi-subagent.cjs`).
+- **Pi Swarm Studio (`ui://pi-orchestrator/app.html`):** Full-viewport obsidian spatial MCP App UI (openable from the Antigravity sidebar or side pane `+` menu, never auto-opened unprompted) with 4 lenses: **Canvas** (retained-mode state-driven Orbit/Hive/Mentions with smooth auto-motion and time-travel replay), **Timeline** (Perfetto-style concurrency/spend sparkline + swimlanes), **Territory** (squarified codebase ownership & spend treemap), **Board** (delta-appended Markdown comms), and a Slide-Over Inspector Drawer (live stream, Result + Warm Resume, Scoped Diff with `file://` opens, Artifacts, Guardrails + Direct Steer).
+
+### 5. Skills (`agent/skills/`)
 
 - **`subagents`** (`agent/skills/subagents/SKILL.md`) — guides parallel sub-agent dispatch, self-contained briefs, and ephemeral worktree hygiene.
 - **`shape-contracts`** (`agent/skills/shape-contracts/SKILL.md` + `review.py`) — lightweight workflow for parallelizing interacting modules with evolving interfaces against a shared provisional behavioral shape and converging on the real seam.

@@ -84,7 +84,7 @@ assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "500", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--timeout-ms", "999999999", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-turns", "0", "hi"]).action, "error");
-assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-turns", "999", "hi"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-turns", String(p.MAX_MAX_TURNS + 1), "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-error-streak", "0", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--max-error-streak", "99", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--model", "gpt-6.2-sol", "--verify-cmd", "   ", "hi"]).action, "error");
@@ -618,5 +618,28 @@ assert.deepEqual(
 		"--", "do work",
 	],
 );
+
+// ── 12. evaluateSubagentDeadline (idle watchdog + unlimited active progress) ──
+assert.deepEqual(p.evaluateSubagentDeadline(1_000, 1_000, null), { stop: false });
+assert.deepEqual(p.evaluateSubagentDeadline(999_999, 999_999, { idleTimeoutMs: 0 }), { stop: false });
+assert.equal(p.evaluateSubagentDeadline(60_000, 60_000, { idleTimeoutMs: 60_000 }).status, "stalled");
+assert.deepEqual(p.evaluateSubagentDeadline(100_000, 1_000, { timeoutMs: 180_000, hasActivity: false }), { stop: false });
+// No live activity -> times out immediately at timeoutMs
+assert.equal(p.evaluateSubagentDeadline(180_000, 1_000, { timeoutMs: 180_000, hasActivity: false }).status, "timeout");
+// Short synthetic timeout (< ACTIVE_GRACE_IDLE_MS) -> times out immediately even with activity
+assert.equal(p.evaluateSubagentDeadline(10_000, 1_000, { timeoutMs: 10_000, hasActivity: true }).status, "timeout");
+// Idle >= ACTIVE_GRACE_IDLE_MS past timeoutMs -> times out immediately
+assert.equal(p.evaluateSubagentDeadline(180_000, p.ACTIVE_GRACE_IDLE_MS, { timeoutMs: 180_000, hasActivity: true }).status, "timeout");
+// Actively streaming past soft 180s timeout (even for 2 hours!) -> NEVER killed while making progress!
+assert.deepEqual(p.evaluateSubagentDeadline(7_200_000, 2_000, { timeoutMs: 180_000, hasActivity: true }), { stop: false });
+
+// ── 13. parseSubagentCliArgs doctor subcommand ───────────────────────────────
+assert.equal(p.parseSubagentCliArgs(["doctor", "--help"]).action, "help");
+assert.equal(p.parseSubagentCliArgs(["doctor", "-h"]).action, "help");
+assert.deepEqual(p.parseSubagentCliArgs(["doctor", "--prune", "--reset-auth", "--json"]), {
+	action: "doctor",
+	opts: { prune: true, resetAuth: true, json: true },
+});
+assert.equal(p.parseSubagentCliArgs(["doctor", "--bogus"]).action, "error");
 
 console.log("✓ pi-subagent-policy MC/DC vectors passed");

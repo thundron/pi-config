@@ -10,12 +10,14 @@ const SAFE_ROLE_RE = /^[A-Za-z0-9_-]+$/;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 86_400_000;
 const DEFAULT_CALIBRATE_TIMEOUT_MS = 180_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+const ACTIVE_GRACE_IDLE_MS = 30_000;
 const MIN_BUDGET_USD = 0.001;
 const MAX_BUDGET_USD = 1_000;
 const MIN_PROBES = 1;
 const MAX_PROBES = 64;
 const MIN_MAX_TURNS = 1;
-const MAX_MAX_TURNS = 500;
+const MAX_MAX_TURNS = 100_000;
 const MIN_ERROR_STREAK = 1;
 const MAX_ERROR_STREAK = 50;
 const AUTH_READY_TTL_MS = 5 * 60 * 1000;
@@ -640,6 +642,28 @@ function parseCalibrateSubcommand(rest) {
   };
 }
 
+function parseDoctorSubcommand(rest) {
+  const opts = { prune: false, resetAuth: false, json: false };
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--help" || arg === "-h") return { action: "help" };
+    if (arg === "--prune") {
+      opts.prune = true;
+      continue;
+    }
+    if (arg === "--reset-auth") {
+      opts.resetAuth = true;
+      continue;
+    }
+    if (arg === "--json") {
+      opts.json = true;
+      continue;
+    }
+    return { action: "error", message: `Unknown option for "pi subagent doctor": ${arg}` };
+  }
+  return { action: "doctor", opts };
+}
+
 function parseSubagentCliArgs(args) {
   if (args.length === 0) return { action: "help" };
   const cmd = args[0];
@@ -648,8 +672,9 @@ function parseSubagentCliArgs(args) {
   if (cmd === "run") return parseRunSubcommand(args.slice(1));
   if (cmd === "route") return parseRouteSubcommand(args.slice(1));
   if (cmd === "calibrate") return parseCalibrateSubcommand(args.slice(1));
+  if (cmd === "doctor") return parseDoctorSubcommand(args.slice(1));
   if (cmd === "mcp") return { action: "mcp" };
-  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, mcp, or --help.` };
+  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, doctor, mcp, or --help.` };
 }
 
 function resolveSubagentCliModelAndThinking(input) {
@@ -885,6 +910,7 @@ function formatSubagentHelp(routing) {
     "  pi subagent calibrate <provider/model> [--efforts low,medium,high] [--max-probes 12]",
     "  pi subagent calibrate --refit [--json]",
     "  pi subagent models [filter] [--json]",
+    "  pi subagent doctor [--prune] [--reset-auth] [--json]",
     "  pi subagent --help",
     "",
     "Run options:",
@@ -924,8 +950,8 @@ function formatSubagentHelp(routing) {
   }
   lines.push("");
   lines.push("Examples:");
-  lines.push('  pi subagent run --role worker --verify-cmd "npm test" --budget-usd 1.5 --max-turns 35 "Implement X"');
-  lines.push('  pi subagent run --role explorer --max-turns 20 "Map all callers of parseArgs"');
+  lines.push('  pi subagent run --role worker --verify-cmd "npm test" --budget-usd 2.0 --max-turns 80 "Implement X"');
+  lines.push('  pi subagent run --role explorer --max-turns 40 "Map all callers of parseArgs"');
   lines.push('  pi subagent route --role worker --verify-cmd "npm test" --explain "Refactor parser.ts"');
   lines.push('  pi subagent calibrate openrouter/new-model --efforts low,medium --max-probes 12');
   lines.push('  pi subagent run --role worker --model gpt-6.2-sol:medium --worktree-root ../wt "Implement X and run tests"');
@@ -993,12 +1019,38 @@ function evaluateLiveRunawayLimit(state, limits) {
   return { stop: false };
 }
 
+function evaluateSubagentDeadline(elapsedMs, idleMs, opts) {
+  const timeoutMs = opts ? opts.timeoutMs : undefined;
+  const hasActivity = Boolean(opts && opts.hasActivity);
+  const idleTimeoutMs = opts && opts.idleTimeoutMs !== undefined ? opts.idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
+  if (idleTimeoutMs > 0 && idleMs >= idleTimeoutMs) {
+    return {
+      stop: true,
+      status: "stalled",
+      reason: `subagent stalled with no activity for ${Math.round(idleMs)}ms (idle limit ${idleTimeoutMs}ms)`,
+    };
+  }
+  if (timeoutMs !== undefined && elapsedMs >= timeoutMs) {
+    const isActivelyProgressing = hasActivity && timeoutMs >= ACTIVE_GRACE_IDLE_MS && idleMs < ACTIVE_GRACE_IDLE_MS;
+    if (!isActivelyProgressing) {
+      return {
+        stop: true,
+        status: "timeout",
+        reason: `subagent exceeded ${timeoutMs}ms timeout (elapsed ${Math.round(elapsedMs)}ms, idle ${Math.round(idleMs)}ms)`,
+      };
+    }
+  }
+  return { stop: false };
+}
+
 module.exports = {
   DEFAULT_MODEL_ROUTING,
   THINKING_LEVELS,
   MIN_TIMEOUT_MS,
   MAX_TIMEOUT_MS,
   DEFAULT_CALIBRATE_TIMEOUT_MS,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  ACTIVE_GRACE_IDLE_MS,
   MIN_BUDGET_USD,
   MAX_BUDGET_USD,
   MIN_PROBES,
@@ -1028,4 +1080,5 @@ module.exports = {
   parseAuthCheckJson,
   isProviderHealthFresh,
   evaluateLiveRunawayLimit,
+  evaluateSubagentDeadline,
 };

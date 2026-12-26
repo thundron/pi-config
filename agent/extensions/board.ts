@@ -125,7 +125,19 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		(process.env.PI_BOARD_AGENT_ID ?? process.env.PI_GUARDIAN_AGENT_ID ?? "worker").trim() || "worker";
 
 	// Byte-offset cursor for automatic mid-run inbox steering.
-	let inboxOffset = 0;
+	// Start at current EOF (unless PI_BOARD_START_OFFSET overrides) so new workers
+	// joining an existing session board do not get flooded with stale @all broadcasts.
+	let inboxOffset = (() => {
+		const rawStart = process.env.PI_BOARD_START_OFFSET;
+		if (rawStart !== undefined && /^\d+$/.test(rawStart.trim())) {
+			return clampBoardOffset(Number(rawStart.trim()));
+		}
+		try {
+			return existsSync(boardFile) ? statSync(boardFile).size : 0;
+		} catch {
+			return 0;
+		}
+	})();
 
 	pi.on("before_agent_start", async (event) => {
 		const note = [

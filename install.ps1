@@ -75,8 +75,10 @@ function Install-LinkedFile([string]$Live, [string]$RepoRelative) {
 
 function Normalize-Settings([string]$Path) {
     $obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    if ($obj.PSObject.Properties.Name -contains "lastChangelogVersion") {
-        $obj.PSObject.Properties.Remove("lastChangelogVersion")
+    foreach ($runtimeKey in @("lastChangelogVersion", "theme", "fullscreenCopyOnSelect", "radiusIntroShown")) {
+        if ($obj.PSObject.Properties.Name -contains $runtimeKey) {
+            $obj.PSObject.Properties.Remove($runtimeKey)
+        }
     }
     return ($obj | ConvertTo-Json -Depth 100 -Compress)
 }

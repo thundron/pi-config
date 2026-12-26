@@ -28,10 +28,10 @@ Post the wave objective, shared invariants, and roster via `pi_board_post` (`@al
 
 ## 3. Fan Out in a Single Turn
 
-Issue all independent `pi_spawn` calls in parallel in the same turn (and optionally call `pi_open_ui(board_id: "wave-1")` to open the live Pi Swarm side pane so the user can watch worker timelines, diffs, ownership locks, and steer directly):
+Issue all independent `pi_spawn` calls in parallel in the same turn (do **not** call `pi_open_ui` unprompted—the user can open Pi Swarm anytime from the sidebar or `+` menu without focus being stolen):
 
-- **Read-only track:** `role: "explorer"`, `max_turns: 20`, `board_id: "wave-1"`.
-- **Write track:** `role: "worker"`, `allow_write: ["src/parser.ts"]`, `deny_commands: ["cargo", "rustc"]`, `no_commit: true`, `max_turns: 35`, `max_error_streak: 5`, `skip_recon: true`, `board_id: "wave-1"`.
+- **Read-only track:** `role: "explorer"`, `board_id: "victory"`, `thread: "wave-1"` (omit `timeout_ms` and `max_turns` by default).
+- **Write track:** `role: "worker"`, `allow_write: ["src/parser.ts"]`, `deny_commands: ["cargo", "rustc"]`, `no_commit: true`, `max_error_streak: 6`, `skip_recon: true`, `board_id: "victory"`, `thread: "wave-1"`. Omit `timeout_ms` and `max_turns` so active workers run freely for as long as the task requires while the built-in 5-minute silence watchdog catches true hangs.
 - **Warm start:** pass `context_files: [{ "path": "src/parser.ts", "start_line": 1, "end_line": 180 }]` (chunk-read, binary-safe) so workers start warm.
 - **Persistent live RPC track (optional):** pass `persistent: true` when you expect multi-turn back-and-forth or mid-generation steering via `pi_send_input` (`steer` / `follow_up` / `prompt`). Always finish with `pi_close` when done.
 

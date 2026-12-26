@@ -1,6 +1,6 @@
 # Pi Orchestrator — Default Subagent & Swarm Engine
 
-Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, `pi_open_ui`) for **all** subagent delegation, parallel research, and multi-worker swarms. Call `pi_open_ui` when starting a multi-worker wave (or when the user asks to watch progress) to open the live Pi Swarm side pane.
+Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, `pi_open_ui`) for **all** subagent delegation, parallel research, and multi-worker swarms. Do **not** call `pi_open_ui` unprompted when launching waves (it steals side-pane focus; only call it when the user explicitly asks to open/show the Pi Swarm UI).
 
 ## Core Rules
 
@@ -19,6 +19,7 @@ Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`
      - explicit `cwd` and non-negotiable invariants in `instruction`
      - targeted `context_files` (`path`, `start_line`, `end_line`) so workers start warm
    - For read-only research/audits, pass `role: "explorer"`.
+   - **Never put artificial time or turn ceilings on productive workers:** Omit `timeout_ms` and `max_turns` by default so complex tasks can finish without premature kills (the built-in 5-minute silence/stall watchdog catches truly hung processes while active workers run freely for as long as needed). Use `max_error_streak: 6` (and optional `budget_usd`) to stop genuine loops.
 4. **Single swarm board per session + warm continuation & live bidirectional steering:**
    - **One board per session, waves via `thread`:** Reuse **one** stable `board_id` across the entire session (e.g. the project/repo name like `"victory"`) so all waves stay in one unified swarm, and pass `thread` (e.g. `thread: "wave1-fix6"`) to group parallel tracks/waves cleanly in the Pi Swarm UI.
    - **Mid-run steering (all workers):** Pass `board_id`; `board.ts` automatically pushes unread `@<worker>` / `@all` messages between turns without busting prompt caches. Pass `board_id` to `pi_wait` to wake immediately when a worker posts `@coordinator` (`outcome: "board_message"`).

@@ -155,6 +155,11 @@ button { cursor: pointer; }
   background: var(--surface); border: 1px solid var(--border);
   font-size: 11.5px; font-family: var(--mono); color: var(--text-2);
 }
+.mismatch-pill {
+  padding: 3px 8px; border-radius: 999px;
+  background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.32);
+  font-size: 10.5px; font-family: var(--mono); color: #fcd34d; white-space: nowrap;
+}
 .live-pill {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 11.5px; color: var(--emerald); font-weight: 500; padding-left: 2px;
@@ -660,6 +665,7 @@ const html = `<!doctype html>
       <div id="dialActive" class="dial-pill" title="Active / Max concurrent workers"></div>
       <div id="dialDone" class="dial-pill" title="Completed / Total workers"></div>
       <div id="dialCost" class="cost-pill" title="Total spend across visible runs">$0.00</div>
+      <div id="serverMismatchPill" class="mismatch-pill hidden"></div>
       <div id="livePill" class="live-pill"><span class="live-dot"></span><span class="live-text">Live</span></div>
     </div>
   </header>

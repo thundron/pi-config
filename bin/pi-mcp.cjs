@@ -29,6 +29,7 @@ const {
 } = require("node:fs");
 const { homedir } = require("node:os");
 const { dirname, extname, isAbsolute, join, relative, resolve } = require("node:path");
+const zlib = require("node:zlib");
 const {
   DEFAULT_BOARD_READ_LIMIT,
   MAX_BOARD_READ_LIMIT,
@@ -73,7 +74,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.8.0";
+const SERVER_VERSION = "1.9.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
 const MAX_DIFF_PATCH_CHARS = 48_000;
@@ -223,9 +224,70 @@ function resolveUiAppHtmlPath(customPath) {
   return null;
 }
 
+function parseEventsBufferView(view, readStart, droppedHead, requested) {
+  let sliceStart = 0;
+  if (droppedHead) {
+    const firstNl = view.indexOf(0x0a);
+    if (firstNl === -1) return { items: [], nextOffset: readStart + view.length, streamChars: 0, streamTail: "" };
+    sliceStart = firstNl + 1;
+  }
+  const lastNl = view.lastIndexOf(0x0a);
+  if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart, streamChars: 0, streamTail: "" };
+
+  const items = [];
+  let streamChars = 0;
+  let streamTail = "";
+  let pos = sliceStart;
+  while (pos <= lastNl) {
+    const nl = view.indexOf(0x0a, pos);
+    const lineEnd = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
+    const line = view.subarray(pos, lineEnd).toString("utf8");
+    const offset = readStart + pos;
+    pos = nl + 1;
+    const parsed = parseWorkerEventRecord(line);
+    if (parsed) {
+      items.push({ ...parsed, offset });
+      if (parsed.kind === "assistant") streamTail = "";
+    } else if (line.includes('"message_update"') && line.includes('"delta"')) {
+      try {
+        const ev = JSON.parse(line);
+        const ae = ev && ev.assistantMessageEvent;
+        if (ae && typeof ae.delta === "string" && ae.delta.length > 0) {
+          streamChars += ae.delta.length;
+          if (ae.type === "text_delta") {
+            streamTail = (streamTail + ae.delta).slice(-8192);
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { items, nextOffset: readStart + lastNl + 1, streamChars, streamTail };
+}
+
 function readWorkerEventsRange(eventsPath, sinceOffset) {
   const requested = Number.isInteger(sinceOffset) && sinceOffset >= 0 ? sinceOffset : 0;
-  if (!eventsPath || !existsSync(eventsPath)) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+  if (!eventsPath) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+
+  // Transparently read zstd-compressed settled logs (`events.jsonl.zst`)
+  if (!existsSync(eventsPath)) {
+    const zstPath = `${eventsPath}.zst`;
+    if (typeof zlib.zstdDecompressSync === "function" && existsSync(zstPath)) {
+      try {
+        const raw = zlib.zstdDecompressSync(readFileSync(zstPath));
+        if (raw.length <= requested) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+        const unread = raw.length - requested;
+        const readStart = unread > MAX_EVENTS_WINDOW_BYTES ? raw.length - MAX_EVENTS_WINDOW_BYTES : requested;
+        const droppedHead = readStart > requested;
+        return parseEventsBufferView(raw.subarray(readStart), readStart, droppedHead, requested);
+      } catch {
+        return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+      }
+    }
+    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+  }
+
   let size = 0;
   try {
     size = statSync(eventsPath).size;
@@ -252,46 +314,7 @@ function readWorkerEventsRange(eventsPath, sinceOffset) {
       if (n <= 0) break;
       total += n;
     }
-    const view = buf.subarray(0, total);
-    let sliceStart = 0;
-    if (droppedHead) {
-      const firstNl = view.indexOf(0x0a);
-      if (firstNl === -1) return { items: [], nextOffset: readStart + total, streamChars: 0, streamTail: "" };
-      sliceStart = firstNl + 1;
-    }
-    const lastNl = view.lastIndexOf(0x0a);
-    if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart, streamChars: 0, streamTail: "" };
-
-    const items = [];
-    let streamChars = 0;
-    let streamTail = "";
-    let pos = sliceStart;
-    while (pos <= lastNl) {
-      const nl = view.indexOf(0x0a, pos);
-      const lineEnd = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
-      const line = view.subarray(pos, lineEnd).toString("utf8");
-      const offset = readStart + pos;
-      pos = nl + 1;
-      const parsed = parseWorkerEventRecord(line);
-      if (parsed) {
-        items.push({ ...parsed, offset });
-        if (parsed.kind === "assistant") streamTail = "";
-      } else if (line.includes('"message_update"') && line.includes('"delta"')) {
-        try {
-          const ev = JSON.parse(line);
-          const ae = ev && ev.assistantMessageEvent;
-          if (ae && typeof ae.delta === "string" && ae.delta.length > 0) {
-            streamChars += ae.delta.length;
-            if (ae.type === "text_delta") {
-              streamTail = (streamTail + ae.delta).slice(-8192);
-            }
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-    return { items, nextOffset: readStart + lastNl + 1, streamChars, streamTail };
+    return parseEventsBufferView(buf.subarray(0, total), readStart, droppedHead, requested);
   } catch {
     return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
   } finally {
@@ -775,8 +798,8 @@ const TOOL_DEFINITIONS = [
         parent_ref: { type: "string", description: "Git ref to branch ephemeral worktree from (default: HEAD)." },
         retain_worktree: { type: "boolean", description: "Keep ephemeral worktree after exit." },
         verify_cmd: { type: "string", description: "Optional verification command run after worker exit (enables verified cascades)." },
-        timeout_ms: { type: "integer", description: "Hard runtime timeout in ms (1000..86400000)." },
-        max_turns: { type: "integer", description: "Runaway turn cap (1..500)." },
+        timeout_ms: { type: "integer", description: "Optional soft idle-aware timeout in ms (1000..86400000). OMIT BY DEFAULT: built-in 5-min silence/stall watchdog catches truly hung workers while actively progressing workers run freely for as long as the task needs with zero artificial wall-clock ceiling." },
+        max_turns: { type: "integer", description: "Optional runaway turn cap (1..100000). OMIT BY DEFAULT so complex tasks can finish without interruption; prefer max_error_streak + budget_usd to catch loops (guardian nudges wrap-up 2 turns before any explicit cap)." },
         max_error_streak: { type: "integer", description: "Consecutive tool-error circuit breaker (1..50)." },
         budget_usd: { type: "number", description: "Max USD cost budget (0.001..1000)." },
         skip_recon: { type: "boolean", description: "Skip router Channel-4 recon check when brief is already scoped." },
@@ -809,8 +832,8 @@ const TOOL_DEFINITIONS = [
       properties: {
         agent_id: { type: "string", description: "Previously spawned agent_id with a persisted session file." },
         instruction: { type: "string", description: "Follow-up task or revision brief." },
-        timeout_ms: { type: "integer" },
-        max_turns: { type: "integer" },
+        timeout_ms: { type: "integer", description: "Optional soft idle-aware timeout in ms (omit by default — 5-min silence watchdog handles true hangs while active work runs freely)." },
+        max_turns: { type: "integer", description: "Optional turn cap (omit by default; guardian nudges wrap-up 2 turns before any explicit cap)." },
         max_error_streak: { type: "integer" },
         budget_usd: { type: "number" },
         context_files: {
@@ -971,7 +994,7 @@ const TOOL_DEFINITIONS = [
     name: "pi_open_ui",
     title: "Pi Swarm",
     description:
-      "Open the interactive Pi Swarm dashboard (side pane or full-page sidebar) showing live worker rosters, streaming events, shared board with mid-flight steering composer, file ownership locks, scoped diffs, and external-provider cost telemetry.",
+      "ONLY call when the user explicitly asks to open or show the Pi Swarm UI (calling this tool steals side-pane focus; users can already open Pi Swarm anytime from the left sidebar or side-pane '+' menu).",
     inputSchema: {
       type: "object",
       properties: {

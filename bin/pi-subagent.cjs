@@ -13,18 +13,24 @@ const {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } = require("node:fs");
+const zlib = require("node:zlib");
 const { homedir, tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const {
+  DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MODEL_ROUTING,
   buildCliSubagentChildArgv,
   evaluateLiveRunawayLimit,
+  evaluateSubagentDeadline,
   extractSubagentJsonlSummary,
   formatSubagentHelp,
   formatSubagentModelsTable,
@@ -482,11 +488,13 @@ async function runSingleChildInvocation({
     });
   }
 
-  let timedOut = false;
+  let deadlineTrigger = null;
   let aborted = false;
   let runawayTrigger = null;
-  let deadlineTimer;
+  let deadlineInterval;
   let forceKillTimer;
+  let lastActivityAt = startedAt;
+  let hasActivity = false;
 
   const hasLiveLimits =
     budgetUsd !== undefined || maxTurns !== undefined || maxErrorStreak !== undefined;
@@ -498,7 +506,7 @@ async function runSingleChildInvocation({
   let lastStreamProgressAt = 0;
 
   const checkLiveRunaway = (state) => {
-    if (!hasLiveLimits || runawayTrigger || timedOut || aborted) return;
+    if (!hasLiveLimits || runawayTrigger || deadlineTrigger || aborted) return;
     const verdict = evaluateLiveRunawayLimit(state, { budgetUsd, maxTurns, maxErrorStreak });
     if (verdict.stop) {
       runawayTrigger = verdict;
@@ -625,16 +633,24 @@ async function runSingleChildInvocation({
   const signals = process.platform === "win32" ? ["SIGINT", "SIGBREAK", "SIGTERM"] : ["SIGINT", "SIGTERM"];
   for (const sig of signals) process.on(sig, onParentSignal);
 
-  if (timeoutMs !== undefined) {
-    deadlineTimer = setTimeout(() => {
-      timedOut = true;
+  const checkEveryMs = Math.min(5_000, Math.max(150, Math.floor((timeoutMs || DEFAULT_IDLE_TIMEOUT_MS) / 4)));
+  deadlineInterval = setInterval(() => {
+    if (deadlineTrigger || runawayTrigger || aborted) return;
+    const now = Date.now();
+    const verdict = evaluateSubagentDeadline(now - startedAt, now - lastActivityAt, {
+      timeoutMs,
+      hasActivity,
+    });
+    if (verdict.stop) {
+      deadlineTrigger = verdict;
       killTree(child, "SIGTERM");
       if (!forceKillTimer) {
         forceKillTimer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
         forceKillTimer.unref?.();
       }
-    }, timeoutMs);
-  }
+    }
+  }, checkEveryMs);
+  deadlineInterval.unref?.();
 
   // Stream stdout/stderr to disk while accumulating bounded JSONL for summary.
   let lineBuffer = "";
@@ -649,6 +665,10 @@ async function runSingleChildInvocation({
     while (nl !== -1) {
       const line = lineBuffer.slice(0, nl);
       lineBuffer = lineBuffer.slice(nl + 1);
+      if (line.trim()) {
+        lastActivityAt = Date.now();
+        hasActivity = true;
+      }
       try { appendFileSync(eventsPath, `${line}\n`); } catch { /* best-effort */ }
       if (storedBytes + line.length <= MAX_STORED_EVENTS_BYTES) {
         parsedLines.push(line);
@@ -673,7 +693,7 @@ async function runSingleChildInvocation({
     child.once("error", () => resolveExit(1));
   });
 
-  clearTimeout(deadlineTimer);
+  clearInterval(deadlineInterval);
   if (forceKillTimer) clearTimeout(forceKillTimer);
   for (const sig of signals) process.off(sig, onParentSignal);
 
@@ -693,9 +713,9 @@ async function runSingleChildInvocation({
   if (runawayTrigger) {
     status = runawayTrigger.status;
     error = runawayTrigger.reason;
-  } else if (timedOut) {
-    status = "timeout";
-    error = `subagent exceeded ${timeoutMs}ms timeout`;
+  } else if (deadlineTrigger) {
+    status = deadlineTrigger.status;
+    error = deadlineTrigger.reason;
   } else if (aborted) {
     status = "aborted";
     error = "subagent aborted by parent signal";
@@ -1345,6 +1365,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
   try {
     writeFileSync(join(agentDirOut, "state.json"), `${JSON.stringify(payload, null, 2)}\n`);
     if (summary.result) writeFileSync(join(agentDirOut, "result.md"), `${summary.result}\n`);
+    compressSettledEventsFile(join(agentDirOut, "events.jsonl"));
   } catch {
     /* best-effort persistence */
   }
@@ -1684,6 +1705,141 @@ async function executeSubagentCalibrate(parsed, agentDir) {
   return 0;
 }
 
+function compressSettledEventsFile(eventsPath) {
+  if (typeof zlib.zstdCompressSync !== "function" || !existsSync(eventsPath)) return { compressed: false, savedBytes: 0 };
+  try {
+    const raw = readFileSync(eventsPath);
+    if (raw.length < 4096) return { compressed: false, savedBytes: 0 };
+    const zstPath = `${eventsPath}.zst`;
+    const compressed = zlib.zstdCompressSync(raw);
+    writeFileSync(zstPath, compressed);
+    unlinkSync(eventsPath);
+    return { compressed: true, savedBytes: Math.max(0, raw.length - compressed.length) };
+  } catch {
+    return { compressed: false, savedBytes: 0 };
+  }
+}
+
+function isPidAliveDoctor(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function executeSubagentDoctor(parsed) {
+  const { opts } = parsed;
+  const fleetHome = getFleetHome();
+  const runsDir = join(fleetHome, "runs");
+  const instDir = join(fleetHome, "mcp-instructions");
+  const healthPath = join(fleetHome, "provider-health.json");
+
+  let totalRunBytes = 0;
+  let uncompressedEvents = 0;
+  let compressedCount = 0;
+  let savedBytes = 0;
+  let activeWorkers = [];
+  let orphanedPids = [];
+
+  if (existsSync(runsDir)) {
+    for (const runName of readdirSync(runsDir)) {
+      const agentsDir = join(runsDir, runName, "agents");
+      if (!existsSync(agentsDir)) continue;
+      for (const aid of readdirSync(agentsDir)) {
+        const aDir = join(agentsDir, aid);
+        const hasState = existsSync(join(aDir, "state.json"));
+        const pidFile = join(aDir, "pi.pid");
+        if (!hasState && existsSync(pidFile)) {
+          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          if (isPidAliveDoctor(pid)) activeWorkers.push({ run_id: runName, agent_id: aid, pid });
+          else orphanedPids.push({ run_id: runName, agent_id: aid, pid });
+        }
+        const evPath = join(aDir, "events.jsonl");
+        if (hasState && existsSync(evPath)) {
+          uncompressedEvents += 1;
+          if (opts.prune) {
+            const c = compressSettledEventsFile(evPath);
+            if (c.compressed) {
+              compressedCount += 1;
+              savedBytes += c.savedBytes;
+            }
+          }
+        }
+        try {
+          for (const f of readdirSync(aDir)) {
+            const st = statSync(join(aDir, f));
+            if (st.isFile()) totalRunBytes += st.size;
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  let prunedInstructions = 0;
+  if (opts.prune && existsSync(instDir)) {
+    const cutoff = Date.now() - 3_600_000;
+    for (const f of readdirSync(instDir)) {
+      const full = join(instDir, f);
+      try {
+        if (statSync(full).mtimeMs < cutoff) {
+          unlinkSync(full);
+          prunedInstructions += 1;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  let authReset = false;
+  if (opts.resetAuth && existsSync(healthPath)) {
+    try {
+      unlinkSync(healthPath);
+      authReset = true;
+    } catch {
+      /* ignore */
+    }
+  }
+  const providerHealth = readJsonSafe(healthPath);
+  const report = {
+    fleet_home: fleetHome,
+    active_workers: activeWorkers,
+    orphaned_runs: orphanedPids.length,
+    runs_mib: Number((totalRunBytes / 1048576).toFixed(2)),
+    uncompressed_settled_logs: uncompressedEvents - compressedCount,
+    pruned: opts.prune
+      ? {
+          compressed_logs: compressedCount,
+          saved_mib: Number((savedBytes / 1048576).toFixed(2)),
+          removed_stale_instructions: prunedInstructions,
+        }
+      : undefined,
+    auth_reset: authReset || undefined,
+    provider_health: providerHealth ? providerHealth.providers : {},
+  };
+
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(`pi subagent doctor (${fleetHome})\n`);
+    process.stdout.write(`  active workers:      ${activeWorkers.length}${activeWorkers.length ? ` (${activeWorkers.map((w) => `${w.agent_id}#${w.pid}`).join(", ")})` : ""}\n`);
+    process.stdout.write(`  fleet runs disk:     ${report.runs_mib} MiB (${report.uncompressed_settled_logs} settled uncompressed log(s))\n`);
+    if (opts.prune) {
+      process.stdout.write(`  pruned:              compressed ${compressedCount} log(s), freed ${report.pruned.saved_mib} MiB, removed ${prunedInstructions} stale instruction file(s)\n`);
+    }
+    const ph = report.provider_health || {};
+    const phKeys = Object.keys(ph);
+    process.stdout.write(`  provider auth cache: ${phKeys.length ? phKeys.map((k) => `${k}=${ph[k].status}`).join(", ") : "(empty)"}\n`);
+    if (authReset) process.stdout.write("  auth cache reset:    cleared provider-health.json\n");
+  }
+  return 0;
+}
+
 async function runSubagentCli(args) {
   const agentDir = getAgentDir();
   const routing = loadModelRouting(agentDir);
@@ -1712,6 +1868,9 @@ async function runSubagentCli(args) {
   }
   if (parsed.action === "calibrate") {
     return executeSubagentCalibrate(parsed, agentDir);
+  }
+  if (parsed.action === "doctor") {
+    return executeSubagentDoctor(parsed);
   }
   if (parsed.action === "mcp") {
     const { runMcpServer } = require("./pi-mcp.cjs");

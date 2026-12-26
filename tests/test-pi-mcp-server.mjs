@@ -411,6 +411,7 @@ try {
 			process.env.PI_GUARDIAN_AGENT_ID = "worker-a";
 			process.env.PI_GUARDIAN_AGENT_DIR = ${JSON.stringify(join(scratch, "g-agent"))};
 			process.env.PI_GUARDIAN_ROLE = "worker";
+			process.env.PI_GUARDIAN_MAX_TURNS = "6";
 			process.env.PI_GUARDIAN_DENY_COMMANDS = JSON.stringify(["cargo", "victory.exe"]);
 			process.env.PI_BOARD_FILE = ${JSON.stringify(extBoardFile)};
 			process.env.PI_BOARD_AGENT_ID = "worker-a";
@@ -439,18 +440,29 @@ try {
 			assert.equal(blocked?.block, true);
 			assert.match(blocked?.reason || "", /deny-cmd/);
 
+			// Pre-existing stale @all message written BEFORE board extension starts must NOT be re-steered!
+			appendFileSync(${JSON.stringify(extBoardFile)}, JSON.stringify({ id: "m0", ts: "2026-01-01T00:00:00Z", sender: "coordinator", message: "@all stale wave0 message", mentions: ["all"] }) + "\\n");
 			const board = await import(${JSON.stringify(pathToFileURL(resolve(repoRoot, "agent/extensions/board.ts")).href)});
 			board.default(mockPi);
-			// Append an @all broadcast from coordinator and verify turn_end auto-pushes <board_inbox>
-			appendFileSync(${JSON.stringify(extBoardFile)}, JSON.stringify({ id: "m1", ts: "2026-01-01T00:00:00Z", sender: "coordinator", message: "@all pause edits", mentions: ["all"] }) + "\\n");
 			const turnEndHandlers = handlers.get("turn_end") || [];
+			// Append a NEW @all broadcast AFTER startup and verify turn_end auto-pushes ONLY the new <board_inbox>
+			appendFileSync(${JSON.stringify(extBoardFile)}, JSON.stringify({ id: "m1", ts: "2026-01-01T00:00:01Z", sender: "coordinator", message: "@all pause edits", mentions: ["all"] }) + "\\n");
 			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
 			assert.equal(steered.length, 1);
 			assert.equal(steered[0].opts.deliverAs, "steer");
 			assert.match(steered[0].msg, /<board_inbox>[\\s\\S]*pause edits/);
+			assert.doesNotMatch(steered[0].msg, /stale wave0 message/);
 			// Second turn_end with no new messages must NOT re-steer!
 			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
 			assert.equal(steered.length, 1);
+			// Turns 3 and 4 (MAX_TURNS=6 -> MAX_TURNS-2=4) must trigger guardian's graceful wrap-up steer ONCE!
+			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
+			assert.equal(steered.length, 1);
+			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
+			assert.equal(steered.length, 2);
+			assert.match(steered[1].msg, /Turn budget notice: 4\\/6 turns used/);
+			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
+			assert.equal(steered.length, 2);
 			`,
 		],
 		{ encoding: "utf8" },

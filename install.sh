@@ -114,9 +114,9 @@ unlink_retired() {
   fi
 }
 
-# Strip pi-self-mutated fields (lastChangelogVersion) before drift compare.
+# Strip pi-self-mutated / local UI preference fields before drift compare.
 _settings_normalize() {
-  grep -v '"lastChangelogVersion"' -- "$1" 2>/dev/null || true
+  grep -Ev '"(lastChangelogVersion|theme|fullscreenCopyOnSelect|radiusIntroShown)"' -- "$1" 2>/dev/null || true
 }
 
 # Copy-sync a live file to/from the repo. Warns on meaningful drift; never clobbers.

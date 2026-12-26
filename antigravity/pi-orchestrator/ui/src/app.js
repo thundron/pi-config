@@ -14,7 +14,8 @@ import {
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const app = new App({ name: "Pi Swarm Studio", version: "1.8.0" }, {});
+const APP_VERSION = "1.9.0";
+const app = new App({ name: "Pi Swarm Studio", version: APP_VERSION }, {});
 
 const state = {
 	snapshot: null,
@@ -485,6 +486,17 @@ function renderHeaderHud() {
 	if (livePill) {
 		livePill.classList.toggle("idle", active === 0);
 		setText(livePill.querySelector(".live-text"), active > 0 ? "Live" : "Idle");
+	}
+
+	const mismatchPill = $("serverMismatchPill");
+	if (mismatchPill) {
+		const srvVer = typeof snap.server_version === "string" ? snap.server_version : "";
+		const mismatch = Boolean(srvVer && srvVer !== APP_VERSION);
+		mismatchPill.classList.toggle("hidden", !mismatch);
+		if (mismatch) {
+			setText(mismatchPill, `Server v${srvVer} · reload`);
+			mismatchPill.title = `UI is v${APP_VERSION}, running MCP server is v${srvVer}. Restart pi-orchestrator_pi in MCP Servers when active workers finish to enable latest backend features.`;
+		}
 	}
 
 	setText($("boardTabCount"), state.boardEntries.length > 0 ? String(state.boardEntries.length) : "");

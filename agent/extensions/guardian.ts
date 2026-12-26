@@ -860,9 +860,18 @@ export default function guardian(pi: ExtensionAPI): void {
 
 	// ─── per-turn state snapshot + post-tool clock line ───────────────────
 
+	let turnWrapUpSent = false;
+
 	pi.on("turn_end", async (event, ctx) => {
 		if (event?.outcome === "completed") {
 			completedTurns += 1;
+		}
+		if (IN_SUBAGENT && MAX_TURNS && MAX_TURNS >= 5 && !turnWrapUpSent && completedTurns === MAX_TURNS - 2) {
+			turnWrapUpSent = true;
+			pi.sendUserMessage(
+				`[guardian] Turn budget notice: ${completedTurns}/${MAX_TURNS} turns used (2 turns remaining). Finish your current edit now, skip optional exploration, and output your concise final report.`,
+				{ deliverAs: "steer" },
+			);
 		}
 		if (IN_SUBAGENT) {
 			const cwd = process.cwd();
