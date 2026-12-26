@@ -467,6 +467,14 @@ button { cursor: pointer; }
 .post-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 5px; }
 .post-who { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
 .post-sender { font-weight: 600; color: var(--text); }
+.post-kind {
+  font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; padding: 1px 6px;
+  border-radius: 999px; border: 1px solid rgba(255,255,255,0.12); color: var(--text-2);
+}
+.post-kind.kind-brief { color: #a5b4fc; border-color: rgba(129,140,248,0.35); background: rgba(99,102,241,0.12); }
+.post-kind.kind-result { color: #6ee7b7; border-color: rgba(52,211,153,0.35); background: rgba(16,185,129,0.12); }
+.post-kind.kind-system { color: #fcd34d; border-color: rgba(251,191,36,0.35); background: rgba(245,158,11,0.12); }
+.post-kind.kind-steer { color: #93c5fd; border-color: rgba(96,165,250,0.35); background: rgba(59,130,246,0.12); }
 .post-arrow { font-size: 12px; color: var(--text-3); }
 .post-time { font-size: 11px; font-family: var(--mono); color: var(--text-3); white-space: nowrap; }
 .post-content { color: #d4d4d8; font-size: 13px; line-height: 1.55; }
@@ -796,7 +804,7 @@ const html = `<!doctype html>
         </div>
         <button type="button" id="composerTargetBtn" class="filter-pill-btn hidden">No live RPC ▾</button>
         <button type="button" id="composerBehaviorBtn" class="filter-pill-btn hidden">steer ▾</button>
-        <input id="composerInput" type="text" class="composer-input" placeholder="Post @all or @worker to board…" />
+        <input id="composerInput" type="text" class="composer-input" placeholder="Post @worker (wakes dormant session) or @all…" />
         <button type="button" id="composerSend" class="action-btn primary">Send</button>
       </div>
     </div>

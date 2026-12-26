@@ -32,6 +32,7 @@ const { dirname, extname, isAbsolute, join, relative, resolve } = require("node:
 const zlib = require("node:zlib");
 const {
   DEFAULT_BOARD_READ_LIMIT,
+  DEFAULT_UI_BOARD_READ_LIMIT,
   MAX_BOARD_READ_LIMIT,
   MAX_CONCURRENT_AGENTS,
   MAX_CONTEXT_FILE_BYTES,
@@ -39,11 +40,14 @@ const {
   MAX_JSONRPC_LINE_BYTES,
   MAX_RESULT_CHARS,
   MAX_TOTAL_CONTEXT_BYTES,
+  MAX_UI_BOARD_READ_LIMIT,
   UI_RESOURCE_MIME,
   UI_RESOURCE_URI,
   buildRpcSendCommand,
   buildRpcWorkerArgv,
   buildSubagentCliArgsFromSpawn,
+  deriveSwarmSlug,
+  evaluateBoardAutoWake,
   extractBoardMentions,
   extractImagePathsFromText,
   extractTaskTitle,
@@ -64,6 +68,7 @@ const {
   validatePiWaitArgs,
   validateSafeIdentifier,
   validateUiActionArgs,
+  validateUiBoardTailArgs,
 } = require("./pi-mcp-policy.cjs");
 const { loadModelRouting } = require("./pi-subagent.cjs");
 const { parseArmKey, routeTask } = require("./pi-router.cjs");
@@ -74,7 +79,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.9.0";
+const SERVER_VERSION = "1.10.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
 const MAX_DIFF_PATCH_CHARS = 48_000;
@@ -937,7 +942,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "pi_board_post",
-    description: "Lock-free O(1) append of a message (status, brief update, or @mention / @all) to a shared swarm board readable by all workers sharing board_id.",
+    description: "Lock-free O(1) append of a message (status, brief update, or @mention / @all) to a shared swarm board readable by all workers sharing board_id. Coordinator posts mentioning a dormant settled @worker automatically revive its cached --session (0 MiB idle RAM) subject to allow_write & concurrency guards.",
     inputSchema: {
       type: "object",
       required: ["board_id", "message"],
@@ -1045,14 +1050,14 @@ const TOOL_DEFINITIONS = [
   {
     name: "pi_ui_board_tail",
     title: "Pi Swarm board tail",
-    description: "App-only: incremental byte-offset tail of a shared board.",
+    description: "App-only: incremental byte-offset tail of a shared board (UI limit up to 500 per page).",
     inputSchema: {
       type: "object",
       required: ["board_id"],
       properties: {
         board_id: { type: "string" },
         since_offset: { type: "integer", minimum: 0 },
-        limit: { type: "integer", minimum: 1, maximum: MAX_BOARD_READ_LIMIT },
+        limit: { type: "integer", minimum: 1, maximum: MAX_UI_BOARD_READ_LIMIT },
         mention: { type: "string" },
       },
     },
@@ -1087,6 +1092,7 @@ function createMcpDispatcher(options = {}) {
   const spawnRpcChildFn = options.spawnRpcChildFn || defaultSpawnRpcProcess;
   const agents = new Map();
   const coordinatorBoardCursors = new Map();
+  const boardSeqCounters = new Map();
   const planFilePath = join(fleetHome, "active-plan.json");
   const savedPlan = readJsonSafe(planFilePath);
   const swarmMeta = {
@@ -1094,6 +1100,188 @@ function createMcpDispatcher(options = {}) {
     goal: savedPlan && typeof savedPlan.goal === "string" ? savedPlan.goal : "",
   };
   let seqCounter = 0;
+
+  // ── Unified Workspace Swarm Store (~/.pi/fleet/swarms/<swarmId>/) ──────────
+  function getSwarmDir(swarmId) {
+    return join(fleetHome, "swarms", swarmId);
+  }
+
+  function ensureSwarmRecord(swarmId, cwd) {
+    if (!swarmId) return;
+    try {
+      const dir = getSwarmDir(swarmId);
+      mkdirSync(dir, { recursive: true });
+      const swarmPath = join(dir, "swarm.json");
+      const nowIso = new Date().toISOString();
+      const existing = readJsonSafe(swarmPath);
+      const doc = {
+        version: 1,
+        swarm_id: swarmId,
+        cwd: cwd || (existing && existing.cwd) || "",
+        created_at: (existing && existing.created_at) || nowIso,
+        updated_at: nowIso,
+      };
+      writeFileSync(swarmPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+    } catch {
+      /* best-effort persistence */
+    }
+  }
+
+  function readSwarmMembers(swarmId) {
+    if (!swarmId) return {};
+    const doc = readJsonSafe(join(getSwarmDir(swarmId), "members.json"));
+    return doc && typeof doc.members === "object" && doc.members !== null ? doc.members : {};
+  }
+
+  function upsertSwarmMember(swarmId, rec) {
+    if (!swarmId || !rec || !rec.id) return;
+    try {
+      const dir = getSwarmDir(swarmId);
+      mkdirSync(dir, { recursive: true });
+      const membersPath = join(dir, "members.json");
+      const existing = readJsonSafe(membersPath);
+      const members = existing && typeof existing.members === "object" && existing.members !== null ? { ...existing.members } : {};
+      members[rec.id] = {
+        agent_id: rec.id,
+        role: rec.role || "worker",
+        mode: rec.persistent ? "rpc" : "oneshot",
+        model: rec.resolvedModel || rec.requestedModel || "auto",
+        provider: rec.provider,
+        thinking: rec.thinking,
+        cwd: rec.cwd,
+        thread: rec.thread || rec.role || "General",
+        task_title: rec.taskTitle || rec.id,
+        status: rec.status,
+        board_id: swarmId,
+        session_file: rec.sessionFile,
+        allow_write: rec.allowWrite || [],
+        deny_commands: rec.denyCommands || [],
+        no_commit: Boolean(rec.noCommit),
+        worktree: rec.worktree,
+        worktree_root: rec.worktreeRoot,
+        parent_ref: rec.parentRef,
+        retain_worktree: Boolean(rec.retainWorktree),
+        branch: rec.branch,
+        updated_at: new Date().toISOString(),
+      };
+      writeFileSync(membersPath, `${JSON.stringify({ swarm_id: swarmId, members }, null, 2)}\n`, "utf8");
+    } catch {
+      /* best-effort persistence */
+    }
+  }
+
+  function readSwarmPlan(swarmId) {
+    if (!swarmId) return null;
+    return readJsonSafe(join(getSwarmDir(swarmId), "plan.json"));
+  }
+
+  function upsertSwarmPlan(swarmId, patch) {
+    if (!swarmId) return;
+    try {
+      const dir = getSwarmDir(swarmId);
+      mkdirSync(dir, { recursive: true });
+      const pPath = join(dir, "plan.json");
+      const existing = readJsonSafe(pPath) || {};
+      const goal = {
+        title: (patch.title && patch.title.trim()) || (existing.goal && existing.goal.title) || swarmMeta.title || swarmId,
+        line: (patch.goal && patch.goal.trim()) || (existing.goal && existing.goal.line) || swarmMeta.goal || "",
+      };
+      const tasks = existing.tasks && typeof existing.tasks === "object" ? { ...existing.tasks } : {};
+      const threads = Array.isArray(existing.threads) ? existing.threads.map((t) => ({ ...t, tasks: Array.isArray(t.tasks) ? [...t.tasks] : [] })) : [];
+      if (patch.agentId) {
+        tasks[patch.agentId] = patch.taskTitle || tasks[patch.agentId] || patch.agentId;
+        const threadTitle = (patch.thread && String(patch.thread).trim()) || "General";
+        const threadId = threadTitle.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
+        let th = threads.find((t) => t.id === threadId || t.title === threadTitle);
+        if (!th) {
+          th = { id: threadId, title: threadTitle, tasks: [] };
+          threads.push(th);
+        }
+        if (!th.tasks.includes(patch.agentId)) th.tasks.push(patch.agentId);
+      }
+      writeFileSync(pPath, `${JSON.stringify({ goal, tasks, threads, updated_at: new Date().toISOString() }, null, 2)}\n`, "utf8");
+    } catch {
+      /* best-effort persistence */
+    }
+  }
+
+  function nextBoardSeq(boardId, boardFile) {
+    let cur = boardSeqCounters.get(boardId);
+    if (cur === undefined) {
+      cur = 0;
+      if (existsSync(boardFile)) {
+        const range = readBoardRange(boardFile, 0);
+        for (const e of range.entries) {
+          if (typeof e.seq === "number" && e.seq > cur) cur = e.seq;
+          else cur += 1;
+        }
+      }
+    }
+    const next = cur + 1;
+    boardSeqCounters.set(boardId, next);
+    return next;
+  }
+
+  function appendBoardEntry(boardId, { sender, message, kind = "message" }) {
+    const boardFile = getBoardFilePath(fleetHome, boardId);
+    mkdirSync(dirname(boardFile), { recursive: true });
+    const seq = nextBoardSeq(boardId, boardFile);
+    const entry = {
+      id: `msg-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
+      seq,
+      ts: new Date().toISOString(),
+      sender,
+      kind,
+      message,
+      mentions: extractBoardMentions(message),
+    };
+    appendFileSync(boardFile, `${JSON.stringify(entry)}\n`, "utf8");
+    let endOffset = 0;
+    try { endOffset = statSync(boardFile).size; } catch { /* ignore */ }
+    return { entry, boardFile, endOffset };
+  }
+
+  function hasWorkerPostedSince(boardFile, agentId, startOffset) {
+    if (!boardFile || !existsSync(boardFile)) return false;
+    const range = readBoardRange(boardFile, startOffset || 0);
+    const me = String(agentId || "").toLowerCase();
+    for (const e of range.entries) {
+      if (String(e.sender || "").toLowerCase() === me && Array.isArray(e.mentions) && e.mentions.includes("coordinator")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function postWorkerBriefToBoard(boardId, agentId, spec) {
+    if (!boardId) return 0;
+    const title = extractTaskTitle(spec.instruction, agentId);
+    const metaParts = [];
+    if (spec.role) metaParts.push(spec.role);
+    if (spec.thread && spec.thread !== boardId) metaParts.push(`thread: ${spec.thread}`);
+    if (Array.isArray(spec.allowWrite) && spec.allowWrite.length > 0) {
+      metaParts.push(`owns: ${spec.allowWrite.slice(0, 4).join(", ")}${spec.allowWrite.length > 4 ? "…" : ""}`);
+    }
+    const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
+    const message = `@${agentId} ${title}${metaSuffix}`.slice(0, 1200);
+    const { endOffset } = appendBoardEntry(boardId, { sender: "coordinator", kind: "brief", message });
+    return endOffset;
+  }
+
+  function postWorkerSettlementToBoard(rec) {
+    if (!rec || !rec.boardId) return;
+    upsertSwarmMember(rec.boardId, rec);
+    const boardFile = getBoardFilePath(fleetHome, rec.boardId);
+    if (hasWorkerPostedSince(boardFile, rec.id, rec.boardStartOffset || 0)) return;
+    const wallS = Math.max(0, Math.round(((rec.endedAt || Date.now()) - rec.startedAt) / 1000));
+    const stats = `${rec.turns || 0}t · ${wallS}s${rec.costUsd ? ` · $${rec.costUsd.toFixed(2)}` : ""}`;
+    const rawDetail = rec.error
+      ? String(rec.error).replace(/\s+/g, " ").trim()
+      : extractTaskTitle(rec.result || "", rec.taskTitle || rec.id);
+    const detail = rawDetail ? ` — ${rawDetail.slice(0, 280)}` : "";
+    const message = `@coordinator [${rec.status}] (${stats})${detail}`;
+    appendBoardEntry(rec.boardId, { sender: rec.id, kind: "result", message });
+  }
 
   function defaultSpawnSubagentProcess(cliArgs, opts) {
     const wrapperPath = join(__dirname, "pi-wrapper.cjs");
@@ -1239,7 +1427,7 @@ function createMcpDispatcher(options = {}) {
     return { ok: true, model: resolved, routeDecision: undefined };
   }
 
-  function launchOneShotWorker(agentId, spec, baseCwd, packedInstruction, sessionFile) {
+  function launchOneShotWorker(agentId, spec, baseCwd, packedInstruction, sessionFile, options = {}) {
     const instDir = join(fleetHome, "mcp-instructions");
     mkdirSync(instDir, { recursive: true });
     const instFile = join(instDir, `${agentId}-${Date.now().toString(36)}-${randomBytes(2).toString("hex")}.md`);
@@ -1247,14 +1435,23 @@ function createMcpDispatcher(options = {}) {
 
     const cliArgs = buildSubagentCliArgsFromSpawn({ ...spec, id: agentId, cwd: baseCwd }, instFile, sessionFile);
     const childEnv = { ...process.env };
+    let boardStartOffset = 0;
     if (spec.boardId) {
       const boardFile = getBoardFilePath(fleetHome, spec.boardId);
       mkdirSync(dirname(boardFile), { recursive: true });
+      ensureSwarmRecord(spec.boardId, baseCwd);
+      if (options.postBrief !== false) {
+        boardStartOffset = postWorkerBriefToBoard(spec.boardId, agentId, spec);
+      } else {
+        try { boardStartOffset = existsSync(boardFile) ? statSync(boardFile).size : 0; } catch { boardStartOffset = 0; }
+      }
       childEnv.PI_BOARD_FILE = boardFile;
       childEnv.PI_BOARD_AGENT_ID = agentId;
+      childEnv.PI_BOARD_START_OFFSET = String(boardStartOffset);
     } else {
       delete childEnv.PI_BOARD_FILE;
       delete childEnv.PI_BOARD_AGENT_ID;
+      delete childEnv.PI_BOARD_START_OFFSET;
     }
 
     const child = spawnChildFn(cliArgs, { cwd: baseCwd, env: childEnv });
@@ -1271,7 +1468,7 @@ function createMcpDispatcher(options = {}) {
       status: "running",
       role: spec.role,
       taskTitle: extractTaskTitle(spec.instruction, agentId),
-      thread: spec.thread || spec.boardId || undefined,
+      thread: spec.thread || spec.role || "General",
       requestedModel: spec.model,
       resolvedModel: undefined,
       provider: spec.provider,
@@ -1284,6 +1481,7 @@ function createMcpDispatcher(options = {}) {
       allowWrite: spec.allowWrite || [],
       denyCommands: spec.denyCommands || [],
       boardId: spec.boardId,
+      boardStartOffset,
       sessionFile,
       worktree: undefined,
       branch: undefined,
@@ -1420,6 +1618,7 @@ function createMcpDispatcher(options = {}) {
           rec.error = rec.stderrTail.trim() || `subagent exited with code ${code ?? "null"}`;
         }
       }
+      postWorkerSettlementToBoard(rec);
       rec.resolveDone(rec);
     };
 
@@ -1427,6 +1626,10 @@ function createMcpDispatcher(options = {}) {
     child.once("close", (code) => finalize(code, undefined));
 
     agents.set(agentId, rec);
+    if (spec.boardId) {
+      upsertSwarmMember(spec.boardId, rec);
+      upsertSwarmPlan(spec.boardId, { agentId, taskTitle: rec.taskTitle, thread: rec.thread });
+    }
     return rec;
   }
 
@@ -1482,14 +1685,19 @@ function createMcpDispatcher(options = {}) {
       PI_FLEET_STATE_DIR: runDir,
       PI_FLEET_AGENT_DIR: agentDirOut,
     };
+    let boardStartOffset = 0;
     if (spec.boardId) {
       const boardFile = getBoardFilePath(fleetHome, spec.boardId);
       mkdirSync(dirname(boardFile), { recursive: true });
+      ensureSwarmRecord(spec.boardId, baseCwd);
+      boardStartOffset = postWorkerBriefToBoard(spec.boardId, agentId, spec);
       childEnv.PI_BOARD_FILE = boardFile;
       childEnv.PI_BOARD_AGENT_ID = agentId;
+      childEnv.PI_BOARD_START_OFFSET = String(boardStartOffset);
     } else {
       delete childEnv.PI_BOARD_FILE;
       delete childEnv.PI_BOARD_AGENT_ID;
+      delete childEnv.PI_BOARD_START_OFFSET;
     }
 
     const child = spawnRpcChildFn(rpcArgv, { cwd: baseCwd, env: childEnv });
@@ -1513,7 +1721,7 @@ function createMcpDispatcher(options = {}) {
       status: "running",
       role: spec.role,
       taskTitle: extractTaskTitle(spec.instruction, agentId),
-      thread: spec.thread || spec.boardId || undefined,
+      thread: spec.thread || spec.role || "General",
       requestedModel: spec.model,
       resolvedModel: resolvedModelTag,
       provider: modelRes.model.provider,
@@ -1526,6 +1734,7 @@ function createMcpDispatcher(options = {}) {
       allowWrite: spec.allowWrite || [],
       denyCommands: spec.denyCommands || [],
       boardId: spec.boardId,
+      boardStartOffset,
       sessionFile,
       worktree: undefined,
       branch: undefined,
@@ -1723,6 +1932,7 @@ function createMcpDispatcher(options = {}) {
         if (rec.status === "running") {
           rec.status = "idle";
           rec.endedAt = Date.now();
+          postWorkerSettlementToBoard(rec);
           rec.resolveDone(rec);
         }
       }
@@ -1778,6 +1988,7 @@ function createMcpDispatcher(options = {}) {
           rec.error = rec.stderrTail.trim() || `RPC worker exited with code ${code ?? "null"}`;
         }
       }
+      if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
       rec.resolveDone(rec);
     };
 
@@ -1789,18 +2000,25 @@ function createMcpDispatcher(options = {}) {
     rec.rpc.writeLine({ id: `init-${++rpcReqSeq}`, type: "prompt", message: packedInstruction });
 
     agents.set(agentId, rec);
+    if (spec.boardId) {
+      upsertSwarmMember(spec.boardId, rec);
+      upsertSwarmPlan(spec.boardId, { agentId, taskTitle: rec.taskTitle, thread: rec.thread });
+    }
     return { ok: true, rec };
   }
 
   function handlePiSpawn(rawArgs) {
     const checked = validatePiSpawnArgs(rawArgs, countActiveAgents());
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
-    const spec = checked.spec;
-
-    const baseCwd = resolve(spec.cwd || process.cwd());
+    const baseCwd = resolve(checked.spec.cwd || process.cwd());
     if (!existsSync(baseCwd)) {
       return { isError: true, data: { error: `cwd does not exist: ${baseCwd}` } };
     }
+    // Always bind every worker to the workspace's unified swarm board unless explicitly specified.
+    const spec = {
+      ...checked.spec,
+      boardId: deriveSwarmSlug(baseCwd, checked.spec.boardId),
+    };
 
     const overlap = validateAllowWriteOverlap(
       {
@@ -2234,6 +2452,7 @@ function createMcpDispatcher(options = {}) {
         if (rec.status === "running" || rec.status === "idle") {
           rec.status = "aborted";
           rec.error = "aborted by coordinator";
+          if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
           kills.push(killProcessTreeAsync(rec.child));
           aborted.push(rec.id);
         }
@@ -2248,27 +2467,135 @@ function createMcpDispatcher(options = {}) {
     if (rec.status === "running" || rec.status === "idle") {
       rec.status = "aborted";
       rec.error = "aborted by coordinator";
+      if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
       await killProcessTreeAsync(rec.child);
     }
     return { isError: false, data: { agent_id: rec.id, status: rec.status } };
+  }
+
+  function collectWakeCandidates(boardId) {
+    const byId = new Map();
+    const diskMembers = readSwarmMembers(boardId);
+    for (const [id, m] of Object.entries(diskMembers)) {
+      if (!m || typeof m !== "object") continue;
+      byId.set(id.toLowerCase(), {
+        agentId: m.agent_id || id,
+        status: m.status || "done",
+        persistent: m.mode === "rpc",
+        sessionFile: m.session_file,
+        memberDoc: m,
+      });
+    }
+    for (const rec of agents.values()) {
+      if (rec.boardId && rec.boardId !== boardId) continue;
+      byId.set(rec.id.toLowerCase(), {
+        agentId: rec.id,
+        status: rec.status,
+        persistent: Boolean(rec.persistent),
+        sessionFile: rec.sessionFile,
+        liveRec: rec,
+      });
+    }
+    return Array.from(byId.values());
+  }
+
+  function wakeDormantMemberFromBoard(boardId, cand, message) {
+    const prev = cand.liveRec;
+    const disk = cand.memberDoc;
+    const role = (prev && prev.role) || (disk && disk.role) || "worker";
+    const cwd = (prev && prev.cwd) || (disk && disk.cwd) || process.cwd();
+    const allowWrite = (prev && prev.allowWrite) || (disk && disk.allow_write) || [];
+    const denyCommands = (prev && prev.denyCommands) || (disk && disk.deny_commands) || [];
+    const worktreeRoot = (prev && prev.worktreeRoot) || (disk && disk.worktree_root) || undefined;
+    const sessionFile = cand.sessionFile;
+    if (!cwd || !existsSync(cwd)) {
+      return { ok: false, error: `cwd no longer exists: ${cwd}` };
+    }
+    const overlap = validateAllowWriteOverlap(
+      { role, cwd, worktreeRoot, allowWrite },
+      activeWorkersForOverlap(cand.agentId),
+      { realpathSync, caseInsensitive: process.platform === "win32" },
+    );
+    if (!overlap.ok) return { ok: false, error: overlap.error };
+
+    const resumedSpec = {
+      instruction: `[Board wakeup from @coordinator]\n${message}`,
+      id: cand.agentId,
+      boardId,
+      thread: (prev && prev.thread) || (disk && disk.thread) || role,
+      role,
+      model: (prev && (prev.resolvedModel || prev.requestedModel)) || (disk && disk.model) || "auto",
+      provider: (prev && prev.provider) || (disk && disk.provider) || undefined,
+      thinking: (prev && prev.thinking) || (disk && disk.thinking) || undefined,
+      cwd,
+      worktreeRoot,
+      parentRef: (prev && prev.parentRef) || (disk && disk.parent_ref) || undefined,
+      retainWorktree: Boolean((prev && prev.retainWorktree) || (disk && disk.retain_worktree)),
+      noCommit: Boolean(prev ? prev.noCommit : (disk ? disk.no_commit : true)),
+      allowWrite,
+      denyCommands,
+      skipRecon: true,
+      fallbackOnAbstain: true,
+      timeoutMs: undefined,
+      maxTurns: undefined,
+      maxErrorStreak: 6,
+      budgetUsd: undefined,
+    };
+    // postBrief: false so the waking post itself stays the single board message (no duplicate brief noise).
+    launchOneShotWorker(cand.agentId, resumedSpec, cwd, resumedSpec.instruction, sessionFile, { postBrief: false });
+    return { ok: true, agentId: cand.agentId, mode: "resume" };
   }
 
   function handlePiBoardPost(rawArgs) {
     const checked = validateBoardPostArgs(rawArgs);
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
     const { boardId, sender, message } = checked.spec;
-    const boardFile = getBoardFilePath(fleetHome, boardId);
-    mkdirSync(dirname(boardFile), { recursive: true });
-    const entry = {
-      id: `msg-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
-      ts: new Date().toISOString(),
-      sender,
-      message,
-      mentions: extractBoardMentions(message),
+    const { entry } = appendBoardEntry(boardId, { sender, message, kind: "message" });
+
+    // Zero-RAM Dormant @mention Auto-Wake (coordinator posts only, guarded by overlap & concurrency).
+    const candidates = collectWakeCandidates(boardId);
+    const plan = evaluateBoardAutoWake(entry, candidates, countActiveAgents());
+    const byId = new Map(candidates.map((c) => [c.agentId.toLowerCase(), c]));
+    const autoWoken = [];
+    const autoBlocked = [];
+
+    for (const act of plan.actions) {
+      const cand = byId.get(act.agentId.toLowerCase());
+      if (!cand) continue;
+      if (act.type === "send_input") {
+        void handlePiSendInput({ agent_id: act.agentId, message, behavior: "prompt" }).catch(() => {});
+        autoWoken.push({ agent_id: act.agentId, mode: "rpc_prompt" });
+      } else if (act.type === "resume") {
+        const res = wakeDormantMemberFromBoard(boardId, cand, message);
+        if (res.ok) {
+          autoWoken.push({ agent_id: act.agentId, mode: "session_resume" });
+        } else {
+          autoBlocked.push({ agent_id: act.agentId, reason: res.error });
+          appendBoardEntry(boardId, {
+            sender: "system",
+            kind: "system",
+            message: `@coordinator Auto-wake blocked for @${act.agentId}: ${res.error}`,
+          });
+        }
+      } else if (act.type === "blocked") {
+        autoBlocked.push({ agent_id: act.agentId, reason: act.reason });
+        appendBoardEntry(boardId, {
+          sender: "system",
+          kind: "system",
+          message: `@coordinator Auto-wake skipped for @${act.agentId}: ${act.reason}`,
+        });
+      }
+    }
+
+    return {
+      isError: false,
+      data: {
+        board_id: boardId,
+        entry,
+        ...(autoWoken.length > 0 ? { auto_woken: autoWoken } : {}),
+        ...(autoBlocked.length > 0 ? { auto_wake_blocked: autoBlocked } : {}),
+      },
     };
-    // Lock-free atomic O(1) append (zero pre-read race).
-    appendFileSync(boardFile, `${JSON.stringify(entry)}\n`, "utf8");
-    return { isError: false, data: { board_id: boardId, entry } };
   }
 
   function handlePiBoardRead(rawArgs) {
@@ -2385,15 +2712,19 @@ function createMcpDispatcher(options = {}) {
     const workspaceName = firstCwd
       ? String(firstCwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || ""
       : "";
-    const activeBoardId = boards[0] ? boards[0].board_id : "";
+    const activeBoardId = boards[0] ? boards[0].board_id : deriveSwarmSlug(firstCwd, "");
+    const activePlan = readSwarmPlan(activeBoardId);
+    const activeMembers = readSwarmMembers(activeBoardId);
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
       active_board_id: activeBoardId,
       meta: {
-        title: swarmMeta.title || workspaceName || "Pi Swarm",
-        goal: swarmMeta.goal || "",
+        title: (activePlan && activePlan.goal && activePlan.goal.title) || swarmMeta.title || workspaceName || "Pi Swarm",
+        goal: (activePlan && activePlan.goal && activePlan.goal.line) || swarmMeta.goal || "",
       },
+      plan: activePlan || undefined,
+      members: activeMembers,
       kpis: {
         active: runningCount + idleCount,
         running: runningCount,
@@ -2426,6 +2757,10 @@ function createMcpDispatcher(options = {}) {
     }
     if (planChanged) {
       try {
+        const targetBoardId = (rawArgs && typeof rawArgs.board_id === "string" && rawArgs.board_id.trim())
+          || (listDiskBoards(fleetHome)[0] && listDiskBoards(fleetHome)[0].board_id)
+          || "default";
+        upsertSwarmPlan(targetBoardId, { title: swarmMeta.title, goal: swarmMeta.goal });
         mkdirSync(fleetHome, { recursive: true });
         writeFileSync(planFilePath, JSON.stringify({ title: swarmMeta.title, goal: swarmMeta.goal, updated_at: new Date().toISOString() }, null, 2), "utf8");
       } catch {
@@ -2542,10 +2877,18 @@ function createMcpDispatcher(options = {}) {
   }
 
   function handlePiUiBoardTail(rawArgs) {
-    const res = handlePiBoardRead(rawArgs);
-    if (res.isError) return res;
+    const checked = validateUiBoardTailArgs(rawArgs);
+    if (!checked.ok) return { isError: true, data: { error: checked.error } };
+    const { boardId, sinceOffset, limit, mention } = checked.spec;
+    const boardFile = getBoardFilePath(fleetHome, boardId);
+    const range = readBoardRange(boardFile, sinceOffset);
+    const filtered = filterBoardEntries(range.entries, {
+      limit,
+      mention,
+      maxLimit: MAX_UI_BOARD_READ_LIMIT,
+    });
     const allImgs = [];
-    for (const e of res.data.entries) {
+    for (const e of filtered.entries) {
       for (const p of extractImagePathsFromText(e.message, 4)) {
         if (allImgs.length < 4 && !allImgs.includes(p)) allImgs.push(p);
       }
@@ -2553,8 +2896,14 @@ function createMcpDispatcher(options = {}) {
     const artifacts = loadImageArtifacts(allImgs, 4);
     return {
       isError: false,
-      text: `${res.data.entries.length} board entry(ies)`,
-      structuredContent: { ...res.data, artifacts },
+      text: `${filtered.entries.length} board entry(ies)`,
+      structuredContent: {
+        board_id: boardId,
+        next_offset: range.nextOffset,
+        truncated: filtered.truncated,
+        entries: filtered.entries,
+        artifacts,
+      },
     };
   }
 

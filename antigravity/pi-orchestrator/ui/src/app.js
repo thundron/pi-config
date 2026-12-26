@@ -14,7 +14,7 @@ import {
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const APP_VERSION = "1.9.0";
+const APP_VERSION = "1.10.0";
 const app = new App({ name: "Pi Swarm Studio", version: APP_VERSION }, {});
 
 const state = {
@@ -45,6 +45,7 @@ const state = {
 	selectedBoardId: "",
 	boardOffset: 0,
 	boardEntries: [],
+	boardError: "",
 	boardSearch: "",
 	boardFrom: "",
 	boardTo: "",
@@ -762,6 +763,12 @@ function buildPostRowEl(e, globalIdx, agents) {
 	senderSpan.className = "post-sender";
 	senderSpan.textContent = `@${e.sender || "coordinator"}`;
 	who.appendChild(senderSpan);
+	if (e.kind && e.kind !== "message") {
+		const kBadge = document.createElement("span");
+		kBadge.className = `post-kind kind-${e.kind}`;
+		kBadge.textContent = e.kind.toUpperCase();
+		who.appendChild(kBadge);
+	}
 	if (e.mentions && e.mentions.length > 0) {
 		const arrow = document.createElement("span");
 		arrow.className = "post-arrow";
@@ -770,7 +777,8 @@ function buildPostRowEl(e, globalIdx, agents) {
 	}
 	const meta = document.createElement("span");
 	meta.className = "post-time";
-	meta.textContent = `#${globalIdx} · ${fmtClock(e.ts)}`;
+	const seqNum = typeof e.seq === "number" && e.seq > 0 ? e.seq : globalIdx;
+	meta.textContent = `#${seqNum} · ${fmtClock(e.ts)}`;
 	head.append(who, meta);
 
 	const content = document.createElement("div");
@@ -826,7 +834,7 @@ function renderBoardLens(forceRebuild = false) {
 		}
 	}
 
-	const filterKey = `${state.selectedBoardId}|${state.boardFrom}|${state.boardTo}|${state.boardSearch.trim().toLowerCase()}`;
+	const filterKey = `${state.selectedBoardId}|${state.boardError}|${state.boardFrom}|${state.boardTo}|${state.boardSearch.trim().toLowerCase()}`;
 	const feed = $("boardFeed");
 	if (feed) {
 		const q = state.boardSearch.trim().toLowerCase();
@@ -846,12 +854,20 @@ function renderBoardLens(forceRebuild = false) {
 			state.boardFilterKey = filterKey;
 			state.boardRenderedCount = entries.length;
 			feed.textContent = "";
+			if (state.boardError) {
+				const errBox = document.createElement("div");
+				errBox.className = "d-err-box";
+				errBox.textContent = `Board poll error: ${state.boardError}`;
+				feed.appendChild(errBox);
+			}
 			const filtered = entries.filter(matchesFilter);
 			if (filtered.length === 0) {
-				const empty = document.createElement("div");
-				empty.className = "empty-lens";
-				empty.textContent = state.selectedBoardId ? "No board messages match the current filters." : "No active swarm board yet.";
-				feed.appendChild(empty);
+				if (!state.boardError) {
+					const empty = document.createElement("div");
+					empty.className = "empty-lens";
+					empty.textContent = state.selectedBoardId ? "No board messages match the current filters." : "No active swarm board yet.";
+					feed.appendChild(empty);
+				}
 			} else {
 				for (const e of filtered) {
 					feed.appendChild(buildPostRowEl(e, entries.indexOf(e) + 1, agents));
@@ -1382,10 +1398,16 @@ async function runUiAction(args) {
 	try {
 		const res = await app.callServerTool({ name: "pi_ui_action", arguments: args });
 		if (res?.isError) {
-			showToast(res.structuredContent?.error || "Action failed", true);
+			const msg = res.structuredContent?.error || res.content?.[0]?.text || "Action failed";
+			showToast(msg, true);
 			return false;
 		}
-		showToast(`✓ ${args.action}`);
+		const woken = res?.structuredContent?.auto_woken;
+		if (Array.isArray(woken) && woken.length > 0) {
+			showToast(`✓ Posted · woke ${woken.map((w) => `@${w.agent_id}`).join(", ")}`);
+		} else {
+			showToast(`✓ ${args.action}`);
+		}
 		await pollSnapshot();
 		await pollBoard();
 		if (state.drawerAgentId) await refreshDrawerDetail(state.drawerTab === "diff");
@@ -1405,6 +1427,7 @@ function applySnapshot(snap) {
 		state.selectedBoardId = targetBoard;
 		state.boardOffset = 0;
 		state.boardEntries = [];
+		state.boardError = "";
 		state.boardRenderedCount = 0;
 		void pollBoard();
 	}
@@ -1423,21 +1446,41 @@ async function pollSnapshot() {
 	}
 }
 
+function getSafeUiBoardLimit() {
+	// Stay compatible with older live MCP servers (< 1.10.0) that cap pi_ui_board_tail at 100.
+	const sv = state.snapshot?.server_version || "";
+	const parts = sv.split(".").map((n) => Number(n));
+	if (parts.length >= 2 && (parts[0] > 1 || (parts[0] === 1 && parts[1] >= 10))) return 200;
+	return 100;
+}
+
 async function pollBoard() {
 	const reqBoard = state.selectedBoardId;
 	if (!reqBoard) return;
 	try {
 		const res = await app.callServerTool({
 			name: "pi_ui_board_tail",
-			arguments: { board_id: reqBoard, since_offset: state.boardOffset, limit: 200 },
+			arguments: { board_id: reqBoard, since_offset: state.boardOffset, limit: getSafeUiBoardLimit() },
 		});
 		if (state.selectedBoardId !== reqBoard) return;
+		if (res?.isError) {
+			const errMsg = res.structuredContent?.error || res.content?.[0]?.text || "pi_ui_board_tail returned an error";
+			if (state.boardError !== errMsg) {
+				state.boardError = errMsg;
+				if (state.lens === "board") renderBoardLens(true);
+			}
+			return;
+		}
 		const sc = res?.structuredContent;
 		if (!sc) return;
 		let hadNew = false;
+		if (state.boardError) {
+			state.boardError = "";
+			hadNew = true;
+		}
 		if (Array.isArray(sc.entries) && sc.entries.length > 0) {
 			state.boardEntries.push(...sc.entries);
-			if (state.boardEntries.length > 400) state.boardEntries = state.boardEntries.slice(-400);
+			if (state.boardEntries.length > 500) state.boardEntries = state.boardEntries.slice(-500);
 			if (state.replayLive) state.replayIndex = Math.max(0, state.boardEntries.length - 1);
 			hadNew = true;
 		}
@@ -1448,8 +1491,12 @@ async function pollBoard() {
 			if (state.lens === "timeline") renderTimelineLens(false);
 			if (state.lens === "board") renderBoardLens(false);
 		}
-	} catch {
-		/* silent retry */
+	} catch (err) {
+		const errMsg = err?.message || "Failed to poll board";
+		if (state.boardError !== errMsg) {
+			state.boardError = errMsg;
+			if (state.lens === "board") renderBoardLens(true);
+		}
 	}
 }
 

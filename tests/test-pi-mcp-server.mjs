@@ -13,7 +13,8 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -235,7 +236,8 @@ try {
 	const pAll = await callTool("pi_board_post", { board_id: "wave-e2e", sender: "coordinator", message: "@all sync" });
 	assert.equal(pAll.isError, false);
 	const rBefore = await callTool("pi_board_read", { board_id: "wave-e2e", mention: "w1" });
-	assert.equal(rBefore.data.entries.length, 1); // @all matched w1!
+	assert.equal(rBefore.data.entries.some((e) => e.message === "@all sync"), true); // @all matched w1!
+	assert.equal(rBefore.data.entries.some((e) => e.kind === "brief"), true); // auto-brief posted for w1!
 	const cursor = rBefore.data.next_offset;
 
 	// Schedule worker posting @coordinator after 80ms while pi_wait is waiting
@@ -515,7 +517,109 @@ try {
 	assert.equal(wsJson.settled[0].agent_id, "rw1");
 	assert.equal(wsJson.settled[0].status, "done");
 
-	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch reactive wakeup passed");
+	// 11. Unified Workspace Swarm Store + Auto-Brief/Auto-Result + UI limit=200 + Zero-RAM Dormant @mention Wakeup
+	const swarmScratch = join(scratch, "MyWorkspace");
+	mkdirSync(swarmScratch, { recursive: true });
+	const swarmFleet = join(scratch, "swarm-fleet");
+	const spawnedArgsLog = [];
+	const swarmDispatcher = createMcpDispatcher({
+		fleetHome: swarmFleet,
+		spawnChildFn: (cliArgs, opts) => {
+			spawnedArgsLog.push({ cliArgs, env: opts.env });
+			const child = new EventEmitter();
+			child.stdout = new PassThrough();
+			child.stderr = new PassThrough();
+			child.kill = () => true;
+			child.pid = 77777;
+			const idIdx = cliArgs.indexOf("--id");
+			const aid = idIdx >= 0 ? cliArgs[idIdx + 1] : "w";
+			const sessIdx = cliArgs.indexOf("--session");
+			const sFile = sessIdx >= 0 ? cliArgs[sessIdx + 1] : undefined;
+			setImmediate(() => {
+				child.stdout.write(`${JSON.stringify({ type: "result", status: "done", turns: 2, tool_calls: 3, cost_usd: 0.02, session_file: sFile, result: `${aid} finished cleanly` })}\n`);
+				child.stdout.end();
+				child.emit("close", 0);
+			});
+			return child;
+		},
+	});
+
+	const callSwarmTool = async (name, args) => {
+		const resp = await swarmDispatcher.handleJsonRpcMessage({
+			id: Math.floor(Math.random() * 100000),
+			isNotification: false,
+			method: "tools/call",
+			params: { name, arguments: args },
+		});
+		const txt = resp.result.content[0].text;
+		let parsed;
+		try { parsed = JSON.parse(txt); } catch { parsed = txt; }
+		return {
+			isError: Boolean(resp.result.isError),
+			data: parsed,
+			structuredContent: resp.result.structuredContent,
+		};
+	};
+
+	// 11a. Spawning without board_id auto-derives workspace slug ("myworkspace"), writes swarm/members/plan, and auto-posts kind="brief" + kind="result"
+	const spAuto = await callSwarmTool("pi_spawn", {
+		id: "dormant-w1",
+		role: "worker",
+		cwd: swarmScratch,
+		thread: "wave-a",
+		allow_write: ["src/a.ts"],
+		instruction: "Fix parser edge case\nDetails here.",
+	});
+	assert.equal(spAuto.isError, false);
+	assert.equal(spAuto.data.board_id, "myworkspace");
+	await callSwarmTool("pi_wait", { agent_ids: ["dormant-w1"], mode: "all", timeout_ms: 5000 });
+
+	// Verify swarm.json, members.json, plan.json exist
+	assert.equal(existsSync(join(swarmFleet, "swarms", "myworkspace", "swarm.json")), true);
+	assert.equal(existsSync(join(swarmFleet, "swarms", "myworkspace", "members.json")), true);
+	const planDoc = JSON.parse(readFileSync(join(swarmFleet, "swarms", "myworkspace", "plan.json"), "utf8"));
+	assert.equal(planDoc.tasks["dormant-w1"], "Fix parser edge case");
+	assert.equal(planDoc.threads[0].title, "wave-a");
+
+	// Verify PI_BOARD_START_OFFSET was positioned AFTER the auto-posted brief (zero duplicate token read!)
+	assert.ok(Number(spawnedArgsLog[0].env.PI_BOARD_START_OFFSET) > 0);
+
+	// 11b. pi_ui_board_tail succeeds with limit=200 (previously rejected at 100!) and returns seq + brief + result
+	const uiTail = await callSwarmTool("pi_ui_board_tail", {
+		board_id: "myworkspace",
+		since_offset: 0,
+		limit: 200,
+	});
+	assert.equal(uiTail.isError, false);
+	assert.equal(uiTail.structuredContent.entries.length, 2);
+	assert.equal(uiTail.structuredContent.entries[0].seq, 1);
+	assert.equal(uiTail.structuredContent.entries[0].kind, "brief");
+	assert.equal(uiTail.structuredContent.entries[1].seq, 2);
+	assert.equal(uiTail.structuredContent.entries[1].kind, "result");
+
+	// 11c. Worker-to-worker post must NOT auto-wake dormant-w1 (prevents ping-pong loops)
+	const peerPost = await callSwarmTool("pi_board_post", {
+		board_id: "myworkspace",
+		sender: "other-worker",
+		message: "@dormant-w1 hey check this",
+	});
+	assert.equal(peerPost.isError, false);
+	assert.equal(peerPost.data.auto_woken, undefined);
+	assert.equal(spawnedArgsLog.length, 1);
+
+	// 11d. Coordinator post mentioning @dormant-w1 auto-wakes its persisted --session!
+	const wakePost = await callSwarmTool("pi_board_post", {
+		board_id: "myworkspace",
+		sender: "coordinator",
+		message: "@dormant-w1 also handle empty input",
+	});
+	assert.equal(wakePost.isError, false);
+	assert.deepEqual(wakePost.data.auto_woken, [{ agent_id: "dormant-w1", mode: "session_resume" }]);
+	assert.equal(spawnedArgsLog.length, 2);
+	assert.ok(spawnedArgsLog[1].cliArgs.includes("--session"));
+	await callSwarmTool("pi_wait", { agent_ids: ["dormant-w1"], mode: "all", timeout_ms: 5000 });
+
+	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");
 } finally {
-	rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore Windows handle release lag */ }
 }

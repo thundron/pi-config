@@ -502,4 +502,100 @@ assert.equal(p.extractTaskTitle("<context_pack>only</context_pack>\n#\n- ", 123)
 assert.equal(p.extractTaskTitle("<context_pack>ctx</context_pack>\n\n###   \n- Fix #31 tonemap pass\nmore", "fb"), "Fix #31 tonemap pass");
 assert.equal(p.extractTaskTitle(`## ${"a".repeat(120)}`, "fb"), `${"a".repeat(95)}…`);
 
+// ── 12. deriveSwarmSlug, validateUiBoardTailArgs, parseBoardBuffer seq/kind, filter maxLimit ──
+assert.equal(p.deriveSwarmSlug("/repo/Victory", "my-board"), "my-board");
+assert.equal(p.deriveSwarmSlug("/repo/Victory", "../bad"), "victory");
+assert.equal(p.deriveSwarmSlug("C:\\Users\\thund\\development\\Victory\\", ""), "victory");
+assert.equal(p.deriveSwarmSlug("///", ""), "default");
+assert.equal(p.deriveSwarmSlug("   ", null), "default");
+assert.equal(p.deriveSwarmSlug(null, ""), "default");
+assert.equal(p.deriveSwarmSlug("/tmp/!!!", undefined), "default");
+
+assert.equal(p.validateUiBoardTailArgs(null).ok, false);
+assert.equal(p.validateUiBoardTailArgs({ board_id: "../bad" }).ok, false);
+assert.equal(p.validateUiBoardTailArgs({ board_id: "b1", since_offset: -1 }).ok, false);
+assert.equal(p.validateUiBoardTailArgs({ board_id: "b1", limit: p.MAX_UI_BOARD_READ_LIMIT + 1 }).ok, false);
+assert.equal(p.validateUiBoardTailArgs({ board_id: "b1", mention: "../bad" }).ok, false);
+assert.deepEqual(p.validateUiBoardTailArgs({ board_id: "b1" }), {
+	ok: true,
+	spec: { boardId: "b1", sinceOffset: 0, limit: p.DEFAULT_UI_BOARD_READ_LIMIT, mention: undefined },
+});
+assert.deepEqual(
+	p.validateUiBoardTailArgs({ board_id: "b1", since_offset: 64, limit: 250, mention: "w1" }),
+	{ ok: true, spec: { boardId: "b1", sinceOffset: 64, limit: 250, mention: "w1" } },
+);
+
+const richBoard = p.parseBoardBuffer(
+	Buffer.from(
+		`${JSON.stringify({ id: "e1", seq: 7, kind: "brief", ts: "2026-01-01T00:00:00Z", sender: "coordinator", message: "@w1 do it" })}\n` +
+		`${JSON.stringify({ id: "e2", seq: 0, kind: "unknown_kind", ts: "2026-01-01T00:00:01Z", sender: "w1", message: "ok" })}\n`,
+	),
+	0,
+	false,
+);
+assert.equal(richBoard.entries[0].seq, 7);
+assert.equal(richBoard.entries[0].kind, "brief");
+assert.equal(richBoard.entries[1].seq, undefined);
+assert.equal(richBoard.entries[1].kind, "message");
+
+const manyEntries = Array.from({ length: 150 }, (_, i) => ({ id: `m${i}`, mentions: [] }));
+assert.equal(p.filterBoardEntries(manyEntries, { limit: 200 }).entries.length, p.MAX_BOARD_READ_LIMIT);
+assert.equal(p.filterBoardEntries(manyEntries, { limit: 200, maxLimit: p.MAX_UI_BOARD_READ_LIMIT }).entries.length, 150);
+assert.equal(p.filterBoardEntries(manyEntries, { limit: 120, maxLimit: 0 }).entries.length, p.MAX_BOARD_READ_LIMIT);
+
+// ── 13. evaluateBoardAutoWake (Zero-RAM Dormant @mention Auto-Wake) ──────────
+assert.deepEqual(p.evaluateBoardAutoWake(null, [], 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: 42 }, [], 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: "w1", mentions: ["w2"] }, [{ agentId: "w2", status: "done", sessionFile: "/s" }], 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: "coordinator", kind: "brief", mentions: ["w2"] }, [{ agentId: "w2", status: "done", sessionFile: "/s" }], 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: "coordinator", kind: "message", mentions: "nope" }, [], 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: "coordinator", kind: "message", mentions: [] }, "nope", 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: "coordinator", kind: "message", mentions: [] }, [], 0), { actions: [] });
+assert.deepEqual(p.evaluateBoardAutoWake({ sender: "coordinator", mentions: [] }, [], 0), { actions: [] });
+
+const wakeCandidates = [
+	null,
+	{ agentId: 123 },
+	{ agentId: "" },
+	{ agentId: "w-run", status: "running", sessionFile: "/s1" },
+	{ agentId: "w-rpc-idle", status: "idle", persistent: true, sessionFile: "/s2" },
+	{ agentId: "w-idle-nonrpc", status: "idle", persistent: false, sessionFile: "/s3" },
+	{ agentId: "w-aborted", status: "aborted", sessionFile: "/s4" },
+	{ agentId: "w-nosess", status: "done", sessionFile: "   " },
+	{ agentId: "w-nosess-type", status: "done", sessionFile: null },
+	{ agentId: "w-dormant-1", status: "done", sessionFile: "/s5" },
+	{ agentId: "w-dormant-2", status: "error", sessionFile: "/s6" },
+];
+assert.deepEqual(
+	p.evaluateBoardAutoWake(
+		{
+			sender: "coordinator",
+			kind: "message",
+			mentions: [
+				123,
+				"all",
+				"coordinator",
+				"unknown",
+				"w-run",
+				"w-rpc-idle",
+				"w-idle-nonrpc",
+				"w-aborted",
+				"w-nosess",
+				"w-nosess-type",
+				"w-dormant-1",
+				"w-dormant-2",
+			],
+		},
+		wakeCandidates,
+		p.MAX_CONCURRENT_AGENTS - 1,
+	),
+	{
+		actions: [
+			{ type: "send_input", agentId: "w-rpc-idle" },
+			{ type: "resume", agentId: "w-dormant-1" },
+			{ type: "blocked", agentId: "w-dormant-2", reason: "concurrency_limit" },
+		],
+	},
+);
+
 console.log("✓ pi-mcp-policy MC/DC vectors passed");

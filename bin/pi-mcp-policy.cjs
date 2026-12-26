@@ -48,6 +48,10 @@ const MAX_JSONRPC_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_BOARD_MESSAGE_BYTES = 8_192;
 const MAX_BOARD_READ_LIMIT = 100;
 const DEFAULT_BOARD_READ_LIMIT = 40;
+const MAX_UI_BOARD_READ_LIMIT = 500;
+const DEFAULT_UI_BOARD_READ_LIMIT = 200;
+const VALID_BOARD_KINDS = new Set(["brief", "message", "result", "steer", "system"]);
+const AUTO_WAKE_ELIGIBLE_STATUSES = new Set(["done", "error", "timeout", "verify_failed"]);
 const BINARY_NUL_PROBE_BYTES = 8_192;
 
 const VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -675,6 +679,89 @@ function validateBoardReadArgs(rawArgs) {
   };
 }
 
+function deriveSwarmSlug(cwd, explicitBoardId) {
+  if (typeof explicitBoardId === "string" && explicitBoardId.trim()) {
+    const checked = validateSafeIdentifier(explicitBoardId, "board_id");
+    if (checked.ok) return checked.value;
+  }
+  if (typeof cwd === "string" && cwd.trim()) {
+    const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+    const base = path.basename(trimmed).toLowerCase();
+    const slug = base.replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 64);
+    if (slug.length > 0) return slug;
+  }
+  return "default";
+}
+
+function validateUiBoardTailArgs(rawArgs) {
+  if (!isPlainObject(rawArgs)) {
+    return { ok: false, error: "arguments must be a JSON object" };
+  }
+  const boardCheck = validateSafeIdentifier(rawArgs.board_id, "board_id");
+  if (!boardCheck.ok) return boardCheck;
+
+  const offsetCheck = parseOptionalBoundedInt(rawArgs.since_offset, 0, Number.MAX_SAFE_INTEGER, "since_offset");
+  if (!offsetCheck.ok) return offsetCheck;
+
+  const limitCheck = parseOptionalBoundedInt(rawArgs.limit, 1, MAX_UI_BOARD_READ_LIMIT, "limit");
+  if (!limitCheck.ok) return limitCheck;
+
+  let mention;
+  if (rawArgs.mention !== undefined) {
+    const mentionCheck = validateSafeIdentifier(rawArgs.mention, "mention");
+    if (!mentionCheck.ok) return mentionCheck;
+    mention = mentionCheck.value;
+  }
+
+  return {
+    ok: true,
+    spec: {
+      boardId: boardCheck.value,
+      sinceOffset: offsetCheck.value === undefined ? 0 : offsetCheck.value,
+      limit: limitCheck.value === undefined ? DEFAULT_UI_BOARD_READ_LIMIT : limitCheck.value,
+      mention,
+    },
+  };
+}
+
+function evaluateBoardAutoWake(post, candidates, activeCount) {
+  if (!isPlainObject(post) || typeof post.sender !== "string") return { actions: [] };
+  if (post.sender.trim().toLowerCase() !== "coordinator") return { actions: [] };
+  if (post.kind && post.kind !== "message") return { actions: [] };
+  if (!Array.isArray(post.mentions) || !Array.isArray(candidates)) return { actions: [] };
+
+  const byId = new Map();
+  for (const c of candidates) {
+    if (isPlainObject(c) && typeof c.agentId === "string" && c.agentId.length > 0) {
+      byId.set(c.agentId.toLowerCase(), c);
+    }
+  }
+
+  const actions = [];
+  let plannedResumes = 0;
+  for (const rawMention of post.mentions) {
+    if (typeof rawMention !== "string") continue;
+    const key = rawMention.toLowerCase();
+    if (key === "all" || key === "coordinator") continue;
+    const member = byId.get(key);
+    if (!member) continue;
+    if (member.status === "running") continue;
+    if (member.status === "idle" && member.persistent) {
+      actions.push({ type: "send_input", agentId: member.agentId });
+      continue;
+    }
+    if (!AUTO_WAKE_ELIGIBLE_STATUSES.has(member.status)) continue;
+    if (typeof member.sessionFile !== "string" || !member.sessionFile.trim()) continue;
+    if (activeCount + plannedResumes >= MAX_CONCURRENT_AGENTS) {
+      actions.push({ type: "blocked", agentId: member.agentId, reason: "concurrency_limit" });
+      continue;
+    }
+    plannedResumes += 1;
+    actions.push({ type: "resume", agentId: member.agentId });
+  }
+  return { actions };
+}
+
 function extractBoardMentions(text) {
   const seen = new Set();
   const out = [];
@@ -732,11 +819,15 @@ function parseBoardBuffer(buf, startOffset, droppedPartialHead) {
       continue;
     }
     const id = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : `off-${entryOffset}`;
+    const seq = Number.isInteger(parsed.seq) && parsed.seq > 0 ? parsed.seq : undefined;
+    const kind = typeof parsed.kind === "string" && VALID_BOARD_KINDS.has(parsed.kind) ? parsed.kind : "message";
     const mentions = Array.isArray(parsed.mentions)
       ? parsed.mentions.filter((m) => typeof m === "string").map((m) => m.toLowerCase())
       : extractBoardMentions(parsed.message);
     entries.push({
       id,
+      ...(seq !== undefined ? { seq } : {}),
+      kind,
       offset: entryOffset,
       ts: parsed.ts,
       sender: parsed.sender,
@@ -749,8 +840,11 @@ function parseBoardBuffer(buf, startOffset, droppedPartialHead) {
 }
 
 function filterBoardEntries(entries, opts) {
+  const cap = opts && Number.isInteger(opts.maxLimit) && opts.maxLimit >= 1
+    ? opts.maxLimit
+    : MAX_BOARD_READ_LIMIT;
   const limit = opts && Number.isInteger(opts.limit) && opts.limit >= 1
-    ? Math.min(opts.limit, MAX_BOARD_READ_LIMIT)
+    ? Math.min(opts.limit, cap)
     : DEFAULT_BOARD_READ_LIMIT;
   const mention = opts && typeof opts.mention === "string" ? opts.mention.trim().toLowerCase() : "";
 
@@ -945,6 +1039,10 @@ module.exports = {
   MAX_BOARD_MESSAGE_BYTES,
   MAX_BOARD_READ_LIMIT,
   DEFAULT_BOARD_READ_LIMIT,
+  MAX_UI_BOARD_READ_LIMIT,
+  DEFAULT_UI_BOARD_READ_LIMIT,
+  VALID_BOARD_KINDS,
+  AUTO_WAKE_ELIGIBLE_STATUSES,
   BINARY_NUL_PROBE_BYTES,
   negotiateProtocolVersion,
   evaluateAntigravityPreToolUse,
@@ -963,6 +1061,9 @@ module.exports = {
   validatePiWaitArgs,
   validateBoardPostArgs,
   validateBoardReadArgs,
+  deriveSwarmSlug,
+  validateUiBoardTailArgs,
+  evaluateBoardAutoWake,
   extractBoardMentions,
   parseBoardBuffer,
   filterBoardEntries,
