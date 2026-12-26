@@ -624,7 +624,8 @@ function parseSubagentCliArgs(args) {
   if (cmd === "run") return parseRunSubcommand(args.slice(1));
   if (cmd === "route") return parseRouteSubcommand(args.slice(1));
   if (cmd === "calibrate") return parseCalibrateSubcommand(args.slice(1));
-  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, or --help.` };
+  if (cmd === "mcp") return { action: "mcp" };
+  return { action: "error", message: `Unknown subagent command "${cmd}". Expected: run, route, calibrate, models, mcp, or --help.` };
 }
 
 function resolveSubagentCliModelAndThinking(input) {
@@ -675,8 +676,15 @@ function buildCliSubagentChildArgv(input) {
     "--no-context-files",
     "--no-extensions",
     "--extension", input.guardianPath,
-    "--no-mcp",
   ];
+  if (Array.isArray(input.extraExtensions)) {
+    for (const ext of input.extraExtensions) {
+      if (typeof ext === "string" && ext.length > 0) {
+        argv.push("--extension", ext);
+      }
+    }
+  }
+  argv.push("--no-mcp");
   if (input.provider) argv.push("--provider", input.provider);
   argv.push("--model", input.model);
   if (input.thinking) argv.push("--thinking", input.thinking);

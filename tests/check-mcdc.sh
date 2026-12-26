@@ -32,11 +32,17 @@ dispatch_slice() {
     session-archive)
       run_slice "session-archive" "agent/extensions/lib/session-archive.ts" "tests/test-mcdc-session-archive.mjs"
       ;;
+    board-store)
+      run_slice "board-store" "agent/extensions/lib/board-store.ts" "tests/test-mcdc-board-store.mjs"
+      ;;
     pi-wrapper-policy)
       run_slice "pi-wrapper-policy" "bin/pi-wrapper-policy.cjs" "tests/test-mcdc-pi-wrapper-policy.mjs"
       ;;
     pi-subagent-policy)
       run_slice "pi-subagent-policy" "bin/pi-subagent-policy.cjs" "tests/test-mcdc-pi-subagent-policy.mjs"
+      ;;
+    pi-mcp-policy)
+      run_slice "pi-mcp-policy" "bin/pi-mcp-policy.cjs" "tests/test-mcdc-pi-mcp-policy.mjs"
       ;;
     pi-router-policy)
       run_slice "pi-router-policy" "bin/pi-router-policy.cjs" "tests/test-mcdc-pi-router-policy.mjs"
@@ -45,13 +51,15 @@ dispatch_slice() {
       dispatch_slice multi-agent-mode
       dispatch_slice subagent-safety
       dispatch_slice session-archive
+      dispatch_slice board-store
       dispatch_slice pi-wrapper-policy
       dispatch_slice pi-subagent-policy
+      dispatch_slice pi-mcp-policy
       dispatch_slice pi-router-policy
       ;;
     *)
       echo "Unknown MC/DC slice: $1" >&2
-      echo "Valid slices: all, multi-agent-mode, subagent-safety, session-archive, pi-wrapper-policy, pi-subagent-policy, pi-router-policy" >&2
+      echo "Valid slices: all, multi-agent-mode, subagent-safety, session-archive, board-store, pi-wrapper-policy, pi-subagent-policy, pi-mcp-policy, pi-router-policy" >&2
       exit 2
       ;;
   esac

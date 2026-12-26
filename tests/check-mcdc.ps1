@@ -12,8 +12,10 @@ $sliceMap = [ordered]@{
     "multi-agent-mode"   = @("agent/extensions/lib/multi-agent-mode.ts", "tests/test-mcdc-multi-agent-mode.mjs")
     "subagent-safety"    = @("agent/extensions/lib/subagent-safety.ts", "tests/test-mcdc-subagent-safety.mjs")
     "session-archive"    = @("agent/extensions/lib/session-archive.ts", "tests/test-mcdc-session-archive.mjs")
+    "board-store"        = @("agent/extensions/lib/board-store.ts", "tests/test-mcdc-board-store.mjs")
     "pi-wrapper-policy"  = @("bin/pi-wrapper-policy.cjs", "tests/test-mcdc-pi-wrapper-policy.mjs")
     "pi-subagent-policy" = @("bin/pi-subagent-policy.cjs", "tests/test-mcdc-pi-subagent-policy.mjs")
+    "pi-mcp-policy"      = @("bin/pi-mcp-policy.cjs", "tests/test-mcdc-pi-mcp-policy.mjs")
     "pi-router-policy"   = @("bin/pi-router-policy.cjs", "tests/test-mcdc-pi-router-policy.mjs")
 }
 

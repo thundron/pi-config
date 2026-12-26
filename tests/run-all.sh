@@ -53,6 +53,9 @@ run_quick_suite() {
   run_step "pi wrapper policy MC/DC"     "$JS_RUNTIME" tests/test-mcdc-pi-wrapper-policy.mjs
   run_step "pi wrapper"                  "$JS_RUNTIME" tests/test-pi-wrapper.mjs
   run_step "pi subagent policy MC/DC"    "$JS_RUNTIME" tests/test-mcdc-pi-subagent-policy.mjs
+  run_step "pi mcp policy MC/DC"         "$JS_RUNTIME" tests/test-mcdc-pi-mcp-policy.mjs
+  run_step "board store MC/DC"           "$JS_RUNTIME" tests/test-mcdc-board-store.mjs
+  run_step "pi mcp server e2e"           "$JS_RUNTIME" tests/test-pi-mcp-server.mjs
   run_step "pi router policy MC/DC"      "$JS_RUNTIME" tests/test-mcdc-pi-router-policy.mjs
   run_step "pi router runtime"           "$JS_RUNTIME" tests/test-pi-router.mjs
   run_step "subagent auto router"        "$JS_RUNTIME" --experimental-strip-types tests/test-subagent-router.mjs

@@ -524,4 +524,46 @@ assert.equal(
 	"stalled",
 );
 
+// ── 10. mcp subcommand + buildCliSubagentChildArgv extraExtensions ───────────
+assert.deepEqual(p.parseSubagentCliArgs(["mcp"]), { action: "mcp" });
+assert.deepEqual(
+	p.buildCliSubagentChildArgv({
+		guardianPath: "/ext/guardian.ts",
+		extraExtensions: [],
+		model: "gpt-6.2-sol",
+		instruction: "do work",
+	}),
+	[
+		"-p",
+		"--mode", "json",
+		"--no-session",
+		"--no-context-files",
+		"--no-extensions",
+		"--extension", "/ext/guardian.ts",
+		"--no-mcp",
+		"--model", "gpt-6.2-sol",
+		"--", "do work",
+	],
+);
+assert.deepEqual(
+	p.buildCliSubagentChildArgv({
+		guardianPath: "/ext/guardian.ts",
+		extraExtensions: ["/ext/board.ts", "", 42],
+		model: "gpt-6.2-sol",
+		instruction: "do work",
+	}),
+	[
+		"-p",
+		"--mode", "json",
+		"--no-session",
+		"--no-context-files",
+		"--no-extensions",
+		"--extension", "/ext/guardian.ts",
+		"--extension", "/ext/board.ts",
+		"--no-mcp",
+		"--model", "gpt-6.2-sol",
+		"--", "do work",
+	],
+);
+
 console.log("✓ pi-subagent-policy MC/DC vectors passed");

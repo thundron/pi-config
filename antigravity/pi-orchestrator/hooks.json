@@ -1,0 +1,16 @@
+{
+  "enforce-pi-subagent": {
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent|swarm|run_workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/enforce-pi-subagent.cjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

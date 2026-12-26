@@ -115,6 +115,8 @@ $links = @(
     @("$BinDir\pi-wrapper-policy.cjs", "bin/pi-wrapper-policy.cjs"),
     @("$BinDir\pi-subagent.cjs", "bin/pi-subagent.cjs"),
     @("$BinDir\pi-subagent-policy.cjs", "bin/pi-subagent-policy.cjs"),
+    @("$BinDir\pi-mcp.cjs", "bin/pi-mcp.cjs"),
+    @("$BinDir\pi-mcp-policy.cjs", "bin/pi-mcp-policy.cjs"),
     @("$BinDir\pi-router.cjs", "bin/pi-router.cjs"),
     @("$BinDir\pi-router-policy.cjs", "bin/pi-router-policy.cjs"),
     @("$BinDir\pi-router-features.cjs", "bin/pi-router-features.cjs"),
@@ -128,6 +130,8 @@ $links = @(
     @("$PiHome\benchmarks\routing\tasks.mjs", "benchmarks/routing/tasks.mjs"),
     @("$PiHome\benchmarks\routing\verify.mjs", "benchmarks/routing/verify.mjs"),
     @("$PiHome\extensions\guardian.ts", "agent/extensions/guardian.ts"),
+    @("$PiHome\extensions\board.ts", "agent/extensions/board.ts"),
+    @("$PiHome\extensions\lib\board-store.ts", "agent/extensions/lib/board-store.ts"),
     @("$PiHome\extensions\goal-mode.ts", "agent/extensions/goal-mode.ts"),
     @("$PiHome\extensions\lib\goal-stalls.ts", "agent/extensions/lib/goal-stalls.ts"),
     @("$PiHome\extensions\lib\goal-worker-usage.ts", "agent/extensions/lib/goal-worker-usage.ts"),
@@ -197,6 +201,23 @@ foreach ($rel in $retired) {
     Write-Host "  retired:  $live -> $backup"
 }
 foreach ($pair in $links) { Install-LinkedFile $pair[0] $pair[1] }
+
+$AgyConfigDir = Join-Path $HOME ".gemini\config"
+if (Test-Path -LiteralPath $AgyConfigDir) {
+    $AgyPluginDir = Join-Path $AgyConfigDir "plugins\pi-orchestrator"
+    Write-Host "`n[antigravity plugin]"
+    $agyLinks = @(
+        @("$AgyPluginDir\plugin.json", "antigravity/pi-orchestrator/plugin.json"),
+        @("$AgyPluginDir\mcp_config.json", "antigravity/pi-orchestrator/mcp_config.json"),
+        @("$AgyPluginDir\hooks.json", "antigravity/pi-orchestrator/hooks.json"),
+        @("$AgyPluginDir\server.cjs", "antigravity/pi-orchestrator/server.cjs"),
+        @("$AgyPluginDir\hooks\enforce-pi-subagent.cjs", "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs"),
+        @("$AgyPluginDir\rules\AGENTS.md", "antigravity/pi-orchestrator/rules/AGENTS.md"),
+        @("$AgyPluginDir\skills\pi-swarm\SKILL.md", "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md")
+    )
+    foreach ($pair in $agyLinks) { Install-LinkedFile $pair[0] $pair[1] }
+}
+
 Write-Host "`n[copies - pi rewrites these]"
 Install-SettingsCopy "$PiHome\settings.json" "agent/settings.json"
 

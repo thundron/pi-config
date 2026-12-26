@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pi": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server.cjs"]
+    }
+  }
+}

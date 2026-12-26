@@ -368,9 +368,13 @@ async function runSingleChildInvocation({
   fleetHome,
 }) {
   mkdirSync(agentDirOut, { recursive: true });
+  const boardFile = (process.env.PI_BOARD_FILE || "").trim();
+  const boardExtPath = join(dirname(guardianPath), "board.ts");
+  const extraExtensions = boardFile && existsSync(boardExtPath) ? [boardExtPath] : undefined;
   const childArgv = buildCliSubagentChildArgv({
     instruction,
     guardianPath,
+    extraExtensions,
     model: resolvedModel.model,
     provider: resolvedModel.provider,
     thinking: resolvedModel.thinking,
@@ -431,6 +435,7 @@ async function runSingleChildInvocation({
       ...(noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
       ...(maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(maxTurns) } : {}),
       ...(normalizedAllowWrite ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(normalizedAllowWrite) } : {}),
+      ...(boardFile ? { PI_BOARD_FILE: boardFile, PI_BOARD_AGENT_ID: process.env.PI_BOARD_AGENT_ID || agentId } : {}),
       PI_FLEET_RUN_ID: runId,
       PI_FLEET_AGENT_ID: agentId,
       PI_FLEET_STATE_DIR: runDir,
@@ -1663,6 +1668,10 @@ async function runSubagentCli(args) {
   }
   if (parsed.action === "calibrate") {
     return executeSubagentCalibrate(parsed, agentDir);
+  }
+  if (parsed.action === "mcp") {
+    const { runMcpServer } = require("./pi-mcp.cjs");
+    return runMcpServer();
   }
 
   return executeSubagentRun(parsed, agentDir, routing);

@@ -172,6 +172,8 @@ link "$HOME/.local/bin/pi-wrapper.cjs"                    "bin/pi-wrapper.cjs"
 link "$HOME/.local/bin/pi-wrapper-policy.cjs"             "bin/pi-wrapper-policy.cjs"
 link "$HOME/.local/bin/pi-subagent.cjs"                   "bin/pi-subagent.cjs"
 link "$HOME/.local/bin/pi-subagent-policy.cjs"            "bin/pi-subagent-policy.cjs"
+link "$HOME/.local/bin/pi-mcp.cjs"                        "bin/pi-mcp.cjs"
+link "$HOME/.local/bin/pi-mcp-policy.cjs"                 "bin/pi-mcp-policy.cjs"
 link "$HOME/.local/bin/pi-router.cjs"                     "bin/pi-router.cjs"
 link "$HOME/.local/bin/pi-router-policy.cjs"              "bin/pi-router-policy.cjs"
 link "$HOME/.local/bin/pi-router-features.cjs"            "bin/pi-router-features.cjs"
@@ -185,6 +187,8 @@ link "$HOME/.pi/agent/router-config.json"                 "agent/router-config.j
 link "$HOME/.pi/agent/benchmarks/routing/tasks.mjs"       "benchmarks/routing/tasks.mjs"
 link "$HOME/.pi/agent/benchmarks/routing/verify.mjs"      "benchmarks/routing/verify.mjs"
 link "$HOME/.pi/agent/extensions/guardian.ts"            "agent/extensions/guardian.ts"
+link "$HOME/.pi/agent/extensions/board.ts"               "agent/extensions/board.ts"
+link "$HOME/.pi/agent/extensions/lib/board-store.ts"     "agent/extensions/lib/board-store.ts"
 link "$HOME/.pi/agent/extensions/goal-mode.ts"            "agent/extensions/goal-mode.ts"
 link "$HOME/.pi/agent/extensions/lib/goal-stalls.ts"      "agent/extensions/lib/goal-stalls.ts"
 link "$HOME/.pi/agent/extensions/lib/goal-worker-usage.ts" "agent/extensions/lib/goal-worker-usage.ts"
@@ -246,6 +250,18 @@ link "$HOME/.pi/agent/roles/awaiter.json"                 "agent/roles/awaiter.j
 link "$HOME/.pi/agent/roles/explorer.json"                "agent/roles/explorer.json"
 link "$HOME/.pi/agent/roles/worker.json"                  "agent/roles/worker.json"
 link "$HOME/.pi/agent/execpolicy.example.json"            "agent/execpolicy.example.json"
+
+if [ -d "$HOME/.gemini/config" ]; then
+  printf '\n[antigravity plugin]\n'
+  agy_dir="$HOME/.gemini/config/plugins/pi-orchestrator"
+  link "$agy_dir/plugin.json"                              "antigravity/pi-orchestrator/plugin.json"
+  link "$agy_dir/mcp_config.json"                          "antigravity/pi-orchestrator/mcp_config.json"
+  link "$agy_dir/hooks.json"                               "antigravity/pi-orchestrator/hooks.json"
+  link "$agy_dir/server.cjs"                               "antigravity/pi-orchestrator/server.cjs"
+  link "$agy_dir/hooks/enforce-pi-subagent.cjs"            "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs"
+  link "$agy_dir/rules/AGENTS.md"                          "antigravity/pi-orchestrator/rules/AGENTS.md"
+  link "$agy_dir/skills/pi-swarm/SKILL.md"                 "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md"
+fi
 
 printf '\n[copies — pi rewrites these]\n'
 copy_synced "$HOME/.pi/agent/settings.json"               "agent/settings.json"

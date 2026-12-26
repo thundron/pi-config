@@ -60,6 +60,7 @@ import {
 	makeClockTurnEndDraft,
 	shouldAppendTurnEndClock,
 } from "./lib/clock-line.ts";
+import { mergeBoardTools } from "./lib/board-store.ts";
 import { isWritePathAllowed, resolveRoleTools } from "./lib/subagent-safety.ts";
 
 function gitExecAsync(args: string[], cwd: string, timeout: number): Promise<string> {
@@ -650,10 +651,11 @@ export default function guardian(pi: ExtensionAPI): void {
 	// ─── 1 + 2: identity + agent-role context injection ───────────────────
 
 	pi.on("session_start", async (_event, ctx) => {
-		if (roleTools) {
+		const activeTools = mergeBoardTools(roleTools, Boolean(process.env.PI_BOARD_FILE));
+		if (activeTools) {
 			// Executable capability policy: prompt instructions alone are not a
 			// permission boundary. Empty means an invalid named role failed closed.
-			pi.setActiveTools(roleTools);
+			pi.setActiveTools(activeTools);
 		}
 		if (IN_SUBAGENT && ctx.hasUI) {
 			ctx.ui.setStatus("guardian", footerTag());
