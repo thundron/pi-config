@@ -224,14 +224,14 @@ function resolveUiAppHtmlPath(customPath) {
 
 function readWorkerEventsRange(eventsPath, sinceOffset) {
   const requested = Number.isInteger(sinceOffset) && sinceOffset >= 0 ? sinceOffset : 0;
-  if (!eventsPath || !existsSync(eventsPath)) return { items: [], nextOffset: requested };
+  if (!eventsPath || !existsSync(eventsPath)) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
   let size = 0;
   try {
     size = statSync(eventsPath).size;
   } catch {
-    return { items: [], nextOffset: requested };
+    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
   }
-  if (size <= requested) return { items: [], nextOffset: requested };
+  if (size <= requested) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
 
   const unread = size - requested;
   let readStart = requested;
@@ -255,11 +255,11 @@ function readWorkerEventsRange(eventsPath, sinceOffset) {
     let sliceStart = 0;
     if (droppedHead) {
       const firstNl = view.indexOf(0x0a);
-      if (firstNl === -1) return { items: [], nextOffset: readStart + total };
+      if (firstNl === -1) return { items: [], nextOffset: readStart + total, streamChars: 0, streamTail: "" };
       sliceStart = firstNl + 1;
     }
     const lastNl = view.lastIndexOf(0x0a);
-    if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart };
+    if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart, streamChars: 0, streamTail: "" };
 
     const items = [];
     let streamChars = 0;
@@ -292,7 +292,7 @@ function readWorkerEventsRange(eventsPath, sinceOffset) {
     }
     return { items, nextOffset: readStart + lastNl + 1, streamChars, streamTail };
   } catch {
-    return { items: [], nextOffset: requested };
+    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
   } finally {
     if (fd !== undefined) {
       try {

@@ -22,6 +22,10 @@ const state = {
 	detailKey: "",
 	eventsOffset: 0,
 	events: [],
+	streamTail: "",
+	streamChars: 0,
+	partialResult: false,
+	resultText: "",
 	boardOffset: 0,
 	boardEntries: [],
 	boardArtifacts: [],
@@ -179,10 +183,19 @@ async function refreshWorkerDetail(reset) {
 		return;
 	}
 	const key = `${state.sourceKey}::${sel.agent_id}::${sel.run_id || ""}`;
-	if (reset || key !== state.detailKey) {
+	const isNewTarget = reset || key !== state.detailKey;
+	// Once a settled/disk worker has been loaded, skip redundant polls unless user switches to Diff or resets.
+	if (!isNewTarget && state.detail && sel.status !== "running" && sel.status !== "idle" && state.inspectorTab !== "diff") {
+		return;
+	}
+	if (isNewTarget) {
 		state.detailKey = key;
 		state.eventsOffset = 0;
 		state.events = [];
+		state.streamTail = "";
+		state.streamChars = 0;
+		state.partialResult = false;
+		state.resultText = "";
 		state.detail = null;
 	}
 	try {
@@ -200,6 +213,24 @@ async function refreshWorkerDetail(reset) {
 		if (Array.isArray(d.events) && d.events.length > 0) {
 			state.events.push(...d.events);
 			if (state.events.length > 400) state.events = state.events.slice(-400);
+			// Clear live stream tail if a completed assistant message just arrived in this delta.
+			if (d.events.some((ev) => ev.kind === "assistant")) {
+				state.streamTail = "";
+			}
+		}
+		if (typeof d.stream_tail === "string" && d.stream_tail.length > 0) {
+			state.streamTail = (state.streamTail + d.stream_tail).slice(-8192);
+		}
+		if (typeof d.stream_chars === "number" && d.stream_chars > 0) {
+			state.streamChars = Math.max(state.streamChars, d.stream_chars);
+		}
+		if (d.partial_result) {
+			state.partialResult = true;
+		}
+		if (typeof d.result === "string" && d.result.length > 0) {
+			state.resultText = d.result;
+		} else if (!state.resultText && state.streamTail) {
+			state.resultText = state.streamTail;
 		}
 		renderInspector();
 	} catch {
@@ -596,7 +627,7 @@ function renderInspector() {
 			return true;
 		});
 
-		if (d && d.stream_tail && (sel.status === "running" || d.partial_result)) {
+		if (state.streamTail && (sel.status === "running" || state.partialResult)) {
 			const liveCard = document.createElement("div");
 			liveCard.className = "ev-card ev-assistant";
 			const top = document.createElement("div");
@@ -606,17 +637,17 @@ function renderInspector() {
 			tag.textContent = sel.status === "running" ? "live stream" : "partial stream";
 			const sum = document.createElement("span");
 			sum.className = "ev-sum";
-			sum.textContent = `${fmtChars(d.stream_chars || d.stream_tail.length)} chars streamed`;
+			sum.textContent = `${fmtChars(state.streamChars || state.streamTail.length)} chars streamed`;
 			top.append(tag, sum);
 			const pre = document.createElement("pre");
 			pre.className = "result-pre";
-			pre.textContent = d.stream_tail;
+			pre.textContent = state.streamTail;
 			liveCard.append(top, pre);
 			body.appendChild(liveCard);
 		}
 
 		if (filtered.length === 0) {
-			if (!(d && d.stream_tail)) {
+			if (!state.streamTail) {
 				const empty = document.createElement("div");
 				empty.className = "empty";
 				empty.textContent = state.events.length === 0
@@ -663,7 +694,7 @@ function renderInspector() {
 	}
 
 	if (state.inspectorTab === "result") {
-		const text = (d && d.result) || "";
+		const text = state.resultText || (d && d.result) || state.streamTail || "";
 		const bar = document.createElement("div");
 		bar.className = "action-row";
 		const copyBtn = document.createElement("button");
