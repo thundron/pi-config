@@ -261,6 +261,8 @@ if [ -d "$HOME/.gemini/config" ]; then
   link "$agy_dir/hooks/enforce-pi-subagent.cjs"            "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs"
   link "$agy_dir/rules/AGENTS.md"                          "antigravity/pi-orchestrator/rules/AGENTS.md"
   link "$agy_dir/skills/pi-swarm/SKILL.md"                 "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md"
+  link "$agy_dir/assets/logo.svg"                          "antigravity/pi-orchestrator/assets/logo.svg"
+  link "$agy_dir/dist/app.html"                            "antigravity/pi-orchestrator/dist/app.html"
 fi
 
 printf '\n[copies — pi rewrites these]\n'

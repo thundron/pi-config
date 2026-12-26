@@ -140,9 +140,33 @@ try {
 		return { isError: Boolean(resp.result.isError), data: JSON.parse(resp.result.content[0].text) };
 	};
 
-	// Verify 13 tools exposed
+	// Verify 18 tools exposed (13 core + pi_open_ui + 4 app-only UI tools) + MCP App resource!
+	const initResp = await dispatcher.handleJsonRpcMessage({
+		id: 0,
+		isNotification: false,
+		method: "initialize",
+		params: { protocolVersion: "2025-03-26" },
+	});
+	assert.deepEqual(initResp.result.capabilities, { tools: {}, resources: {} });
+
+	const resList = await dispatcher.handleJsonRpcMessage({ id: 100, isNotification: false, method: "resources/list", params: {} });
+	assert.equal(resList.result.resources[0].uri, "ui://pi-orchestrator/app.html");
+	assert.equal(resList.result.resources[0].mimeType, "text/html;profile=mcp-app");
+
+	const resRead = await dispatcher.handleJsonRpcMessage({
+		id: 101,
+		isNotification: false,
+		method: "resources/read",
+		params: { uri: "ui://pi-orchestrator/app.html" },
+	});
+	assert.equal(resRead.result.contents[0].mimeType, "text/html;profile=mcp-app");
+	assert.match(resRead.result.contents[0].text, /<!doctype html>/i);
+
 	const listResp = await dispatcher.handleJsonRpcMessage({ id: 1, isNotification: false, method: "tools/list", params: {} });
-	assert.equal(listResp.result.tools.length, 13);
+	assert.equal(listResp.result.tools.length, 18);
+	const openUiTool = listResp.result.tools.find((t) => t.name === "pi_open_ui");
+	assert.equal(openUiTool._meta.ui.resourceUri, "ui://pi-orchestrator/app.html");
+	assert.equal(openUiTool._meta["com.google.antigravity/ui"].entrypoints[0].hideFloatingComposer, true);
 
 	// 1. Binary NUL rejection in context_files
 	const binErr = await callTool("pi_spawn", {
@@ -224,6 +248,15 @@ try {
 	assert.equal(wakeRes.data.outcome, "board_message");
 	assert.equal(wakeRes.data.board_messages.length, 1);
 	assert.match(wakeRes.data.board_messages[0].message, /need decision/);
+
+	// Verify omitting board_since_offset does NOT immediately re-fire on stale messages!
+	const noStaleWake = await callTool("pi_wait", {
+		agent_ids: ["hang-w"],
+		mode: "all",
+		timeout_ms: 150,
+		board_id: "wave-e2e",
+	});
+	assert.equal(noStaleWake.data.outcome, "timeout");
 	delete process.env.TEST_CHILD_MODE;
 
 	const ab = await callTool("pi_abort", { agent_id: "hang-w" });
@@ -265,6 +298,33 @@ try {
 	const closeRes = await callTool("pi_close", { agent_id: "rpc1" });
 	assert.equal(closeRes.isError, false);
 	assert.equal(closeRes.data.status, "closing");
+
+	// 6b. MCP App UI tools: pi_open_ui, pi_ui_snapshot, pi_ui_worker_detail, pi_ui_board_tail, pi_ui_action
+	const openUiResp = await dispatcher.handleJsonRpcMessage({
+		id: 200,
+		isNotification: false,
+		method: "tools/call",
+		params: { name: "pi_open_ui", arguments: { board_id: "wave-e2e" } },
+	});
+	assert.equal(openUiResp.result.structuredContent.focus_board_id, "wave-e2e");
+	assert.ok(openUiResp.result.structuredContent.live_agents.length >= 2);
+
+	const detailResp = await dispatcher.handleJsonRpcMessage({
+		id: 201,
+		isNotification: false,
+		method: "tools/call",
+		params: { name: "pi_ui_worker_detail", arguments: { agent_id: "w1", include_diff: true } },
+	});
+	assert.deepEqual(detailResp.result.structuredContent.git.files_changed, ["src/a.txt"]);
+	assert.match(detailResp.result.structuredContent.git.diff_patch, /line2-edited/);
+
+	const uiActResp = await dispatcher.handleJsonRpcMessage({
+		id: 202,
+		isNotification: false,
+		method: "tools/call",
+		params: { name: "pi_ui_action", arguments: { action: "board_post", board_id: "wave-e2e", message: "@all from UI" } },
+	});
+	assert.equal(uiActResp.result.structuredContent.action, "board_post");
 
 	await dispatcher.shutdown();
 

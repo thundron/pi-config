@@ -321,7 +321,7 @@ assert.deepEqual(p.buildRpcSendCommand("steer", "m", "r4", true), { id: "r4", ty
 // ── 7. validatePiWaitArgs ────────────────────────────────────────────────────
 assert.deepEqual(p.validatePiWaitArgs(undefined), {
 	ok: true,
-	spec: { agentIds: undefined, mode: "any", timeoutMs: p.DEFAULT_WAIT_TIMEOUT_MS, boardId: undefined, boardSinceOffset: 0 },
+	spec: { agentIds: undefined, mode: "any", timeoutMs: p.DEFAULT_WAIT_TIMEOUT_MS, boardId: undefined, boardSinceOffset: undefined },
 });
 assert.equal(p.validatePiWaitArgs("bad").ok, false);
 assert.equal(p.validatePiWaitArgs({ agent_ids: "a" }).ok, false);
@@ -420,5 +420,76 @@ assert.deepEqual(p.parseJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: 1, meth
 assert.deepEqual(p.truncateResultText(null, 0), { text: "", truncated: false });
 assert.deepEqual(p.truncateResultText("hello", 10), { text: "hello", truncated: false });
 assert.equal(p.truncateResultText("abcdefghij", 4).truncated, true);
+
+// ── 10. UI action validator, image path extractor, and event parser ──────────
+assert.equal(p.validateUiActionArgs(null).ok, false);
+assert.equal(p.validateUiActionArgs({ action: 42 }).ok, false);
+assert.equal(p.validateUiActionArgs({ action: "nuke" }).ok, false);
+assert.equal(p.validateUiActionArgs({ action: "board_post", board_id: "b1", message: "hi" }).ok, true);
+
+assert.deepEqual(p.extractImagePathsFromText(null), []);
+assert.deepEqual(p.extractImagePathsFromText(""), []);
+assert.deepEqual(
+	p.extractImagePathsFromText("See C:\\out\\frame1.PNG and C:\\out\\frame1.png and /tmp/a.jpg and /tmp/b.webp", 2),
+	["C:\\out\\frame1.PNG", "/tmp/a.jpg"],
+);
+assert.equal(p.extractImagePathsFromText("no images here", 0).length, 0);
+assert.equal(p.extractImagePathsFromText("no images here", "bad").length, 0);
+
+assert.equal(p.parseWorkerEventRecord(null), null);
+assert.equal(p.parseWorkerEventRecord("   "), null);
+assert.equal(p.parseWorkerEventRecord("{bad"), null);
+assert.equal(p.parseWorkerEventRecord("[]"), null);
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: 123 })), null);
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "other" })), null);
+
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "tool_execution_start", toolName: "read", args: { p: 1 } })).kind, "tool_start");
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "tool_execution_start" })).toolName, "tool");
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "tool_execution_end", toolName: "bash", isError: true, result: "fail" })).kind, "error");
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "tool_execution_end", isError: false })).kind, "tool_end");
+
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "message_end", message: null })), null);
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "message_end", message: { role: "user" } })), null);
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "message_end", message: { role: "assistant", content: "not-arr" } })), null);
+assert.equal(
+	p.parseWorkerEventRecord(JSON.stringify({
+		type: "message_end",
+		message: {
+			role: "assistant",
+			content: [
+				null,
+				{ type: "text", text: 123 },
+				{ type: "text", text: "   " },
+				{ type: "thinking", thinking: 123 },
+				{ type: "thinking", thinking: "  " },
+				{ type: "other" },
+			],
+		},
+	})),
+	null,
+);
+assert.equal(
+	p.parseWorkerEventRecord(JSON.stringify({
+		type: "message_end",
+		message: { role: "assistant", errorMessage: "rate limited", usage: { cost: { total: 0.01 } }, content: [] },
+	})).kind,
+	"error",
+);
+assert.equal(
+	p.parseWorkerEventRecord(JSON.stringify({
+		type: "message_end",
+		message: { role: "assistant", usage: { cost: null }, content: [{ type: "thinking", thinking: "hmm" }] },
+	})).kind,
+	"thinking",
+);
+assert.equal(
+	p.parseWorkerEventRecord(JSON.stringify({
+		type: "message_end",
+		message: { role: "assistant", usage: { cost: { total: "x" } }, content: [{ type: "text", text: "hello" }, { type: "thinking", thinking: "plan" }] },
+	})).kind,
+	"assistant",
+);
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "agent_settled", aborted: true })).summary, "Agent settled (aborted)");
+assert.equal(p.parseWorkerEventRecord(JSON.stringify({ type: "agent_settled", aborted: false })).summary, "Agent settled (idle)");
 
 console.log("✓ pi-mcp-policy MC/DC vectors passed");

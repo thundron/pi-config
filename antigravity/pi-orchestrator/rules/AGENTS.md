@@ -1,6 +1,6 @@
 # Pi Orchestrator — Default Subagent & Swarm Engine
 
-Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`) for **all** subagent delegation, parallel research, and multi-worker swarms.
+Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, `pi_open_ui`) for **all** subagent delegation, parallel research, and multi-worker swarms. Call `pi_open_ui` when starting a multi-worker wave (or when the user asks to watch progress) to open the live Pi Swarm side pane.
 
 ## Core Rules
 

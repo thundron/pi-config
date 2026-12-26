@@ -213,7 +213,9 @@ if (Test-Path -LiteralPath $AgyConfigDir) {
         @("$AgyPluginDir\server.cjs", "antigravity/pi-orchestrator/server.cjs"),
         @("$AgyPluginDir\hooks\enforce-pi-subagent.cjs", "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs"),
         @("$AgyPluginDir\rules\AGENTS.md", "antigravity/pi-orchestrator/rules/AGENTS.md"),
-        @("$AgyPluginDir\skills\pi-swarm\SKILL.md", "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md")
+        @("$AgyPluginDir\skills\pi-swarm\SKILL.md", "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md"),
+        @("$AgyPluginDir\assets\logo.svg", "antigravity/pi-orchestrator/assets/logo.svg"),
+        @("$AgyPluginDir\dist\app.html", "antigravity/pi-orchestrator/dist/app.html")
     )
     foreach ($pair in $agyLinks) { Install-LinkedFile $pair[0] $pair[1] }
 }

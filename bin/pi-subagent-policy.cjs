@@ -692,6 +692,12 @@ function resolveSubagentCliModelAndThinking(input) {
   return { provider, model: rawModel, thinking };
 }
 
+const MAX_ARGV_INSTRUCTION_BYTES = 16_384;
+
+function shouldPassInstructionViaStdin(instruction) {
+  return Buffer.byteLength(instruction, "utf8") > MAX_ARGV_INSTRUCTION_BYTES;
+}
+
 function buildCliSubagentChildArgv(input) {
   const argv = [
     "-p",
@@ -712,7 +718,9 @@ function buildCliSubagentChildArgv(input) {
   if (input.provider) argv.push("--provider", input.provider);
   argv.push("--model", input.model);
   if (input.thinking) argv.push("--thinking", input.thinking);
-  argv.push("--", input.instruction);
+  if (!input.stdinInstruction) {
+    argv.push("--", input.instruction);
+  }
   return argv;
 }
 
@@ -974,11 +982,13 @@ module.exports = {
   MAX_ERROR_STREAK,
   AUTH_READY_TTL_MS,
   AUTH_FAILED_TTL_MS,
+  MAX_ARGV_INSTRUCTION_BYTES,
   matchesWildcardPattern,
   parseModelRoutingJson,
   classifyModelForProvider,
   parseSubagentCliArgs,
   resolveSubagentCliModelAndThinking,
+  shouldPassInstructionViaStdin,
   buildCliSubagentChildArgv,
   extractSubagentJsonlSummary,
   selectProvidersForFilter,

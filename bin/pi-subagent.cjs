@@ -33,6 +33,7 @@ const {
   parseModelRoutingJson,
   parseSubagentCliArgs,
   resolveSubagentCliModelAndThinking,
+  shouldPassInstructionViaStdin,
 } = require("./pi-subagent-policy.cjs");
 const { extractRouterFeatures } = require("./pi-router-features.cjs");
 const {
@@ -373,8 +374,10 @@ async function runSingleChildInvocation({
   const boardFile = (process.env.PI_BOARD_FILE || "").trim();
   const boardExtPath = join(dirname(guardianPath), "board.ts");
   const extraExtensions = boardFile && existsSync(boardExtPath) ? [boardExtPath] : undefined;
+  const useStdinInstruction = shouldPassInstructionViaStdin(instruction);
   const childArgv = buildCliSubagentChildArgv({
     instruction,
+    stdinInstruction: useStdinInstruction,
     guardianPath,
     extraExtensions,
     sessionFile,
@@ -427,11 +430,12 @@ async function runSingleChildInvocation({
 
   const child = spawn(process.execPath, [wrapperPath, ...childArgv], {
     cwd: effectiveCwd,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [useStdinInstruction ? "pipe" : "ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
     windowsHide: true,
     env: {
       ...inheritedEnv,
+      ...(useStdinInstruction ? { PI_STDIN_WAIT: "1" } : {}),
       PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
       PI_GUARDIAN_RUN_ID: runId,
       PI_GUARDIAN_AGENT_ID: agentId,
@@ -449,6 +453,11 @@ async function runSingleChildInvocation({
       PI_FLEET_AGENT_DIR: agentDirOut,
     },
   });
+
+  if (useStdinInstruction && child.stdin) {
+    child.stdin.on("error", () => { /* child exited before reading stdin */ });
+    child.stdin.end(instruction, "utf8");
+  }
 
   if (child.pid) {
     writeFileSync(join(agentDirOut, "pi.pid"), `${child.pid}\n`);

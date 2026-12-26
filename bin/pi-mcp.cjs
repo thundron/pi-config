@@ -18,6 +18,7 @@ const {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
@@ -27,7 +28,7 @@ const {
   writeFileSync,
 } = require("node:fs");
 const { homedir } = require("node:os");
-const { dirname, isAbsolute, join, relative, resolve } = require("node:path");
+const { dirname, extname, isAbsolute, join, relative, resolve } = require("node:path");
 const {
   DEFAULT_BOARD_READ_LIMIT,
   MAX_BOARD_READ_LIMIT,
@@ -37,16 +38,20 @@ const {
   MAX_JSONRPC_LINE_BYTES,
   MAX_RESULT_CHARS,
   MAX_TOTAL_CONTEXT_BYTES,
+  UI_RESOURCE_MIME,
+  UI_RESOURCE_URI,
   buildRpcSendCommand,
   buildRpcWorkerArgv,
   buildSubagentCliArgsFromSpawn,
   extractBoardMentions,
+  extractImagePathsFromText,
   filterBoardEntries,
   formatContextSlice,
   hasBinaryNulByte,
   negotiateProtocolVersion,
   parseBoardBuffer,
   parseJsonRpcLine,
+  parseWorkerEventRecord,
   truncateResultText,
   validateAllowWriteOverlap,
   validateBoardPostArgs,
@@ -56,6 +61,7 @@ const {
   validatePiSpawnArgs,
   validatePiWaitArgs,
   validateSafeIdentifier,
+  validateUiActionArgs,
 } = require("./pi-mcp-policy.cjs");
 const { loadModelRouting } = require("./pi-subagent.cjs");
 const { parseArmKey, routeTask } = require("./pi-router.cjs");
@@ -66,8 +72,11 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.2.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
+const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
+const MAX_DIFF_PATCH_CHARS = 48_000;
+const MAX_IMAGE_PREVIEW_BYTES = 512 * 1024;
 const CONTEXT_CHUNK_BYTES = 64 * 1024;
 const MAX_EVENT_RING = 20;
 const MAX_STDOUT_BUFFER_BYTES = MAX_JSONRPC_LINE_BYTES;
@@ -200,7 +209,231 @@ function execGitAsync(args, cwd) {
   });
 }
 
-async function collectScopedGitSummary(rec) {
+function resolveUiAppHtmlPath(customPath) {
+  const candidates = [
+    customPath || null,
+    process.env.PI_ORCHESTRATOR_APP_HTML || null,
+    join(homedir(), ".gemini", "config", "plugins", "pi-orchestrator", "dist", "app.html"),
+    resolve(__dirname, "..", "antigravity", "pi-orchestrator", "dist", "app.html"),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function readWorkerEventsRange(eventsPath, sinceOffset) {
+  const requested = Number.isInteger(sinceOffset) && sinceOffset >= 0 ? sinceOffset : 0;
+  if (!eventsPath || !existsSync(eventsPath)) return { items: [], nextOffset: requested };
+  let size = 0;
+  try {
+    size = statSync(eventsPath).size;
+  } catch {
+    return { items: [], nextOffset: requested };
+  }
+  if (size <= requested) return { items: [], nextOffset: requested };
+
+  const unread = size - requested;
+  let readStart = requested;
+  let droppedHead = false;
+  if (unread > MAX_EVENTS_WINDOW_BYTES) {
+    readStart = size - MAX_EVENTS_WINDOW_BYTES;
+    droppedHead = true;
+  }
+  const toRead = size - readStart;
+  const buf = Buffer.allocUnsafe(toRead);
+  let fd;
+  try {
+    fd = openSync(eventsPath, "r");
+    let total = 0;
+    while (total < toRead) {
+      const n = readSync(fd, buf, total, toRead - total, readStart + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    const view = buf.subarray(0, total);
+    let sliceStart = 0;
+    if (droppedHead) {
+      const firstNl = view.indexOf(0x0a);
+      if (firstNl === -1) return { items: [], nextOffset: readStart + total };
+      sliceStart = firstNl + 1;
+    }
+    const lastNl = view.lastIndexOf(0x0a);
+    if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart };
+
+    const items = [];
+    let pos = sliceStart;
+    while (pos <= lastNl) {
+      const nl = view.indexOf(0x0a, pos);
+      const lineEnd = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
+      const line = view.subarray(pos, lineEnd).toString("utf8");
+      const offset = readStart + pos;
+      pos = nl + 1;
+      const parsed = parseWorkerEventRecord(line);
+      if (parsed) items.push({ ...parsed, offset });
+    }
+    return { items, nextOffset: readStart + lastNl + 1 };
+  } catch {
+    return { items: [], nextOffset: requested };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function readTailFileBounded(filePath, maxBytes) {
+  if (!filePath || !existsSync(filePath)) return "";
+  try {
+    const size = statSync(filePath).size;
+    if (size === 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(filePath, "r");
+    try {
+      let total = 0;
+      while (total < len) {
+        const n = readSync(fd, buf, total, len - total, start + total);
+        if (n <= 0) break;
+        total += n;
+      }
+      return buf.subarray(0, total).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function loadImageArtifacts(paths, maxCount = 4) {
+  const out = [];
+  for (const rawPath of paths) {
+    if (out.length >= maxCount) break;
+    if (!existsSync(rawPath)) continue;
+    try {
+      const st = statSync(rawPath);
+      if (!st.isFile() || st.size === 0 || st.size > MAX_IMAGE_PREVIEW_BYTES) continue;
+      const ext = extname(rawPath).toLowerCase();
+      const mime = ext === ".png" ? "image/png" : (ext === ".webp" ? "image/webp" : "image/jpeg");
+      const dataUrl = `data:${mime};base64,${readFileSync(rawPath).toString("base64")}`;
+      out.push({ path: rawPath, bytes: st.size, dataUrl });
+    } catch {
+      /* ignore unreadable image */
+    }
+  }
+  return out;
+}
+
+function listDiskRuns(fleetHome, maxRuns = 16) {
+  const runsDir = join(fleetHome, "runs");
+  if (!existsSync(runsDir)) return [];
+  let runNames;
+  try {
+    runNames = readdirSync(runsDir);
+  } catch {
+    return [];
+  }
+  const withMtime = [];
+  for (const name of runNames) {
+    const full = join(runsDir, name);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) withMtime.push({ name, full, mtimeMs: st.mtimeMs });
+    } catch {
+      /* ignore */
+    }
+  }
+  withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const runs = [];
+  for (const entry of withMtime.slice(0, maxRuns)) {
+    const agentsDir = join(entry.full, "agents");
+    if (!existsSync(agentsDir)) continue;
+    let agentIds;
+    try {
+      agentIds = readdirSync(agentsDir);
+    } catch {
+      continue;
+    }
+    const agents = [];
+    for (const aid of agentIds) {
+      const aDir = join(agentsDir, aid);
+      const stateDoc = readJsonSafe(join(aDir, "state.json"));
+      const agentDoc = readJsonSafe(join(aDir, "agent.json"));
+      if (!stateDoc && !agentDoc) continue;
+      const model = stateDoc
+        ? [stateDoc.provider ? `${stateDoc.provider}/${stateDoc.model}` : stateDoc.model, stateDoc.thinking ? `:${stateDoc.thinking}` : ""].filter(Boolean).join("")
+        : (agentDoc ? [agentDoc.provider ? `${agentDoc.provider}/${agentDoc.model}` : agentDoc.model, agentDoc.thinking ? `:${agentDoc.thinking}` : ""].filter(Boolean).join("") : "");
+      agents.push({
+        agent_id: (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid,
+        run_id: entry.name,
+        mode: entry.name.startsWith("rpc-") ? "rpc" : "oneshot",
+        status: (stateDoc && stateDoc.status) || "unknown",
+        role: (stateDoc && stateDoc.role) || (agentDoc && agentDoc.role),
+        model,
+        cwd: (stateDoc && stateDoc.cwd) || (agentDoc && agentDoc.cwd),
+        worktree: (stateDoc && stateDoc.worktree) || (agentDoc && agentDoc.worktree),
+        branch: (stateDoc && stateDoc.branch) || (agentDoc && agentDoc.branch),
+        allow_write: (agentDoc && agentDoc.allowWrite) || [],
+        turns: (stateDoc && stateDoc.turns) || 0,
+        tool_calls: (stateDoc && stateDoc.tool_calls) || 0,
+        cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
+        elapsed_ms: (stateDoc && stateDoc.wall_ms) || 0,
+        error: stateDoc && stateDoc.error,
+        events_path: join(aDir, "events.jsonl"),
+        stderr_path: join(aDir, "stderr.log"),
+        result_path: join(aDir, "result.md"),
+        instruction_path: join(aDir, "instruction.md"),
+        from_disk: true,
+      });
+    }
+    if (agents.length > 0) {
+      runs.push({
+        run_id: entry.name,
+        updated_at: new Date(entry.mtimeMs).toISOString(),
+        agents,
+      });
+    }
+  }
+  return runs;
+}
+
+function listDiskBoards(fleetHome, maxBoards = 20) {
+  const boardsDir = join(fleetHome, "boards");
+  if (!existsSync(boardsDir)) return [];
+  let names;
+  try {
+    names = readdirSync(boardsDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const full = join(boardsDir, name);
+    try {
+      const st = statSync(full);
+      if (!st.isFile()) continue;
+      out.push({
+        board_id: name.slice(0, -6),
+        bytes: st.size,
+        updated_at: new Date(st.mtimeMs).toISOString(),
+        mtime_ms: st.mtimeMs,
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+  out.sort((a, b) => b.mtime_ms - a.mtime_ms);
+  return out.slice(0, maxBoards).map(({ board_id, bytes, updated_at }) => ({ board_id, bytes, updated_at }));
+}
+
+async function collectScopedGitSummary(rec, includePatch = false) {
   const targetCwd = rec.worktree || rec.cwd;
   if (!targetCwd || !existsSync(targetCwd)) return undefined;
 
@@ -217,10 +450,14 @@ async function collectScopedGitSummary(rec) {
   }
 
   const pathArgs = concreteScopes.length > 0 ? ["--", ...concreteScopes] : [];
-  const [statOut, statusOut] = await Promise.all([
+  const tasks = [
     execGitAsync(["diff", "--stat", "HEAD", ...pathArgs], targetCwd),
     execGitAsync(["status", "--porcelain", ...pathArgs], targetCwd),
-  ]);
+  ];
+  if (includePatch) {
+    tasks.push(execGitAsync(["diff", "HEAD", ...pathArgs], targetCwd));
+  }
+  const [statOut, statusOut, patchOut] = await Promise.all(tasks);
   if (statOut === null && statusOut === null) return undefined;
 
   const filesChanged = [];
@@ -230,10 +467,15 @@ async function collectScopedGitSummary(rec) {
       filesChanged.push(raw.slice(3).trim());
     }
   }
+  const patchText = typeof patchOut === "string" && patchOut.trim()
+    ? (patchOut.length > MAX_DIFF_PATCH_CHARS ? `${patchOut.slice(0, MAX_DIFF_PATCH_CHARS)}\n... [diff truncated]` : patchOut)
+    : undefined;
   return {
+    cwd: targetCwd,
     scoped_paths: concreteScopes.length > 0 ? concreteScopes : undefined,
     files_changed: filesChanged,
     diff_stat: (statOut || "").trim() || undefined,
+    ...(includePatch && patchText ? { diff_patch: patchText } : {}),
   };
 }
 
@@ -603,14 +845,101 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: "pi_open_ui",
+    title: "Pi Swarm",
+    description:
+      "Open the interactive Pi Swarm dashboard (side pane or full-page sidebar) showing live worker rosters, streaming events, shared board with mid-flight steering composer, file ownership locks, scoped diffs, and external-provider cost telemetry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        board_id: { type: "string", description: "Optional shared board ID to focus initially." },
+        agent_id: { type: "string", description: "Optional worker agent_id to inspect initially." },
+      },
+    },
+    _meta: {
+      ui: { resourceUri: UI_RESOURCE_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Pi Swarm", hideFloatingComposer: true },
+          { type: "global", title: "Pi Swarm" },
+        ],
+      },
+    },
+  },
+  {
+    name: "pi_ui_snapshot",
+    title: "Pi Swarm snapshot",
+    description: "App-only: fetch live session agents, recent disk runs, boards, ownership locks, and cost KPIs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_disk_runs: { type: "boolean" },
+      },
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "pi_ui_worker_detail",
+    title: "Pi Swarm worker detail",
+    description: "App-only: fetch incremental worker events.jsonl tail, stderr, result, instruction, scoped git diff patch, and image artifact previews.",
+    inputSchema: {
+      type: "object",
+      required: ["agent_id"],
+      properties: {
+        agent_id: { type: "string" },
+        run_id: { type: "string" },
+        events_offset: { type: "integer", minimum: 0 },
+        include_diff: { type: "boolean" },
+      },
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "pi_ui_board_tail",
+    title: "Pi Swarm board tail",
+    description: "App-only: incremental byte-offset tail of a shared board.",
+    inputSchema: {
+      type: "object",
+      required: ["board_id"],
+      properties: {
+        board_id: { type: "string" },
+        since_offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: MAX_BOARD_READ_LIMIT },
+        mention: { type: "string" },
+      },
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "pi_ui_action",
+    title: "Pi Swarm control action",
+    description: "App-only: execute a user control action from the Pi Swarm UI (board_post, send_input, resume, abort, abort_all, close, close_all).",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all"] },
+        agent_id: { type: "string" },
+        board_id: { type: "string" },
+        sender: { type: "string" },
+        message: { type: "string" },
+        instruction: { type: "string" },
+        behavior: { type: "string", enum: ["steer", "follow_up", "prompt"] },
+      },
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
 ];
 
 function createMcpDispatcher(options = {}) {
   const fleetHome = options.fleetHome || getFleetHome();
   const agentDir = options.agentDir || getAgentDir();
+  const uiAppHtmlPath = options.uiAppHtmlPath || undefined;
   const spawnChildFn = options.spawnChildFn || defaultSpawnSubagentProcess;
   const spawnRpcChildFn = options.spawnRpcChildFn || defaultSpawnRpcProcess;
   const agents = new Map();
+  const coordinatorBoardCursors = new Map();
   let seqCounter = 0;
 
   function defaultSpawnSubagentProcess(cliArgs, opts) {
@@ -671,6 +1000,9 @@ function createMcpDispatcher(options = {}) {
       cwd: rec.cwd,
       board_id: rec.boardId,
       session_file: rec.sessionFile,
+      allow_write: rec.allowWrite && rec.allowWrite.length > 0 ? rec.allowWrite : undefined,
+      deny_commands: rec.denyCommands && rec.denyCommands.length > 0 ? rec.denyCommands : undefined,
+      no_commit: rec.noCommit || undefined,
       worktree: rec.worktree,
       branch: rec.branch,
       turns: rec.turns,
@@ -1127,6 +1459,11 @@ function createMcpDispatcher(options = {}) {
 
     const handleRpcLine = (line) => {
       if (!line.trim()) return;
+      try {
+        appendFileSync(rec.eventsPath, `${line}\n`, "utf8");
+      } catch {
+        /* best-effort event persistence */
+      }
       let ev;
       try {
         ev = JSON.parse(line);
@@ -1510,10 +1847,29 @@ function createMcpDispatcher(options = {}) {
       (mode === "all" && stillPending.length > 0) ||
       (targets.length === 0 && Boolean(boardId));
 
-    // Check if there are ALREADY unread @coordinator/@all board messages before waiting.
+    // Resolve effective board cursor: explicit board_since_offset wins, else
+    // coordinator's remembered cursor for this board, else current file EOF
+    // (preventing immediate 1ms wakeups on stale historical messages).
     const boardFile = boardId ? getBoardFilePath(fleetHome, boardId) : null;
+    let effectiveBoardOffset = 0;
     if (boardFile) {
-      const pre = readBoardRange(boardFile, boardSinceOffset);
+      if (boardSinceOffset !== undefined) {
+        effectiveBoardOffset = boardSinceOffset;
+      } else if (coordinatorBoardCursors.has(boardId)) {
+        effectiveBoardOffset = coordinatorBoardCursors.get(boardId);
+      } else {
+        try {
+          effectiveBoardOffset = existsSync(boardFile) ? statSync(boardFile).size : 0;
+        } catch {
+          effectiveBoardOffset = 0;
+        }
+        coordinatorBoardCursors.set(boardId, effectiveBoardOffset);
+      }
+      const pre = readBoardRange(boardFile, effectiveBoardOffset);
+      if (pre.nextOffset > effectiveBoardOffset) {
+        effectiveBoardOffset = pre.nextOffset;
+        coordinatorBoardCursors.set(boardId, pre.nextOffset);
+      }
       const filtered = filterBoardEntries(pre.entries, { mention: "coordinator", limit: 16 });
       const fromWorkers = filtered.entries.filter((e) => e.sender.toLowerCase() !== "coordinator");
       if (fromWorkers.length > 0) {
@@ -1556,11 +1912,12 @@ function createMcpDispatcher(options = {}) {
       if (boardFile) {
         racers.push(
           new Promise((resolveBoard) => {
-            let curOffset = boardSinceOffset;
+            let curOffset = effectiveBoardOffset;
             const checkBoard = () => {
               const delta = readBoardRange(boardFile, curOffset);
               if (delta.nextOffset <= curOffset) return;
               curOffset = delta.nextOffset;
+              coordinatorBoardCursors.set(boardId, delta.nextOffset);
               const filtered = filterBoardEntries(delta.entries, { mention: "coordinator", limit: 16 });
               const fromWorkers = filtered.entries.filter((e) => e.sender.toLowerCase() !== "coordinator");
               if (fromWorkers.length > 0) {
@@ -1717,6 +2074,8 @@ function createMcpDispatcher(options = {}) {
     const { boardId, sinceOffset, limit, mention } = checked.spec;
     const boardFile = getBoardFilePath(fleetHome, boardId);
     const range = readBoardRange(boardFile, sinceOffset);
+    const prevCur = coordinatorBoardCursors.get(boardId) || 0;
+    if (range.nextOffset > prevCur) coordinatorBoardCursors.set(boardId, range.nextOffset);
     const filtered = filterBoardEntries(range.entries, { limit, mention });
     return {
       isError: false,
@@ -1770,6 +2129,207 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
+  function buildUiSnapshot(includeDiskRuns = true) {
+    const liveAgents = Array.from(agents.values()).map((r) => summarizeAgent(r, false));
+    let runningCount = 0;
+    let idleCount = 0;
+    let settledCount = 0;
+    let errorCount = 0;
+    let totalCostUsd = 0;
+    let totalTurns = 0;
+    let totalToolCalls = 0;
+    const costByProvider = {};
+    const ownership = [];
+
+    for (const a of liveAgents) {
+      if (a.status === "running") runningCount += 1;
+      else if (a.status === "idle") idleCount += 1;
+      else settledCount += 1;
+      if (a.status === "error" || a.status === "timeout" || a.status === "stalled" || a.status === "verify_failed") {
+        errorCount += 1;
+      }
+      totalCostUsd += a.cost_usd || 0;
+      totalTurns += a.turns || 0;
+      totalToolCalls += a.tool_calls || 0;
+      const prov = typeof a.model === "string" && a.model.includes("/") ? a.model.split("/")[0] : "auto";
+      costByProvider[prov] = Number(((costByProvider[prov] || 0) + (a.cost_usd || 0)).toFixed(6));
+      if (a.allow_write || a.deny_commands || a.worktree) {
+        ownership.push({
+          agent_id: a.agent_id,
+          status: a.status,
+          role: a.role,
+          cwd: a.cwd,
+          worktree: a.worktree,
+          branch: a.branch,
+          allow_write: a.allow_write || [],
+          deny_commands: a.deny_commands || [],
+          no_commit: Boolean(a.no_commit),
+        });
+      }
+    }
+
+    const boards = listDiskBoards(fleetHome);
+    const diskRuns = includeDiskRuns ? listDiskRuns(fleetHome) : [];
+    return {
+      ts: new Date().toISOString(),
+      server_version: SERVER_VERSION,
+      kpis: {
+        active: runningCount + idleCount,
+        running: runningCount,
+        idle: idleCount,
+        settled: settledCount,
+        errors: errorCount,
+        max_concurrent: MAX_CONCURRENT_AGENTS,
+        total_cost_usd: Number(totalCostUsd.toFixed(6)),
+        total_turns: totalTurns,
+        total_tool_calls: totalToolCalls,
+        cost_by_provider: costByProvider,
+      },
+      live_agents: liveAgents,
+      ownership,
+      boards,
+      disk_runs: diskRuns,
+    };
+  }
+
+  function handlePiOpenUi(rawArgs) {
+    const snap = buildUiSnapshot(true);
+    const focusBoard = rawArgs && typeof rawArgs.board_id === "string" ? rawArgs.board_id.trim() : undefined;
+    const focusAgent = rawArgs && typeof rawArgs.agent_id === "string" ? rawArgs.agent_id.trim() : undefined;
+    const text =
+      `Pi Swarm UI ready — ${snap.kpis.active}/${snap.kpis.max_concurrent} active ` +
+      `(${snap.kpis.running} running, ${snap.kpis.idle} idle RPC, ${snap.kpis.settled} settled, $${snap.kpis.total_cost_usd.toFixed(4)} total, ${snap.boards.length} board(s)).`;
+    return {
+      isError: false,
+      text,
+      structuredContent: {
+        focus_board_id: focusBoard,
+        focus_agent_id: focusAgent,
+        ...snap,
+      },
+    };
+  }
+
+  function handlePiUiSnapshot(rawArgs) {
+    const includeDisk = !(rawArgs && rawArgs.include_disk_runs === false);
+    const snap = buildUiSnapshot(includeDisk);
+    return {
+      isError: false,
+      text: `${snap.live_agents.length} live agent(s), ${snap.boards.length} board(s)`,
+      structuredContent: snap,
+    };
+  }
+
+  async function handlePiUiWorkerDetail(rawArgs) {
+    const idCheck = validateSafeIdentifier(rawArgs && rawArgs.agent_id, "agent_id");
+    if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
+    const agentId = idCheck.value;
+    const runId = rawArgs && typeof rawArgs.run_id === "string" ? rawArgs.run_id.trim() : "";
+    const eventsOffset = rawArgs && Number.isInteger(rawArgs.events_offset) && rawArgs.events_offset >= 0 ? rawArgs.events_offset : 0;
+    const includeDiff = Boolean(rawArgs && rawArgs.include_diff);
+
+    const liveRec = agents.get(agentId);
+    if (liveRec && (!runId || !liveRec.runId || liveRec.runId === runId)) {
+      const ev = readWorkerEventsRange(liveRec.eventsPath, eventsOffset);
+      const git = includeDiff ? await collectScopedGitSummary(liveRec, true) : await collectScopedGitSummary(liveRec, false);
+      const resultText = liveRec.result || "";
+      const imgPaths = extractImagePathsFromText(resultText, 4);
+      const artifacts = loadImageArtifacts(imgPaths, 4);
+      const detail = {
+        agent: summarizeAgent(liveRec, false),
+        events: ev.items,
+        next_events_offset: ev.nextOffset,
+        result: truncateResultText(resultText, MAX_RESULT_CHARS).text,
+        stderr_tail: liveRec.stderrTail || "",
+        git,
+        artifacts,
+      };
+      return { isError: false, text: `Detail for ${agentId}`, structuredContent: detail };
+    }
+
+    // Fallback to disk-persisted historical run
+    if (runId) {
+      const runCheck = validateSafeIdentifier(runId, "run_id");
+      if (!runCheck.ok) return { isError: true, data: { error: runCheck.error } };
+      const aDir = join(fleetHome, "runs", runCheck.value, "agents", agentId);
+      if (existsSync(aDir)) {
+        const stateDoc = readJsonSafe(join(aDir, "state.json")) || {};
+        const agentDoc = readJsonSafe(join(aDir, "agent.json")) || {};
+        const ev = readWorkerEventsRange(join(aDir, "events.jsonl"), eventsOffset);
+        const resultText = readTailFileBounded(join(aDir, "result.md"), MAX_RESULT_CHARS) || stateDoc.result || "";
+        const stderrTail = readTailFileBounded(join(aDir, "stderr.log"), 8192);
+        const instruction = readTailFileBounded(join(aDir, "instruction.md"), 16384);
+        const artifacts = loadImageArtifacts(extractImagePathsFromText(resultText, 4), 4);
+        const detail = {
+          agent: {
+            agent_id: stateDoc.id || agentDoc.id || agentId,
+            run_id: runCheck.value,
+            mode: runCheck.value.startsWith("rpc-") ? "rpc" : "oneshot",
+            status: stateDoc.status || "unknown",
+            role: stateDoc.role || agentDoc.role,
+            model: stateDoc.provider ? `${stateDoc.provider}/${stateDoc.model}` : (stateDoc.model || agentDoc.model),
+            cwd: stateDoc.cwd || agentDoc.cwd,
+            worktree: stateDoc.worktree || agentDoc.worktree,
+            branch: stateDoc.branch || agentDoc.branch,
+            allow_write: agentDoc.allowWrite || [],
+            turns: stateDoc.turns || 0,
+            tool_calls: stateDoc.tool_calls || 0,
+            cost_usd: stateDoc.cost_usd || 0,
+            elapsed_ms: stateDoc.wall_ms || 0,
+            error: stateDoc.error,
+            from_disk: true,
+          },
+          events: ev.items,
+          next_events_offset: ev.nextOffset,
+          result: resultText,
+          instruction,
+          stderr_tail: stderrTail,
+          artifacts,
+        };
+        return { isError: false, text: `Historical detail for ${agentId}`, structuredContent: detail };
+      }
+    }
+
+    return { isError: true, data: { error: `Unknown agent_id "${agentId}"` } };
+  }
+
+  function handlePiUiBoardTail(rawArgs) {
+    const res = handlePiBoardRead(rawArgs);
+    if (res.isError) return res;
+    const allImgs = [];
+    for (const e of res.data.entries) {
+      for (const p of extractImagePathsFromText(e.message, 4)) {
+        if (allImgs.length < 4 && !allImgs.includes(p)) allImgs.push(p);
+      }
+    }
+    const artifacts = loadImageArtifacts(allImgs, 4);
+    return {
+      isError: false,
+      text: `${res.data.entries.length} board entry(ies)`,
+      structuredContent: { ...res.data, artifacts },
+    };
+  }
+
+  async function handlePiUiAction(rawArgs) {
+    const checked = validateUiActionArgs(rawArgs);
+    if (!checked.ok) return { isError: true, data: { error: checked.error } };
+    const { action, params } = checked;
+    let res;
+    if (action === "board_post") res = handlePiBoardPost(params);
+    else if (action === "send_input") res = await handlePiSendInput(params);
+    else if (action === "resume") res = handlePiResume(params);
+    else if (action === "abort") res = await handlePiAbort({ agent_id: params.agent_id });
+    else if (action === "abort_all") res = await handlePiAbort({ agent_id: "all" });
+    else if (action === "close") res = handlePiClose({ agent_id: params.agent_id });
+    else res = handlePiClose({ agent_id: "all" });
+    if (res.isError) return res;
+    return {
+      isError: false,
+      text: `Action ${action} ok`,
+      structuredContent: { action, ...res.data },
+    };
+  }
+
   async function dispatchToolCall(name, args) {
     switch (name) {
       case "pi_spawn": return handlePiSpawn(args);
@@ -1785,6 +2345,11 @@ function createMcpDispatcher(options = {}) {
       case "pi_board_read": return handlePiBoardRead(args);
       case "pi_route": return handlePiRoute(args);
       case "pi_models": return handlePiModels(args);
+      case "pi_open_ui": return handlePiOpenUi(args);
+      case "pi_ui_snapshot": return handlePiUiSnapshot(args);
+      case "pi_ui_worker_detail": return handlePiUiWorkerDetail(args);
+      case "pi_ui_board_tail": return handlePiUiBoardTail(args);
+      case "pi_ui_action": return handlePiUiAction(args);
       default: return null;
     }
   }
@@ -1799,13 +2364,63 @@ function createMcpDispatcher(options = {}) {
         id,
         result: {
           protocolVersion: negotiateProtocolVersion(params.protocolVersion),
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         },
       };
     }
     if (method === "ping") {
       return { jsonrpc: "2.0", id, result: {} };
+    }
+    if (method === "resources/list") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          resources: [
+            {
+              uri: UI_RESOURCE_URI,
+              name: "Pi Swarm UI",
+              description: "Interactive Pi Swarm dashboard for Antigravity side pane and sidebar.",
+              mimeType: UI_RESOURCE_MIME,
+              _meta: { ui: { prefersBorder: false } },
+            },
+          ],
+        },
+      };
+    }
+    if (method === "resources/read") {
+      const uri = typeof params.uri === "string" ? params.uri : "";
+      if (uri !== UI_RESOURCE_URI) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+        };
+      }
+      const htmlPath = resolveUiAppHtmlPath(uiAppHtmlPath);
+      if (!htmlPath) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32603, message: "Pi Swarm UI bundle dist/app.html not found; rerun install.ps1 / build-ui.mjs." },
+        };
+      }
+      const html = readFileSync(htmlPath, "utf8");
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          contents: [
+            {
+              uri: UI_RESOURCE_URI,
+              mimeType: UI_RESOURCE_MIME,
+              text: html,
+              _meta: { ui: { prefersBorder: false } },
+            },
+          ],
+        },
+      };
     }
     if (method === "tools/list") {
       return { jsonrpc: "2.0", id, result: { tools: TOOL_DEFINITIONS } };
@@ -1821,11 +2436,13 @@ function createMcpDispatcher(options = {}) {
           error: { code: -32601, message: `Unknown tool: ${toolName}` },
         };
       }
+      const text = outcome.text !== undefined ? outcome.text : JSON.stringify(outcome.data, null, 2);
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify(outcome.data, null, 2) }],
+          content: [{ type: "text", text }],
+          ...(outcome.structuredContent !== undefined ? { structuredContent: outcome.structuredContent } : {}),
           ...(outcome.isError ? { isError: true } : {}),
         },
       };

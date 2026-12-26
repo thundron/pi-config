@@ -1,9 +1,11 @@
 {
   "name": "pi-orchestrator",
   "displayName": "Pi Orchestrator",
-  "version": "1.1.0",
-  "description": "Makes Pi the default subagent and swarm engine in Antigravity via MCP tools, lock-free shared worker boards, warm session resume, opt-in live RPC workers, and a PreToolUse quota-guard hook.",
+  "version": "1.2.0",
+  "description": "Makes Pi the default subagent and swarm engine in Antigravity with an interactive Pi Swarm MCP App UI (side pane + sidebar), lock-free shared boards, warm session resume, live RPC steering, and a PreToolUse quota-guard hook.",
+  "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "Open the Pi Swarm dashboard",
     "List available Pi models and task routing tiers",
     "Coordinate a parallel Pi worker wave with /pi-swarm"
   ]

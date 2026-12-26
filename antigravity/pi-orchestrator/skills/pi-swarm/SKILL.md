@@ -28,7 +28,7 @@ Post the wave objective, shared invariants, and roster via `pi_board_post` (`@al
 
 ## 3. Fan Out in a Single Turn
 
-Issue all independent `pi_spawn` calls in parallel in the same turn:
+Issue all independent `pi_spawn` calls in parallel in the same turn (and optionally call `pi_open_ui(board_id: "wave-1")` to open the live Pi Swarm side pane so the user can watch worker timelines, diffs, ownership locks, and steer directly):
 
 - **Read-only track:** `role: "explorer"`, `max_turns: 20`, `board_id: "wave-1"`.
 - **Write track:** `role: "worker"`, `allow_write: ["src/parser.ts"]`, `deny_commands: ["cargo", "rustc"]`, `no_commit: true`, `max_turns: 35`, `max_error_streak: 5`, `skip_recon: true`, `board_id: "wave-1"`.

@@ -25,6 +25,12 @@ const ALLOWED_NATIVE_SUBAGENT_TYPES = new Set(["browser", "image-generator"]);
 const BLOCKED_NATIVE_TOOLS = new Set(["invoke_subagent", "swarm", "run_workflow"]);
 const VALID_ROLES = new Set(["explorer", "worker", "awaiter"]);
 const VALID_SEND_BEHAVIORS = new Set(["steer", "follow_up", "prompt"]);
+const VALID_UI_ACTIONS = new Set([
+  "board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all",
+]);
+const UI_RESOURCE_URI = "ui://pi-orchestrator/app.html";
+const UI_RESOURCE_MIME = "text/html;profile=mcp-app";
+const IMAGE_PATH_RE = /(?:[A-Za-z]:[\\/][^\s"'`<>|]+|\/[^\s"'`<>|]+)\.(?:png|jpe?g|webp)\b/gi;
 
 const MAX_CONCURRENT_AGENTS = 12;
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
@@ -598,7 +604,7 @@ function validatePiWaitArgs(rawArgs) {
       mode,
       timeoutMs: timeoutCheck.value === undefined ? DEFAULT_WAIT_TIMEOUT_MS : timeoutCheck.value,
       boardId,
-      boardSinceOffset: offsetCheck.value === undefined ? 0 : offsetCheck.value,
+      boardSinceOffset: offsetCheck.value,
     },
   };
 }
@@ -784,6 +790,107 @@ function parseJsonRpcLine(rawLine) {
   };
 }
 
+function validateUiActionArgs(rawArgs) {
+  if (!isPlainObject(rawArgs)) {
+    return { ok: false, error: "arguments must be a JSON object" };
+  }
+  if (typeof rawArgs.action !== "string" || !VALID_UI_ACTIONS.has(rawArgs.action)) {
+    return { ok: false, error: `Unknown UI action "${String(rawArgs.action)}"` };
+  }
+  return { ok: true, action: rawArgs.action, params: rawArgs };
+}
+
+function extractImagePathsFromText(text, maxItems) {
+  if (typeof text !== "string" || text.length === 0) return [];
+  const cap = Number.isInteger(maxItems) && maxItems > 0 ? Math.min(maxItems, 12) : 6;
+  const seen = new Set();
+  const out = [];
+  IMAGE_PATH_RE.lastIndex = 0;
+  let match = IMAGE_PATH_RE.exec(text);
+  while (match !== null && out.length < cap) {
+    const p = match[0];
+    const key = p.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(p);
+    }
+    match = IMAGE_PATH_RE.exec(text);
+  }
+  return out;
+}
+
+function parseWorkerEventRecord(rawLine) {
+  if (typeof rawLine !== "string" || rawLine.trim().length === 0) return null;
+  let ev;
+  try {
+    ev = JSON.parse(rawLine);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(ev) || typeof ev.type !== "string") return null;
+
+  if (ev.type === "tool_execution_start") {
+    const toolName = typeof ev.toolName === "string" ? ev.toolName : "tool";
+    let detail = "";
+    if (ev.args !== undefined) {
+      detail = JSON.stringify(ev.args).slice(0, 1200);
+    }
+    return { kind: "tool_start", toolName, summary: `→ ${toolName}`, detail };
+  }
+  if (ev.type === "tool_execution_end") {
+    const toolName = typeof ev.toolName === "string" ? ev.toolName : "tool";
+    const isError = Boolean(ev.isError);
+    return {
+      kind: isError ? "error" : "tool_end",
+      toolName,
+      isError,
+      summary: isError ? `✗ ${toolName} failed` : `✓ ${toolName}`,
+      detail: typeof ev.result === "string" ? ev.result.slice(0, 1200) : "",
+    };
+  }
+  if (ev.type === "message_end" && isPlainObject(ev.message) && ev.message.role === "assistant") {
+    const msg = ev.message;
+    const texts = [];
+    const thoughts = [];
+    if (Array.isArray(msg.content)) {
+      for (let i = 0; i < msg.content.length; i++) {
+        const blk = msg.content[i];
+        if (!isPlainObject(blk)) continue;
+        if (blk.type === "text" && typeof blk.text === "string" && blk.text.trim()) {
+          texts.push(blk.text);
+        } else if (blk.type === "thinking" && typeof blk.thinking === "string" && blk.thinking.trim()) {
+          thoughts.push(blk.thinking);
+        }
+      }
+    }
+    const cost = msg.usage && isPlainObject(msg.usage.cost) && typeof msg.usage.cost.total === "number"
+      ? msg.usage.cost.total
+      : 0;
+    const errText = typeof msg.errorMessage === "string" ? msg.errorMessage : "";
+    if (errText) {
+      return { kind: "error", summary: errText.slice(0, 160), detail: errText.slice(0, 2000), costUsd: cost };
+    }
+    const body = texts.join("\n");
+    const thinking = thoughts.join("\n");
+    if (!body && !thinking) return null;
+    return {
+      kind: body ? "assistant" : "thinking",
+      summary: (body || thinking).split(/\r?\n/)[0].slice(0, 140),
+      detail: body.slice(0, 4000),
+      thinking: thinking.slice(0, 4000),
+      costUsd: cost,
+    };
+  }
+  if (ev.type === "agent_settled") {
+    return {
+      kind: "system",
+      summary: ev.aborted ? "Agent settled (aborted)" : "Agent settled (idle)",
+      detail: "",
+    };
+  }
+  return null;
+}
+
 function truncateResultText(text, maxChars) {
   const str = typeof text === "string" ? text : "";
   const limit = maxChars > 0 ? maxChars : MAX_RESULT_CHARS;
@@ -801,6 +908,9 @@ module.exports = {
   BLOCKED_NATIVE_TOOLS,
   VALID_ROLES,
   VALID_SEND_BEHAVIORS,
+  VALID_UI_ACTIONS,
+  UI_RESOURCE_URI,
+  UI_RESOURCE_MIME,
   MAX_CONCURRENT_AGENTS,
   DEFAULT_WAIT_TIMEOUT_MS,
   MIN_WAIT_TIMEOUT_MS,
@@ -839,5 +949,8 @@ module.exports = {
   parseBoardBuffer,
   filterBoardEntries,
   parseJsonRpcLine,
+  validateUiActionArgs,
+  extractImagePathsFromText,
+  parseWorkerEventRecord,
   truncateResultText,
 };
