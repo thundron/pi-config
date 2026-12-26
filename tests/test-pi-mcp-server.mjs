@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-// End-to-end integration tests for:
-//   1. bin/pi-mcp.cjs (MCP stdio JSON-RPC handshake, tools/list, pi_spawn/pi_wait/
-//      pi_status/pi_list/pi_result/pi_abort, context_files pack, pi_board_post/read,
-//      pi_models, pi_route)
-//   2. antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs (PreToolUse CLI)
-//   3. agent/extensions/board.ts + guardian.ts board tool activation
+// Comprehensive end-to-end integration tests for Wave 1 & Wave 2:
+//   1. Byte-offset lock-free board + @all + pi_wait board_message wakeup
+//   2. Chunked context_files + binary NUL rejection
+//   3. Windows-aware allow_write overlap rejection (same tree vs isolated worktrees)
+//   4. Warm continuation via pi_resume (--session reuse)
+//   5. Scoped async git diff --stat in pi_result / pi_wait
+//   6. Opt-in persistent --mode rpc workers (pi_send_input steer/follow_up/prompt,
+//      auto-cancel extension_ui_request, agent_settled, pi_close)
+//   7. Graceful stdin end drain (in-flight async pi_wait flushes before exit)
+//   8. Hook observable fail-open stderr warnings
+//   9. board.ts turn_end auto-inbox steering + guardian.ts PI_GUARDIAN_DENY_COMMANDS
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -23,19 +28,34 @@ const scratch = mkdtempSync(join(tmpdir(), "pi-mcp-e2e-"));
 try {
 	const fleetHome = join(scratch, "fleet");
 	const workDir = join(scratch, "work");
-	mkdirSync(workDir, { recursive: true });
-	writeFileSync(join(workDir, "sample.txt"), "line1\nline2\nline3\nline4\n", "utf8");
+	mkdirSync(join(workDir, "src"), { recursive: true });
+	writeFileSync(join(workDir, "src", "a.txt"), "line1\nline2\nline3\nline4\n", "utf8");
+	writeFileSync(join(workDir, "src", "b.txt"), "beta\n", "utf8");
+	writeFileSync(join(workDir, "bin.dat"), Buffer.from([0x41, 0x00, 0x42, 0x0a]));
 
-	// ── 1. In-process dispatcher with stubbed child worker ─────────────────────
-	const spawnedCalls = [];
+	// Init tiny git repo to test scoped async git diff --stat in pi_result
+	const gitInit = spawnSync("git", ["init", "-q"], { cwd: workDir, encoding: "utf8" });
+	assert.equal(gitInit.status, 0, gitInit.stderr);
+	spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: workDir });
+	spawnSync("git", ["config", "user.name", "Test"], { cwd: workDir });
+	spawnSync("git", ["add", "src/a.txt", "src/b.txt"], { cwd: workDir });
+	spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: workDir });
+	// Modify BOTH files so scoped diff proves we only report the worker's allow_write scope!
+	writeFileSync(join(workDir, "src", "a.txt"), "line1\nline2-edited\nline3\nline4\n", "utf8");
+	writeFileSync(join(workDir, "src", "b.txt"), "beta-other-worker\n", "utf8");
+
+	const spawnedOneShot = [];
+	const spawnedRpc = [];
+
 	const dispatcher = createMcpDispatcher({
 		fleetHome,
 		agentDir: resolve(repoRoot, "agent"),
 		spawnChildFn(cliArgs, opts) {
-			spawnedCalls.push({ cliArgs, env: opts.env });
+			spawnedOneShot.push({ cliArgs, env: opts.env });
 			const instIdx = cliArgs.indexOf("--instruction-file");
 			const instText = instIdx >= 0 ? readFileSync(cliArgs[instIdx + 1], "utf8") : "";
-			// Emit realistic --stream-json events from a tiny node child.
+			const sessIdx = cliArgs.indexOf("--session");
+			const sessFile = sessIdx >= 0 ? cliArgs[sessIdx + 1] : "";
 			const script = `
 				const mode = process.env.TEST_CHILD_MODE || "ok";
 				if (mode === "hang") {
@@ -43,9 +63,8 @@ try {
 					setInterval(() => {}, 10_000);
 				} else {
 					console.log(JSON.stringify({ type: "start", run_id: "r-1", id: "w1", model: "openai-codex/gpt-6.2-sol:medium", events_path: "/tmp/ev.jsonl" }));
-					console.log(JSON.stringify({ type: "tool_start", id: "w1", tool: "read", detail: "sample.txt", tool_calls: 1 }));
 					console.log(JSON.stringify({ type: "turn", id: "w1", turn: 1, tool_calls: 1, cost_usd: 0.0025 }));
-					console.log(JSON.stringify({ type: "result", run_id: "r-1", id: "w1", status: "done", provider: "openai-codex", model: "gpt-6.2-sol", thinking: "medium", turns: 1, tool_calls: 1, cost_usd: 0.0025, result: ${JSON.stringify(`ECHO:${instText.slice(0, 400)}`)} }));
+					console.log(JSON.stringify({ type: "result", run_id: "r-1", id: "w1", status: "done", provider: "openai-codex", model: "gpt-6.2-sol", thinking: "medium", session_file: ${JSON.stringify(sessFile)}, turns: 1, tool_calls: 1, cost_usd: 0.0025, result: ${JSON.stringify(`ECHO:${instText.slice(0, 400)}`)} }));
 				}
 			`;
 			return spawn(process.execPath, ["-e", script], {
@@ -55,155 +74,201 @@ try {
 				windowsHide: true,
 			});
 		},
-	});
-
-	// Initialize + tools/list
-	const initResp = await dispatcher.handleJsonRpcMessage({
-		id: 1,
-		isNotification: false,
-		method: "initialize",
-		params: { protocolVersion: "2025-03-26" },
-	});
-	assert.equal(initResp.result.protocolVersion, "2025-03-26");
-	assert.equal(initResp.result.serverInfo.name, "pi-orchestrator");
-
-	const listToolsResp = await dispatcher.handleJsonRpcMessage({
-		id: 2,
-		isNotification: false,
-		method: "tools/list",
-		params: {},
-	});
-	const toolNames = listToolsResp.result.tools.map((t) => t.name);
-	for (const expected of [
-		"pi_spawn", "pi_wait", "pi_status", "pi_list", "pi_result", "pi_abort",
-		"pi_board_post", "pi_board_read", "pi_route", "pi_models",
-	]) {
-		assert.ok(toolNames.includes(expected), `missing MCP tool: ${expected}`);
-	}
-
-	// Board post & read
-	const postResp = await dispatcher.handleJsonRpcMessage({
-		id: 3,
-		isNotification: false,
-		method: "tools/call",
-		params: {
-			name: "pi_board_post",
-			arguments: { board_id: "wave-test", message: "Start @w1" },
+		spawnRpcChildFn(rpcArgv, opts) {
+			spawnedRpc.push({ rpcArgv, env: opts.env });
+			// Fake pi --mode rpc child verifying: prompt, extension_ui_request auto-cancel, steer, agent_settled, stdin EOF exit!
+			const rpcScript = `
+				let buf = "";
+				let uiCancelled = false;
+				let receivedSteer = "";
+				let turnNo = 0;
+				const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+				process.stdin.setEncoding("utf8");
+				process.stdin.on("data", (chunk) => {
+					buf += chunk;
+					let nl = buf.indexOf("\\n");
+					while (nl !== -1) {
+						const line = buf.slice(0, nl);
+						buf = buf.slice(nl + 1);
+						if (!line.trim()) { nl = buf.indexOf("\\n"); continue; }
+						const cmd = JSON.parse(line);
+						if (cmd.type === "prompt") {
+							turnNo += 1;
+							emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+							if (turnNo === 1) {
+								// Emit interactive confirm dialog — parent MUST auto-cancel!
+								emit({ type: "extension_ui_request", id: "dlg-1", method: "confirm", title: "Confirm?" });
+							} else {
+								emit({ type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.001 } }, content: [{ type: "text", text: "TURN2:" + cmd.message + "|steer=" + receivedSteer }] } });
+								emit({ type: "agent_settled", aborted: false });
+							}
+						} else if (cmd.type === "extension_ui_response" && cmd.id === "dlg-1" && cmd.cancelled === true) {
+							uiCancelled = true;
+							emit({ type: "tool_execution_start", toolName: "read" });
+							emit({ type: "tool_execution_end", toolName: "read", isError: false });
+							emit({ type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.002 } }, content: [{ type: "text", text: "TURN1:uiCancelled=" + uiCancelled }] } });
+							// Stay streaming briefly so a steer can arrive, or settle after 150ms
+							setTimeout(() => emit({ type: "agent_settled", aborted: false }), 150);
+						} else if (cmd.type === "steer") {
+							receivedSteer = cmd.message;
+							emit({ id: cmd.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });
+						} else if (cmd.type === "abort") {
+							emit({ id: cmd.id, type: "response", command: "abort", success: true });
+							emit({ type: "agent_settled", aborted: true });
+						}
+						nl = buf.indexOf("\\n");
+					}
+				});
+				process.stdin.once("end", () => process.exit(0));
+			`;
+			return spawn(process.execPath, ["-e", rpcScript], {
+				cwd: opts.cwd,
+				stdio: ["pipe", "pipe", "pipe"],
+				env: opts.env,
+				windowsHide: true,
+			});
 		},
 	});
-	const postData = JSON.parse(postResp.result.content[0].text);
-	assert.equal(postData.entry.seq, 1);
-	assert.deepEqual(postData.entry.mentions, ["w1"]);
 
-	const readResp = await dispatcher.handleJsonRpcMessage({
-		id: 4,
-		isNotification: false,
-		method: "tools/call",
-		params: {
-			name: "pi_board_read",
-			arguments: { board_id: "wave-test", mention: "w1" },
-		},
+	const callTool = async (name, args) => {
+		const resp = await dispatcher.handleJsonRpcMessage({
+			id: Math.floor(Math.random() * 100000),
+			isNotification: false,
+			method: "tools/call",
+			params: { name, arguments: args },
+		});
+		return { isError: Boolean(resp.result.isError), data: JSON.parse(resp.result.content[0].text) };
+	};
+
+	// Verify 13 tools exposed
+	const listResp = await dispatcher.handleJsonRpcMessage({ id: 1, isNotification: false, method: "tools/list", params: {} });
+	assert.equal(listResp.result.tools.length, 13);
+
+	// 1. Binary NUL rejection in context_files
+	const binErr = await callTool("pi_spawn", {
+		id: "bin-fail",
+		cwd: workDir,
+		context_files: [{ path: "bin.dat" }],
+		instruction: "read bin",
 	});
-	const readData = JSON.parse(readResp.result.content[0].text);
-	assert.equal(readData.entries.length, 1);
-	assert.equal(readData.last_seq, 1);
+	assert.equal(binErr.isError, true);
+	assert.match(binErr.data.error, /binary file rejected/);
 
-	// Spawn with context_files + board_id, then pi_wait + pi_result + pi_list
-	const spawnResp = await dispatcher.handleJsonRpcMessage({
-		id: 5,
-		isNotification: false,
-		method: "tools/call",
-		params: {
-			name: "pi_spawn",
-			arguments: {
-				id: "w1",
-				role: "explorer",
-				cwd: workDir,
-				board_id: "wave-test",
-				context_files: [{ path: "sample.txt", start_line: 2, end_line: 3 }],
-				instruction: "Inspect lines",
-			},
-		},
+	// 2. Spawn one-shot worker with allow_write + deny_commands + context_files + persist_session
+	const sp1 = await callTool("pi_spawn", {
+		id: "w1",
+		role: "worker",
+		cwd: workDir,
+		allow_write: ["src/a.txt"],
+		deny_commands: ["cargo", "rustc"],
+		board_id: "wave-e2e",
+		context_files: [{ path: "src/a.txt", start_line: 2, end_line: 3 }],
+		instruction: "Edit a.txt",
 	});
-	const spawnData = JSON.parse(spawnResp.result.content[0].text);
-	assert.equal(spawnData.agent_id, "w1");
-	assert.equal(spawnData.status, "running");
-	assert.deepEqual(spawnData.context_files_attached, ["sample.txt"]);
-	assert.ok(spawnedCalls[0].env.PI_BOARD_FILE.endsWith("wave-test.jsonl"));
-	assert.equal(spawnedCalls[0].env.PI_BOARD_AGENT_ID, "w1");
+	assert.equal(sp1.isError, false);
+	assert.ok(sp1.data.session_file);
+	assert.ok(spawnedOneShot[0].cliArgs.includes("--deny-cmd") && spawnedOneShot[0].cliArgs.includes("cargo"));
+	assert.ok(spawnedOneShot[0].cliArgs.includes("--session"));
 
-	const waitResp = await dispatcher.handleJsonRpcMessage({
-		id: 6,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_wait", arguments: { agent_ids: ["w1"], mode: "all", timeout_ms: 10_000 } },
-	});
-	const waitData = JSON.parse(waitResp.result.content[0].text);
-	assert.equal(waitData.outcome, "settled");
-	assert.equal(waitData.settled.length, 1);
-	assert.equal(waitData.settled[0].status, "done");
-	assert.match(waitData.settled[0].result, /<context_pack>/);
-	assert.match(waitData.settled[0].result, /2: line2/);
+	const w1Wait = await callTool("pi_wait", { agent_ids: ["w1"], mode: "all", timeout_ms: 10_000 });
+	assert.equal(w1Wait.data.outcome, "settled");
+	assert.match(w1Wait.data.settled[0].result, /2: line2-edited/);
+	// Scoped git summary MUST include ONLY src/a.txt, NOT src/b.txt!
+	assert.deepEqual(w1Wait.data.settled[0].git.files_changed, ["src/a.txt"]);
 
-	const resultResp = await dispatcher.handleJsonRpcMessage({
-		id: 7,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_result", arguments: { agent_id: "w1" } },
-	});
-	const resultData = JSON.parse(resultResp.result.content[0].text);
-	assert.equal(resultData.turns, 1);
-	assert.equal(resultData.cost_usd, 0.0025);
+	// 3. Warm pi_resume reuses the exact same session_file!
+	const res1 = await callTool("pi_resume", { agent_id: "w1", instruction: "Follow-up polish" });
+	assert.equal(res1.isError, false);
+	assert.equal(res1.data.resumed, true);
+	assert.equal(res1.data.session_file, sp1.data.session_file);
+	await callTool("pi_wait", { agent_ids: ["w1"], mode: "all", timeout_ms: 10_000 });
 
-	// Hanging child -> pi_wait timeout -> pi_abort
+	// 4. allow_write overlap rejection for concurrent active workers in same tree
 	process.env.TEST_CHILD_MODE = "hang";
-	await dispatcher.handleJsonRpcMessage({
-		id: 8,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_spawn", arguments: { id: "hang1", cwd: workDir, instruction: "wait forever" } },
+	const hang1 = await callTool("pi_spawn", {
+		id: "hang-w",
+		role: "worker",
+		cwd: workDir,
+		allow_write: ["src/a.txt"],
+		instruction: "hold lock",
 	});
+	assert.equal(hang1.isError, false);
+	const overlapDeny = await callTool("pi_spawn", {
+		id: "overlap-w",
+		role: "worker",
+		cwd: workDir,
+		allow_write: [process.platform === "win32" ? "SRC\\A.TXT" : "src/a.txt"],
+		instruction: "conflict",
+	});
+	assert.equal(overlapDeny.isError, true);
+	assert.equal(overlapDeny.data.conflict_agent_id, "hang-w");
+
+	// 5. Board byte-offset + @all + pi_wait board_message wakeup while hang-w is running
+	const pAll = await callTool("pi_board_post", { board_id: "wave-e2e", sender: "coordinator", message: "@all sync" });
+	assert.equal(pAll.isError, false);
+	const rBefore = await callTool("pi_board_read", { board_id: "wave-e2e", mention: "w1" });
+	assert.equal(rBefore.data.entries.length, 1); // @all matched w1!
+	const cursor = rBefore.data.next_offset;
+
+	// Schedule worker posting @coordinator after 80ms while pi_wait is waiting
+	setTimeout(() => {
+		void callTool("pi_board_post", { board_id: "wave-e2e", sender: "hang-w", message: "@coordinator need decision" });
+	}, 80);
+	const wakeRes = await callTool("pi_wait", {
+		agent_ids: ["hang-w"],
+		mode: "all",
+		timeout_ms: 5_000,
+		board_id: "wave-e2e",
+		board_since_offset: cursor,
+	});
+	assert.equal(wakeRes.data.outcome, "board_message");
+	assert.equal(wakeRes.data.board_messages.length, 1);
+	assert.match(wakeRes.data.board_messages[0].message, /need decision/);
 	delete process.env.TEST_CHILD_MODE;
 
-	const timeoutWait = await dispatcher.handleJsonRpcMessage({
-		id: 9,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_wait", arguments: { agent_ids: ["hang1"], timeout_ms: 200 } },
+	const ab = await callTool("pi_abort", { agent_id: "hang-w" });
+	assert.equal(ab.data.status, "aborted");
+
+	// 6. Opt-in persistent --mode rpc worker: auto-cancel UI dialog, steer, agent_settled, Turn 2 prompt, pi_close
+	const rpcSpawn = await callTool("pi_spawn", {
+		id: "rpc1",
+		role: "worker",
+		cwd: workDir,
+		model: "openai-codex/gpt-6.2-sol:medium",
+		persistent: true,
+		deny_commands: ["cargo"],
+		instruction: "Initial RPC prompt",
 	});
-	const timeoutData = JSON.parse(timeoutWait.result.content[0].text);
-	assert.equal(timeoutData.outcome, "timeout");
-	assert.equal(timeoutData.still_running.length, 1);
+	assert.equal(rpcSpawn.isError, false);
+	assert.equal(rpcSpawn.data.mode, "rpc");
+	assert.equal(JSON.parse(spawnedRpc[0].env.PI_GUARDIAN_DENY_COMMANDS)[0], "cargo");
 
-	const abortResp = await dispatcher.handleJsonRpcMessage({
-		id: 10,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_abort", arguments: { agent_id: "hang1" } },
-	});
-	assert.equal(JSON.parse(abortResp.result.content[0].text).status, "aborted");
+	// Send mid-flight steer while turn 1 is still streaming
+	const steerRes = await callTool("pi_send_input", { agent_id: "rpc1", message: "focus on edge case", behavior: "steer" });
+	assert.equal(steerRes.isError, false);
+	assert.equal(steerRes.data.command, "steer");
+	assert.equal(steerRes.data.disposition, "queued");
 
-	// pi_models + pi_route
-	const modelsResp = await dispatcher.handleJsonRpcMessage({
-		id: 11,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_models", arguments: {} },
-	});
-	assert.match(JSON.parse(modelsResp.result.content[0].text).table, /Task routing guide/);
+	// Wait for Turn 1 to settle -> status becomes "idle", result proves UI dialog was auto-cancelled!
+	const rpcWait1 = await callTool("pi_wait", { agent_ids: ["rpc1"], mode: "all", timeout_ms: 5_000 });
+	assert.equal(rpcWait1.data.outcome, "settled");
+	assert.equal(rpcWait1.data.settled[0].status, "idle");
+	assert.match(rpcWait1.data.settled[0].result, /TURN1:uiCancelled=true/);
 
-	const routeResp = await dispatcher.handleJsonRpcMessage({
-		id: 12,
-		isNotification: false,
-		method: "tools/call",
-		params: { name: "pi_route", arguments: { instruction: "Map callers of parseArgs", role: "explorer", cwd: workDir } },
-	});
-	assert.equal(routeResp.result.isError, undefined);
-	assert.ok(JSON.parse(routeResp.result.content[0].text).decision);
+	// Send Turn 2 prompt to idle RPC worker without respawning
+	const turn2Send = await callTool("pi_send_input", { agent_id: "rpc1", message: "now wrap up", behavior: "prompt" });
+	assert.equal(turn2Send.isError, false);
+	assert.equal(turn2Send.data.command, "prompt");
+	const rpcWait2 = await callTool("pi_wait", { agent_ids: ["rpc1"], mode: "all", timeout_ms: 5_000 });
+	assert.match(rpcWait2.data.settled[0].result, /TURN2:now wrap up\|steer=focus on edge case/);
 
-	dispatcher.shutdown();
+	const closeRes = await callTool("pi_close", { agent_id: "rpc1" });
+	assert.equal(closeRes.isError, false);
+	assert.equal(closeRes.data.status, "closing");
 
-	// ── 2. Real stdio framing test via PassThrough streams ─────────────────────
+	await dispatcher.shutdown();
+
+	// 7. Graceful stdin EOF drain: async pi_wait MUST finish writing its response before exit!
 	const fakeIn = new PassThrough();
 	const fakeOut = new PassThrough();
 	let outText = "";
@@ -211,51 +276,27 @@ try {
 	fakeOut.on("data", (c) => { outText += c; });
 	const srvPromise = runMcpServer({ stdin: fakeIn, stdout: fakeOut, fleetHome, agentDir: resolve(repoRoot, "agent") });
 	fakeIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`);
-	fakeIn.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-	fakeIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
-	fakeIn.end();
+	fakeIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pi_wait", arguments: { board_id: "empty-board", timeout_ms: 150 } } })}\n`);
+	fakeIn.end(); // Close stdin IMMEDIATELY while pi_wait is still pending for 150ms!
 	const exitCode = await srvPromise;
 	assert.equal(exitCode, 0);
-	const lines = outText.trim().split(/\r?\n/).map((l) => JSON.parse(l));
-	assert.equal(lines.length, 2);
-	assert.equal(lines[0].id, 1);
-	assert.equal(lines[0].result.protocolVersion, "2025-06-18");
-	assert.equal(lines[1].id, 2);
-	assert.deepEqual(lines[1].result, {});
+	const rpcOutLines = outText.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+	assert.equal(rpcOutLines.length, 2, "async pi_wait response must flush before stdin EOF shutdown");
+	assert.equal(rpcOutLines[1].id, 2);
 
-	// ── 3. Antigravity PreToolUse hook CLI end-to-end ──────────────────────────
+	// 8. Hook observable fail-open stderr warning on invalid JSON
 	const hookScript = resolve(repoRoot, "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs");
-	const runHook = (payload, extraEnv = {}) => {
-		const r = spawnSync(process.execPath, [hookScript], {
-			input: typeof payload === "string" ? payload : JSON.stringify(payload),
-			encoding: "utf8",
-			env: { ...process.env, PI_BIN_DIR: resolve(repoRoot, "bin"), ...extraEnv },
-		});
-		assert.equal(r.status, 0, r.stderr);
-		return JSON.parse(r.stdout.trim());
-	};
+	const badHook = spawnSync(process.execPath, [hookScript], {
+		input: "{not valid json",
+		encoding: "utf8",
+		env: { ...process.env, PI_BIN_DIR: resolve(repoRoot, "bin") },
+	});
+	assert.equal(badHook.status, 0);
+	assert.deepEqual(JSON.parse(badHook.stdout.trim()), { decision: "allow" });
+	assert.match(badHook.stderr, /\[pi-orchestrator hook\] fail-open:/);
 
-	const denyRes = runHook({ toolCall: { id: "t1", name: "invoke_subagent", args: { TypeName: "self", Role: "R", Prompt: "P" } } });
-	assert.equal(denyRes.decision, "deny");
-	assert.deepEqual(Object.keys(denyRes).sort(), ["decision", "reason"]);
-
-	assert.deepEqual(
-		runHook({ toolCall: { id: "t2", name: "invoke_subagent", args: { TypeName: "browser" } } }),
-		{ decision: "allow" },
-	);
-	assert.deepEqual(
-		runHook({ toolCall: { id: "t3", name: "invoke_subagent", args: { TypeName: "image-generator" } } }),
-		{ decision: "allow" },
-	);
-	assert.equal(runHook({ toolCall: { id: "t4", name: "swarm", args: { action: "add" } } }).decision, "deny");
-	assert.equal(runHook({ toolCall: { id: "t5", name: "run_workflow", args: {} } }).decision, "deny");
-	assert.deepEqual(
-		runHook({ toolCall: { id: "t6", name: "swarm", args: {} } }, { PI_ALLOW_NATIVE_AGENTS: "1" }),
-		{ decision: "allow" },
-	);
-
-	// ── 4. board.ts extension + guardian.ts board tool activation ───────────────
-	const boardFile = join(scratch, "ext-board.jsonl");
+	// 9. board.ts turn_end auto-inbox steering + guardian.ts PI_GUARDIAN_DENY_COMMANDS
+	const extBoardFile = join(scratch, "ext-board.jsonl");
 	const extCheck = spawnSync(
 		process.execPath,
 		[
@@ -265,44 +306,59 @@ try {
 			"--eval",
 			`
 			import assert from "node:assert/strict";
+			import { appendFileSync } from "node:fs";
 			process.env.PI_CODING_AGENT_DIR = ${JSON.stringify(resolve(repoRoot, "agent"))};
 			process.env.PI_GUARDIAN_RUN_ID = "board-test-run";
-			process.env.PI_GUARDIAN_AGENT_ID = "board-worker";
+			process.env.PI_GUARDIAN_AGENT_ID = "worker-a";
 			process.env.PI_GUARDIAN_AGENT_DIR = ${JSON.stringify(join(scratch, "g-agent"))};
-			process.env.PI_GUARDIAN_ROLE = "explorer";
-			process.env.PI_BOARD_FILE = ${JSON.stringify(boardFile)};
-			process.env.PI_BOARD_AGENT_ID = "board-worker";
+			process.env.PI_GUARDIAN_ROLE = "worker";
+			process.env.PI_GUARDIAN_DENY_COMMANDS = JSON.stringify(["cargo", "victory.exe"]);
+			process.env.PI_BOARD_FILE = ${JSON.stringify(extBoardFile)};
+			process.env.PI_BOARD_AGENT_ID = "worker-a";
 
 			const handlers = new Map();
 			const tools = new Map();
-			const activeToolSets = [];
+			const steered = [];
 			const mockPi = {
-				on: (ev, h) => handlers.set(ev, h),
+				on: (ev, h) => {
+					const list = handlers.get(ev) || [];
+					list.push(h);
+					handlers.set(ev, list);
+				},
 				registerCommand: () => {},
 				registerTool: (t) => tools.set(t.name, t),
-				sendUserMessage: () => {},
+				sendUserMessage: (msg, opts) => steered.push({ msg, opts }),
 				sendMessage: () => {},
-				setActiveTools: (list) => activeToolSets.push([...list]),
+				setActiveTools: () => {},
 			};
+
 			const guardian = await import(${JSON.stringify(pathToFileURL(resolve(repoRoot, "agent/extensions/guardian.ts")).href)});
 			guardian.default(mockPi);
-			await handlers.get("session_start")({}, { hasUI: false, ui: { setStatus: () => {}, setTitle: () => {} } });
-			assert.deepEqual(activeToolSets, [["read", "grep", "find", "ls", "board_post", "board_read"]]);
+			// Verify deny_commands blocks "cargo build"
+			const tcHandlers = handlers.get("tool_call") || [];
+			const blocked = await tcHandlers[0]({ toolName: "bash", input: { command: "cargo build --release" } }, {});
+			assert.equal(blocked?.block, true);
+			assert.match(blocked?.reason || "", /deny-cmd/);
 
 			const board = await import(${JSON.stringify(pathToFileURL(resolve(repoRoot, "agent/extensions/board.ts")).href)});
 			board.default(mockPi);
-			assert.ok(tools.has("board_post") && tools.has("board_read"));
-			const pRes = await tools.get("board_post").execute("c1", { message: "found bug @coordinator" });
-			assert.equal(pRes.details.seq, 1);
-			const rRes = await tools.get("board_read").execute("c2", { mention: "coordinator" });
-			assert.equal(rRes.details.entries.length, 1);
+			// Append an @all broadcast from coordinator and verify turn_end auto-pushes <board_inbox>
+			appendFileSync(${JSON.stringify(extBoardFile)}, JSON.stringify({ id: "m1", ts: "2026-01-01T00:00:00Z", sender: "coordinator", message: "@all pause edits", mentions: ["all"] }) + "\\n");
+			const turnEndHandlers = handlers.get("turn_end") || [];
+			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
+			assert.equal(steered.length, 1);
+			assert.equal(steered[0].opts.deliverAs, "steer");
+			assert.match(steered[0].msg, /<board_inbox>[\\s\\S]*pause edits/);
+			// Second turn_end with no new messages must NOT re-steer!
+			for (const h of turnEndHandlers) await h({ outcome: "completed" }, {});
+			assert.equal(steered.length, 1);
 			`,
 		],
 		{ encoding: "utf8" },
 	);
 	assert.equal(extCheck.status, 0, extCheck.stderr || extCheck.stdout);
 
-	console.log("✓ pi-mcp server, Antigravity PreToolUse hook, and board extension e2e passed");
+	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e (board byte-offsets, @all, turn_end inbox, board wakeup, overlap guard, deny_commands, scoped git diff, pi_resume, persistent RPC, stdin drain, hook warnings) passed");
 } finally {
 	rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }

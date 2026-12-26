@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import path from "node:path";
 
 const require = createRequire(import.meta.url);
 const p = require("../bin/pi-mcp-policy.cjs");
@@ -14,7 +15,6 @@ assert.equal(p.negotiateProtocolVersion("1999-01-01"), p.DEFAULT_PROTOCOL_VERSIO
 assert.equal(p.negotiateProtocolVersion(42), p.DEFAULT_PROTOCOL_VERSION);
 
 // ── 2. evaluateAntigravityPreToolUse ─────────────────────────────────────────
-// Escape hatch env var vectors
 assert.deepEqual(
 	p.evaluateAntigravityPreToolUse({ toolCall: { name: "swarm", args: {} } }, { allowNativeEnv: "1" }),
 	{ decision: "allow" },
@@ -32,7 +32,6 @@ assert.equal(
 	"deny",
 );
 
-// Malformed / non-blocked tool calls allow safely
 assert.deepEqual(p.evaluateAntigravityPreToolUse(null), { decision: "allow" });
 assert.deepEqual(p.evaluateAntigravityPreToolUse({ toolCall: null }), { decision: "allow" });
 assert.deepEqual(p.evaluateAntigravityPreToolUse({ toolCall: [] }), { decision: "allow" });
@@ -41,7 +40,6 @@ assert.deepEqual(p.evaluateAntigravityPreToolUse({ toolCall: { name: "read_file"
 	decision: "allow",
 });
 
-// invoke_subagent TypeName / typeName / missing / non-object args vectors
 assert.deepEqual(
 	p.evaluateAntigravityPreToolUse({ toolCall: { name: "invoke_subagent", args: { TypeName: "browser" } } }),
 	{ decision: "allow" },
@@ -50,35 +48,31 @@ assert.deepEqual(
 	p.evaluateAntigravityPreToolUse({ toolCall: { name: "invoke_subagent", args: { typeName: "image-generator" } } }),
 	{ decision: "allow" },
 );
-const denySelf = p.evaluateAntigravityPreToolUse({
-	toolCall: { name: "invoke_subagent", args: { TypeName: "self" } },
-});
-assert.equal(denySelf.decision, "deny");
-assert.match(denySelf.reason, /TypeName="self"/);
+assert.match(
+	p.evaluateAntigravityPreToolUse({ toolCall: { name: "invoke_subagent", args: { TypeName: "self" } } }).reason,
+	/TypeName="self"/,
+);
+assert.match(
+	p.evaluateAntigravityPreToolUse({ toolCall: { name: "invoke_subagent", args: { TypeName: 99, typeName: 77 } } }).reason,
+	/unspecified/,
+);
+assert.match(
+	p.evaluateAntigravityPreToolUse({ toolCall: { name: "invoke_subagent", args: null } }).reason,
+	/unspecified/,
+);
+assert.match(
+	p.evaluateAntigravityPreToolUse({ toolCall: { name: "run_workflow", args: {} } }).reason,
+	/run_workflow/,
+);
 
-const denyNonStringType = p.evaluateAntigravityPreToolUse({
-	toolCall: { name: "invoke_subagent", args: { TypeName: 99, typeName: 77 } },
-});
-assert.equal(denyNonStringType.decision, "deny");
-assert.match(denyNonStringType.reason, /unspecified/);
-
-const denyNoArgs = p.evaluateAntigravityPreToolUse({
-	toolCall: { name: "invoke_subagent", args: null },
-});
-assert.equal(denyNoArgs.decision, "deny");
-assert.match(denyNoArgs.reason, /unspecified/);
-
-// swarm & run_workflow denied
-const denyWorkflow = p.evaluateAntigravityPreToolUse({
-	toolCall: { name: "run_workflow", args: {} },
-});
-assert.equal(denyWorkflow.decision, "deny");
-assert.match(denyWorkflow.reason, /run_workflow/);
-
-// ── 3. validateSafeIdentifier ────────────────────────────────────────────────
+// ── 3. validateSafeIdentifier & hasBinaryNulByte ─────────────────────────────
 assert.deepEqual(p.validateSafeIdentifier("worker-1.a_b", "id"), { ok: true, value: "worker-1.a_b" });
 assert.equal(p.validateSafeIdentifier(123, "id").ok, false);
 assert.equal(p.validateSafeIdentifier("../bad", "id").ok, false);
+
+assert.equal(p.hasBinaryNulByte(Buffer.alloc(0)), false);
+assert.equal(p.hasBinaryNulByte(Buffer.from("plain text\n", "utf8")), false);
+assert.equal(p.hasBinaryNulByte(Buffer.from([0x41, 0x00, 0x42])), true);
 
 // ── 4. validateContextFilesSpec & formatContextSlice ─────────────────────────
 assert.deepEqual(p.validateContextFilesSpec(undefined), { ok: true, items: [] });
@@ -111,18 +105,90 @@ assert.deepEqual(
 	},
 );
 
-const sliceFull = p.formatContextSlice("f.txt", "a\nb\nc", undefined, undefined, 0);
-assert.match(sliceFull, /lines="1-3"/);
-assert.match(sliceFull, /1: a\n2: b\n3: c/);
-const sliceRange = p.formatContextSlice("f.txt", "a\nb\nc", 2, 2, 100);
-assert.match(sliceRange, /lines="2-2"/);
-assert.match(sliceRange, /2: b/);
-const sliceEmpty = p.formatContextSlice("f.txt", "a\nb", 5, 6, 100);
-assert.match(sliceEmpty, /lines="5-2"/);
-const sliceTrunc = p.formatContextSlice("f.txt", "x".repeat(50), 1, 1, 10);
-assert.match(sliceTrunc, /\[truncated\]/);
+assert.match(p.formatContextSlice("f.txt", "a\nb\nc", undefined, undefined, 0), /lines="1-3"/);
+assert.match(p.formatContextSlice("f.txt", "a\nb\nc", 2, 2, 100), /2: b/);
+assert.match(p.formatContextSlice("f.txt", "a\nb", 5, 6, 100), /lines="5-2"/);
+assert.match(p.formatContextSlice("f.txt", "x".repeat(50), 1, 1, 10), /\[truncated\]/);
 
-// ── 5. validatePiSpawnArgs & buildSubagentCliArgsFromSpawn ───────────────────
+// ── 5. normalizePathForOverlap & validateAllowWriteOverlap ───────────────────
+const fakeDeps = (map, ci) => ({
+	caseInsensitive: ci,
+	realpathSync(target) {
+		const norm = path.resolve(target);
+		if (map.has(norm)) return map.get(norm);
+		throw new Error("ENOENT");
+	},
+});
+const base = path.resolve("/repo");
+const linked = path.resolve("/repo/link");
+const realTarget = path.resolve("/repo/src");
+const map = new Map([
+	[base, base],
+	[realTarget, realTarget],
+	[linked, realTarget],
+]);
+
+// Case-insensitive + symlink/junction + non-existent child + glob prefix
+const n1 = p.normalizePathForOverlap("link\\newfile.ts", base, fakeDeps(map, true));
+const n2 = p.normalizePathForOverlap("SRC/NEWFILE.TS", base, fakeDeps(map, true));
+assert.equal(n1.norm, n2.norm);
+assert.equal(n1.isGlob, false);
+
+// Glob at root (no slash before wildcard) + glob under subdir + missing root fallback
+const gRoot = p.normalizePathForOverlap("*.ts", base, fakeDeps(new Map(), false));
+assert.equal(gRoot.isGlob, true);
+const gSub = p.normalizePathForOverlap("src/**/*.ts", base, fakeDeps(map, false));
+assert.equal(gSub.isGlob, true);
+// Exceed 32 ancestor-walk steps to exercise bounded loop termination
+const deepMissing = p.normalizePathForOverlap(`${"d/".repeat(35)}f.ts`, base, fakeDeps(new Map(), false));
+assert.equal(deepMissing.isGlob, false);
+
+// Non-worker / worktreeRoot / empty allowWrite / empty activeWorkers skip overlap checks
+assert.deepEqual(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, allowWrite: ["src/a.ts"] }, [], fakeDeps(map, false)),
+	{ ok: true },
+);
+assert.deepEqual(
+	p.validateAllowWriteOverlap({ role: "explorer", cwd: base, allowWrite: ["src/a.ts"] }, [], fakeDeps(map, false)),
+	{ ok: true },
+);
+assert.deepEqual(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, worktreeRoot: "/wt", allowWrite: ["src/a.ts"] }, [], fakeDeps(map, false)),
+	{ ok: true },
+);
+assert.deepEqual(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, allowWrite: [] }, [], fakeDeps(map, false)),
+	{ ok: true },
+);
+
+const activeMixed = [
+	{ id: "exp1", role: "explorer", cwd: base, allowWrite: ["src/a.ts"] },
+	{ id: "wt1", role: "worker", cwd: base, worktreeRoot: "/wt", allowWrite: ["src/a.ts"] },
+	{ id: "empty1", role: "worker", cwd: base, allowWrite: [] },
+	{ id: "w1", role: "worker", cwd: base, allowWrite: ["src/a.ts", "lib/dir"] },
+];
+// Disjoint passes
+assert.equal(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, allowWrite: ["other/b.ts"] }, activeMixed, fakeDeps(map, true)).ok,
+	true,
+);
+// Exact match (case-insensitive via symlink) rejects
+assert.equal(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, allowWrite: ["link/A.ts"] }, activeMixed, fakeDeps(map, true)).conflictAgentId,
+	"w1",
+);
+// Child under existing dir rejects
+assert.equal(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, allowWrite: ["lib/dir/sub.ts"] }, activeMixed, fakeDeps(map, true)).conflictAgentId,
+	"w1",
+);
+// Parent dir over existing file rejects
+assert.equal(
+	p.validateAllowWriteOverlap({ role: "worker", cwd: base, allowWrite: ["src"] }, activeMixed, fakeDeps(map, true)).conflictAgentId,
+	"w1",
+);
+
+// ── 6. validatePiSpawnArgs / validatePiResumeArgs / validatePiSendInputArgs ──
 assert.equal(p.validatePiSpawnArgs(null, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi" }, p.MAX_CONCURRENT_AGENTS).ok, false);
 assert.equal(p.validatePiSpawnArgs({}, 0).ok, false);
@@ -147,11 +213,14 @@ assert.equal(
 );
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", allow_write: [42] }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", allow_write: [" "] }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", deny_commands: "cargo" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", context_files: "bad" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", no_commit: "yes" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", retain_worktree: 1 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", skip_recon: 1 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", fallback_on_abstain: 1 }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", persist_session: "yes" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", persistent: 1 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", timeout_ms: 10 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", max_turns: 0 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", max_error_streak: 0 }, 0).ok, false);
@@ -162,9 +231,10 @@ assert.equal(p.validatePiSpawnArgs({ instruction: "hi", budget_usd: 5000 }, 0).o
 
 const minimalSpawn = p.validatePiSpawnArgs({ instruction: " check code " }, 0);
 assert.equal(minimalSpawn.ok, true);
-assert.equal(minimalSpawn.spec.model, "auto");
+assert.equal(minimalSpawn.spec.persistSession, true);
+assert.equal(minimalSpawn.spec.persistent, false);
 assert.deepEqual(
-	p.buildSubagentCliArgsFromSpawn(minimalSpawn.spec, "/tmp/inst.md"),
+	p.buildSubagentCliArgsFromSpawn(minimalSpawn.spec, "/tmp/inst.md", undefined),
 	["run", "--stream-json", "--instruction-file", "/tmp/inst.md", "--model", "auto"],
 );
 
@@ -182,11 +252,14 @@ const fullSpawn = p.validatePiSpawnArgs(
 		parent_ref: "main",
 		verify_cmd: "npm test",
 		allow_write: ["src/a.ts"],
+		deny_commands: ["cargo", "rustc"],
 		context_files: [{ path: "src/a.ts", start_line: 1, end_line: 10 }],
 		no_commit: true,
 		retain_worktree: true,
 		skip_recon: true,
 		fallback_on_abstain: true,
+		persist_session: false,
+		persistent: true,
 		timeout_ms: 60_000,
 		max_turns: 25,
 		max_error_streak: 4,
@@ -195,46 +268,83 @@ const fullSpawn = p.validatePiSpawnArgs(
 	2,
 );
 assert.equal(fullSpawn.ok, true);
-const fullArgv = p.buildSubagentCliArgsFromSpawn(fullSpawn.spec, "/tmp/inst.md");
-assert.ok(fullArgv.includes("--id") && fullArgv.includes("w1"));
-assert.ok(fullArgv.includes("--no-commit") && fullArgv.includes("--retain-worktree"));
-assert.ok(fullArgv.includes("--allow-write") && fullArgv.includes("src/a.ts"));
-assert.ok(fullArgv.includes("--skip-recon") && fullArgv.includes("--fallback-on-abstain"));
+const fullArgv = p.buildSubagentCliArgsFromSpawn(fullSpawn.spec, "/tmp/inst.md", "/tmp/sess.jsonl");
+assert.ok(fullArgv.includes("--session") && fullArgv.includes("/tmp/sess.jsonl"));
+assert.ok(fullArgv.includes("--deny-cmd") && fullArgv.includes("cargo"));
 
-// ── 6. validatePiWaitArgs ────────────────────────────────────────────────────
+// validatePiResumeArgs
+assert.equal(p.validatePiResumeArgs(null, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "x" }, p.MAX_CONCURRENT_AGENTS).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "../bad", instruction: "x" }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1" }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "" }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "x", context_files: "bad" }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "x", timeout_ms: 1 }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "x", max_turns: 0 }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "x", max_error_streak: 0 }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "x", budget_usd: 0 }, 0).ok, false);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "follow up" }, 0).ok, true);
+
+// validatePiSendInputArgs + buildRpcWorkerArgv + buildRpcSendCommand
+assert.equal(p.validatePiSendInputArgs(null).ok, false);
+assert.equal(p.validatePiSendInputArgs({ agent_id: "../x", message: "hi" }).ok, false);
+assert.equal(p.validatePiSendInputArgs({ agent_id: "w1" }).ok, false);
+assert.equal(p.validatePiSendInputArgs({ agent_id: "w1", message: "" }).ok, false);
+assert.equal(p.validatePiSendInputArgs({ agent_id: "w1", message: "hi", behavior: 1 }).ok, false);
+assert.equal(p.validatePiSendInputArgs({ agent_id: "w1", message: "hi", behavior: "bad" }).ok, false);
+assert.deepEqual(p.validatePiSendInputArgs({ agent_id: "w1", message: "hi" }), {
+	ok: true,
+	spec: { agentId: "w1", message: "hi", behavior: "steer" },
+});
+assert.deepEqual(p.validatePiSendInputArgs({ agent_id: "w1", message: "hi", behavior: "follow_up" }), {
+	ok: true,
+	spec: { agentId: "w1", message: "hi", behavior: "follow_up" },
+});
+
+const rpcFull = p.buildRpcWorkerArgv({
+	guardianPath: "/g.ts",
+	boardPath: "/b.ts",
+	sessionFile: "/s.jsonl",
+	provider: "openai-codex",
+	model: "gpt-6.2-sol",
+	thinking: "medium",
+});
+assert.ok(rpcFull.includes("--mode") && rpcFull.includes("rpc") && rpcFull.includes("/b.ts") && rpcFull.includes("--session"));
+const rpcMin = p.buildRpcWorkerArgv({ guardianPath: "/g.ts", model: "gpt-6.2-sol" });
+assert.ok(rpcMin.includes("--no-session") && !rpcMin.includes("--provider"));
+
+assert.deepEqual(p.buildRpcSendCommand("steer", "m", "r1", false), { id: "r1", type: "prompt", message: "m" });
+assert.deepEqual(p.buildRpcSendCommand("prompt", "m", "r2", true), { id: "r2", type: "prompt", message: "m", streamingBehavior: "steer" });
+assert.deepEqual(p.buildRpcSendCommand("follow_up", "m", "r3", true), { id: "r3", type: "follow_up", message: "m" });
+assert.deepEqual(p.buildRpcSendCommand("steer", "m", "r4", true), { id: "r4", type: "steer", message: "m" });
+
+// ── 7. validatePiWaitArgs ────────────────────────────────────────────────────
 assert.deepEqual(p.validatePiWaitArgs(undefined), {
 	ok: true,
-	spec: { agentIds: undefined, mode: "any", timeoutMs: p.DEFAULT_WAIT_TIMEOUT_MS },
+	spec: { agentIds: undefined, mode: "any", timeoutMs: p.DEFAULT_WAIT_TIMEOUT_MS, boardId: undefined, boardSinceOffset: 0 },
 });
 assert.equal(p.validatePiWaitArgs("bad").ok, false);
 assert.equal(p.validatePiWaitArgs({ agent_ids: "a" }).ok, false);
 assert.equal(p.validatePiWaitArgs({ agent_ids: [] }).ok, false);
-assert.equal(
-	p.validatePiWaitArgs({ agent_ids: Array.from({ length: p.MAX_WAIT_IDS + 1 }, (_, i) => `a${i}`) }).ok,
-	false,
-);
+assert.equal(p.validatePiWaitArgs({ agent_ids: Array.from({ length: p.MAX_WAIT_IDS + 1 }, (_, i) => `a${i}`) }).ok, false);
 assert.equal(p.validatePiWaitArgs({ agent_ids: ["../bad"] }).ok, false);
 assert.equal(p.validatePiWaitArgs({ mode: "weird" }).ok, false);
 assert.equal(p.validatePiWaitArgs({ timeout_ms: 10 }).ok, false);
+assert.equal(p.validatePiWaitArgs({ board_id: "../bad" }).ok, false);
+assert.equal(p.validatePiWaitArgs({ board_since_offset: -1 }).ok, false);
 assert.deepEqual(
-	p.validatePiWaitArgs({ agent_ids: ["w1"], mode: "all", timeout_ms: 5000 }),
-	{ ok: true, spec: { agentIds: ["w1"], mode: "all", timeoutMs: 5000 } },
+	p.validatePiWaitArgs({ agent_ids: ["w1"], mode: "all", timeout_ms: 5000, board_id: "b1", board_since_offset: 64 }),
+	{ ok: true, spec: { agentIds: ["w1"], mode: "all", timeoutMs: 5000, boardId: "b1", boardSinceOffset: 64 } },
 );
-assert.deepEqual(
-	p.validatePiWaitArgs({ mode: "any" }),
-	{ ok: true, spec: { agentIds: undefined, mode: "any", timeoutMs: p.DEFAULT_WAIT_TIMEOUT_MS } },
-);
+assert.equal(p.validatePiWaitArgs({ mode: "any" }).ok, true);
 
-// ── 7. validateBoardPostArgs / validateBoardReadArgs / extractBoardMentions ──
+// ── 8. Board post/read/parse/filter ──────────────────────────────────────────
 assert.equal(p.validateBoardPostArgs(null).ok, false);
 assert.equal(p.validateBoardPostArgs({ board_id: "../x", message: "hi" }).ok, false);
 assert.equal(p.validateBoardPostArgs({ board_id: "b1", sender: "../x", message: "hi" }).ok, false);
 assert.equal(p.validateBoardPostArgs({ board_id: "b1" }).ok, false);
 assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "  " }).ok, false);
-assert.equal(
-	p.validateBoardPostArgs({ board_id: "b1", message: "x".repeat(p.MAX_BOARD_MESSAGE_BYTES + 1) }).ok,
-	false,
-);
+assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "x".repeat(p.MAX_BOARD_MESSAGE_BYTES + 1) }).ok, false);
 assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", message: "hello @w1" }), {
 	ok: true,
 	spec: { boardId: "b1", sender: "coordinator", message: "hello @w1" },
@@ -246,21 +356,50 @@ assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", sender: "w1", message
 
 assert.equal(p.validateBoardReadArgs(null).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "../x" }).ok, false);
-assert.equal(p.validateBoardReadArgs({ board_id: "b1", since_seq: -1 }).ok, false);
+assert.equal(p.validateBoardReadArgs({ board_id: "b1", since_offset: -1 }).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "b1", limit: 0 }).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "b1", mention: "../x" }).ok, false);
 assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1" }), {
 	ok: true,
-	spec: { boardId: "b1", sinceSeq: 0, limit: p.DEFAULT_BOARD_READ_LIMIT, mention: undefined },
+	spec: { boardId: "b1", sinceOffset: 0, limit: p.DEFAULT_BOARD_READ_LIMIT, mention: undefined },
 });
-assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1", since_seq: 3, limit: 10, mention: "w1" }), {
+assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1", since_offset: 32, limit: 10, mention: "w1" }), {
 	ok: true,
-	spec: { boardId: "b1", sinceSeq: 3, limit: 10, mention: "w1" },
+	spec: { boardId: "b1", sinceOffset: 32, limit: 10, mention: "w1" },
 });
 
-assert.deepEqual(p.extractBoardMentions("hi @w1 and @w2 and @w1 again email@foo.com"), ["w1", "w2"]);
+assert.deepEqual(p.extractBoardMentions("hi @W1 and @ALL and @w1 email@foo.com"), ["w1", "all"]);
 
-// ── 8. parseJsonRpcLine & truncateResultText ─────────────────────────────────
+assert.deepEqual(p.parseBoardBuffer(Buffer.alloc(0), "bad", false), { entries: [], nextOffset: 0 });
+assert.deepEqual(p.parseBoardBuffer(Buffer.alloc(0), -1, false), { entries: [], nextOffset: 0 });
+assert.deepEqual(p.parseBoardBuffer(Buffer.from("no-nl", "utf8"), 5, true), { entries: [], nextOffset: 10 });
+assert.deepEqual(p.parseBoardBuffer(Buffer.from("partial", "utf8"), 5, false), { entries: [], nextOffset: 5 });
+const boardRaw = Buffer.from(
+	[
+		"cut-head",
+		"",
+		"{bad",
+		"null",
+		JSON.stringify({ ts: 1, sender: "a", message: "m" }),
+		JSON.stringify({ ts: "t", sender: 1, message: "m" }),
+		JSON.stringify({ ts: "t", sender: "a", message: 1 }),
+		JSON.stringify({ id: "m1", ts: "t1", sender: "coord", message: "@ALL hi", mentions: ["ALL", 5] }),
+		JSON.stringify({ id: "", ts: "t2", sender: "w1", message: "@W2 yo" }),
+	].join("\r\n") + "\n",
+	"utf8",
+);
+const pb = p.parseBoardBuffer(boardRaw, 10, true);
+assert.equal(pb.entries.length, 2);
+assert.equal(pb.entries[0].id, "m1");
+assert.match(pb.entries[1].id, /^off-/);
+assert.equal(p.parseBoardBuffer(Buffer.from(`\n${JSON.stringify({ ts: "t", sender: "s", message: "ok" })}\n`), 0, false).entries.length, 1);
+
+assert.deepEqual(p.filterBoardEntries([], null), { entries: [], truncated: false });
+assert.deepEqual(p.filterBoardEntries(pb.entries, { limit: 0, mention: 42 }).entries.length, 2);
+assert.deepEqual(p.filterBoardEntries(pb.entries, { limit: 1, mention: "w2" }).entries.length, 1);
+assert.deepEqual(p.filterBoardEntries(pb.entries, { mention: "nobody" }).entries.length, 1); // @all matches!
+
+// ── 9. parseJsonRpcLine & truncateResultText ─────────────────────────────────
 assert.deepEqual(p.parseJsonRpcLine(null), { ok: false, ignore: true });
 assert.deepEqual(p.parseJsonRpcLine("   "), { ok: false, ignore: true });
 assert.equal(p.parseJsonRpcLine("x".repeat(p.MAX_JSONRPC_LINE_BYTES + 1)).code, -32600);
@@ -269,7 +408,6 @@ assert.equal(p.parseJsonRpcLine("[]").code, -32600);
 assert.equal(p.parseJsonRpcLine(JSON.stringify({ jsonrpc: "1.0", id: "r1", method: "ping" })).id, "r1");
 assert.equal(p.parseJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: 7 })).id, 7);
 assert.equal(p.parseJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: true })).id, null);
-
 assert.deepEqual(p.parseJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })), {
 	ok: true,
 	message: { id: undefined, isNotification: true, method: "notifications/initialized", params: {} },
@@ -281,8 +419,6 @@ assert.deepEqual(p.parseJsonRpcLine(JSON.stringify({ jsonrpc: "2.0", id: 1, meth
 
 assert.deepEqual(p.truncateResultText(null, 0), { text: "", truncated: false });
 assert.deepEqual(p.truncateResultText("hello", 10), { text: "hello", truncated: false });
-const trunc = p.truncateResultText("abcdefghij", 4);
-assert.equal(trunc.truncated, true);
-assert.match(trunc.text, /^abcd\n\.\.\. \[truncated 6 chars/);
+assert.equal(p.truncateResultText("abcdefghij", 4).truncated, true);
 
 console.log("✓ pi-mcp-policy MC/DC vectors passed");

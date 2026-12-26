@@ -136,6 +136,18 @@ const ALLOW_WRITE: string[] = (() => {
 		return [];
 	}
 })();
+const DENY_COMMANDS: string[] = (() => {
+	const raw = envVar("PI_GUARDIAN_DENY_COMMANDS");
+	if (!raw) return [];
+	try {
+		const v = JSON.parse(raw);
+		return Array.isArray(v)
+			? v.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+			: [];
+	} catch {
+		return [];
+	}
+})();
 const IN_SUBAGENT = Boolean(RUN_ID && AGENT_ID && AGENT_DIR);
 
 const BANNED_PHRASES: string[] = (() => {
@@ -342,7 +354,21 @@ function loadExecPolicy(): ExecPolicyRule[] {
 	}
 	// User rules layered on top of defaults — user can shadow / override by
 	// matching the same prefix earlier in the merged list.
-	const dynamicRules = IN_SUBAGENT && NO_COMMIT ? [NO_COMMIT_RULE] : [];
+	const dynamicRules: ExecPolicyRule[] = [];
+	if (IN_SUBAGENT && NO_COMMIT) {
+		dynamicRules.push(NO_COMMIT_RULE);
+	}
+	if (IN_SUBAGENT && DENY_COMMANDS.length > 0) {
+		for (const cmd of DENY_COMMANDS) {
+			const tokens = cmd.split(/\s+/).filter(Boolean);
+			if (tokens.length === 0) continue;
+			dynamicRules.push({
+				pattern: tokens,
+				decision: "forbidden",
+				justification: `Command "${cmd}" is banned in this sub-agent (--deny-cmd); leave builds/blocked commands to the coordinator`,
+			});
+		}
+	}
 	return [...userRules, ...dynamicRules, ...DEFAULT_EXECPOLICY];
 }
 
@@ -691,6 +717,9 @@ export default function guardian(pi: ExtensionAPI): void {
 		if (MAX_TURNS) lines.push(`  max_turns: ${MAX_TURNS}`);
 		if (ALLOW_WRITE.length) {
 			lines.push(`  allow_write: ${JSON.stringify(ALLOW_WRITE)}`);
+		}
+		if (DENY_COMMANDS.length) {
+			lines.push(`  deny_commands: ${JSON.stringify(DENY_COMMANDS)}`);
 		}
 		if (BANNED_PHRASES.length) {
 			lines.push(`  banned_phrases: ${JSON.stringify(BANNED_PHRASES)}`);

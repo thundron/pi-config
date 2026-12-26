@@ -1,10 +1,11 @@
 "use strict";
 
-// Pure policy, validation, protocol, and hook-decision helpers for the
-// Pi Orchestrator MCP server and Antigravity PreToolUse hook.
-// Kept pure and dependency-injected so every Boolean decision can be verified
-// to 100% strict MC/DC.
+// Pure policy, validation, protocol, board parsing, overlap detection, RPC
+// command/event helpers, and Antigravity PreToolUse hook decision logic.
+// Kept pure and dependency-injected so every Boolean decision is verified to
+// 100% strict MC/DC.
 
+const path = require("node:path");
 const {
   THINKING_LEVELS,
   MIN_TIMEOUT_MS,
@@ -23,6 +24,7 @@ const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const ALLOWED_NATIVE_SUBAGENT_TYPES = new Set(["browser", "image-generator"]);
 const BLOCKED_NATIVE_TOOLS = new Set(["invoke_subagent", "swarm", "run_workflow"]);
 const VALID_ROLES = new Set(["explorer", "worker", "awaiter"]);
+const VALID_SEND_BEHAVIORS = new Set(["steer", "follow_up", "prompt"]);
 
 const MAX_CONCURRENT_AGENTS = 12;
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
@@ -30,17 +32,21 @@ const MIN_WAIT_TIMEOUT_MS = 100;
 const MAX_WAIT_TIMEOUT_MS = 120_000;
 const MAX_WAIT_IDS = 32;
 const MAX_ALLOW_WRITE_PATHS = 32;
+const MAX_DENY_COMMANDS = 32;
 const MAX_CONTEXT_FILES = 12;
 const MAX_CONTEXT_FILE_BYTES = 32_768;
 const MAX_TOTAL_CONTEXT_BYTES = 131_072;
+const MAX_CONTEXT_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_RESULT_CHARS = 65_536;
 const MAX_JSONRPC_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_BOARD_MESSAGE_BYTES = 8_192;
 const MAX_BOARD_READ_LIMIT = 100;
 const DEFAULT_BOARD_READ_LIMIT = 40;
+const BINARY_NUL_PROBE_BYTES = 8_192;
 
 const VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MENTION_RE = /(?:^|[^A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g;
+const GLOB_META_RE = /[*?[]/;
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -79,7 +85,7 @@ function evaluateAntigravityPreToolUse(payload, opts) {
       decision: "deny",
       reason:
         `Native invoke_subagent(TypeName="${label}") is disabled by pi-orchestrator to preserve Gemini quota. ` +
-        `Use the pi_spawn / pi_wait / pi_result MCP tools (external Pi quota with guardian enforcement and IRT routing) instead. ` +
+        `Use the pi_spawn / pi_wait / pi_result / pi_resume / pi_send_input MCP tools instead. ` +
         `Only TypeName="browser" and TypeName="image-generator" stay native. Set PI_ALLOW_NATIVE_AGENTS=1 to override temporarily.`,
     };
   }
@@ -119,8 +125,8 @@ function parseOptionalBoundedFloat(raw, min, max, fieldName) {
   return { ok: true, value: raw };
 }
 
-function parseOptionalBool(raw, fieldName) {
-  if (raw === undefined) return { ok: true, value: false };
+function parseOptionalBool(raw, fieldName, defaultValue) {
+  if (raw === undefined) return { ok: true, value: Boolean(defaultValue) };
   if (typeof raw !== "boolean") {
     return { ok: false, error: `${fieldName} must be a boolean` };
   }
@@ -133,6 +139,24 @@ function parseOptionalNonEmptyString(raw, fieldName) {
     return { ok: false, error: `${fieldName} must be a non-empty string` };
   }
   return { ok: true, value: raw.trim() };
+}
+
+function validateStringList(raw, fieldName, maxLen) {
+  if (raw === undefined) return { ok: true, value: [] };
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: `${fieldName} must be an array of strings` };
+  }
+  if (raw.length > maxLen) {
+    return { ok: false, error: `${fieldName} exceeds maximum of ${maxLen} entries` };
+  }
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (typeof raw[i] !== "string" || raw[i].trim().length === 0) {
+      return { ok: false, error: `${fieldName}[${i}] must be a non-empty string` };
+    }
+    out.push(raw[i].trim());
+  }
+  return { ok: true, value: out };
 }
 
 function validateContextFilesSpec(rawSpecs) {
@@ -170,6 +194,14 @@ function validateContextFilesSpec(rawSpecs) {
   return { ok: true, items };
 }
 
+function hasBinaryNulByte(buf) {
+  const probeLen = Math.min(buf.length, BINARY_NUL_PROBE_BYTES);
+  for (let i = 0; i < probeLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
 function formatContextSlice(label, content, startLine, endLine, maxBytes) {
   const limit = maxBytes > 0 ? maxBytes : MAX_CONTEXT_FILE_BYTES;
   const allLines = content.split(/\r?\n/);
@@ -186,22 +218,83 @@ function formatContextSlice(label, content, startLine, endLine, maxBytes) {
   return `<context_file path="${label}" lines="${from}-${to}">\n${body}${suffix}\n</context_file>`;
 }
 
-function validateAllowWriteList(raw) {
-  if (raw === undefined) return { ok: true, value: [] };
-  if (!Array.isArray(raw)) {
-    return { ok: false, error: "allow_write must be an array of strings" };
+function normalizePathForOverlap(rawPattern, baseCwd, deps) {
+  const cleaned = rawPattern.replace(/\\/g, "/");
+  const isGlob = GLOB_META_RE.test(cleaned);
+  let staticPart = cleaned;
+  if (isGlob) {
+    const idx = cleaned.search(GLOB_META_RE);
+    const slashBefore = cleaned.lastIndexOf("/", idx);
+    staticPart = slashBefore >= 0 ? cleaned.slice(0, slashBefore) : ".";
   }
-  if (raw.length > MAX_ALLOW_WRITE_PATHS) {
-    return { ok: false, error: `allow_write exceeds maximum of ${MAX_ALLOW_WRITE_PATHS} entries` };
-  }
-  const out = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (typeof raw[i] !== "string" || raw[i].trim().length === 0) {
-      return { ok: false, error: `allow_write[${i}] must be a non-empty string` };
+  const resolved = path.resolve(baseCwd, staticPart);
+  let canonical = resolved;
+  const realpathSync = deps.realpathSync;
+  // Walk up to the deepest existing ancestor so non-existent new files inside a
+  // symlinked/junctioned directory still canonicalize to the real target root.
+  let probe = resolved;
+  const tail = [];
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      canonical = realpathSync(probe);
+      if (tail.length > 0) {
+        canonical = path.join(canonical, ...tail.reverse());
+      }
+      break;
+    } catch {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      tail.push(path.basename(probe));
+      probe = parent;
     }
-    out.push(raw[i].trim());
   }
-  return { ok: true, value: out };
+  let norm = canonical.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (deps.caseInsensitive) norm = norm.toLowerCase();
+  return { norm, isGlob };
+}
+
+function normalizedScopesOverlap(a, b) {
+  if (a.norm === b.norm) return true;
+  if (a.norm.startsWith(`${b.norm}/`) || b.norm.startsWith(`${a.norm}/`)) return true;
+  return false;
+}
+
+function validateAllowWriteOverlap(candidate, activeWorkers, deps) {
+  if (candidate.role !== "worker" || candidate.worktreeRoot || candidate.allowWrite.length === 0) {
+    return { ok: true };
+  }
+  const candNorms = candidate.allowWrite.map((raw) => ({
+    raw,
+    ...normalizePathForOverlap(raw, candidate.cwd, deps),
+  }));
+
+  for (const existing of activeWorkers) {
+    if (existing.role !== "worker" || existing.worktreeRoot || existing.allowWrite.length === 0) {
+      continue;
+    }
+    const existNorms = existing.allowWrite.map((raw) => ({
+      raw,
+      ...normalizePathForOverlap(raw, existing.cwd, deps),
+    }));
+    for (let ci = 0; ci < candNorms.length; ci++) {
+      const c = candNorms[ci];
+      for (let ei = 0; ei < existNorms.length; ei++) {
+        const e = existNorms[ei];
+        if (normalizedScopesOverlap(c, e)) {
+          return {
+            ok: false,
+            conflictAgentId: existing.id,
+            newPath: c.raw,
+            existingPath: e.raw,
+            error:
+              `allow_write overlap rejected: "${c.raw}" overlaps active worker "${existing.id}" scope "${e.raw}". ` +
+              `Assign strictly disjoint allow_write paths or isolate workers with worktree_root.`,
+          };
+        }
+      }
+    }
+  }
+  return { ok: true };
 }
 
 function validatePiSpawnArgs(rawArgs, activeCount) {
@@ -264,19 +357,25 @@ function validatePiSpawnArgs(rawArgs, activeCount) {
   const verifyCmd = parseOptionalNonEmptyString(rawArgs.verify_cmd, "verify_cmd");
   if (!verifyCmd.ok) return verifyCmd;
 
-  const allowWrite = validateAllowWriteList(rawArgs.allow_write);
+  const allowWrite = validateStringList(rawArgs.allow_write, "allow_write", MAX_ALLOW_WRITE_PATHS);
   if (!allowWrite.ok) return allowWrite;
+  const denyCommands = validateStringList(rawArgs.deny_commands, "deny_commands", MAX_DENY_COMMANDS);
+  if (!denyCommands.ok) return denyCommands;
   const contextFiles = validateContextFilesSpec(rawArgs.context_files);
   if (!contextFiles.ok) return contextFiles;
 
-  const noCommit = parseOptionalBool(rawArgs.no_commit, "no_commit");
+  const noCommit = parseOptionalBool(rawArgs.no_commit, "no_commit", false);
   if (!noCommit.ok) return noCommit;
-  const retainWorktree = parseOptionalBool(rawArgs.retain_worktree, "retain_worktree");
+  const retainWorktree = parseOptionalBool(rawArgs.retain_worktree, "retain_worktree", false);
   if (!retainWorktree.ok) return retainWorktree;
-  const skipRecon = parseOptionalBool(rawArgs.skip_recon, "skip_recon");
+  const skipRecon = parseOptionalBool(rawArgs.skip_recon, "skip_recon", false);
   if (!skipRecon.ok) return skipRecon;
-  const fallbackOnAbstain = parseOptionalBool(rawArgs.fallback_on_abstain, "fallback_on_abstain");
+  const fallbackOnAbstain = parseOptionalBool(rawArgs.fallback_on_abstain, "fallback_on_abstain", false);
   if (!fallbackOnAbstain.ok) return fallbackOnAbstain;
+  const persistSession = parseOptionalBool(rawArgs.persist_session, "persist_session", true);
+  if (!persistSession.ok) return persistSession;
+  const persistent = parseOptionalBool(rawArgs.persistent, "persistent", false);
+  if (!persistent.ok) return persistent;
 
   const timeoutMs = parseOptionalBoundedInt(rawArgs.timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, "timeout_ms");
   if (!timeoutMs.ok) return timeoutMs;
@@ -307,11 +406,14 @@ function validatePiSpawnArgs(rawArgs, activeCount) {
       parentRef: parentRef.value,
       verifyCmd: verifyCmd.value,
       allowWrite: allowWrite.value,
+      denyCommands: denyCommands.value,
       contextFiles: contextFiles.items,
       noCommit: noCommit.value,
       retainWorktree: retainWorktree.value,
       skipRecon: skipRecon.value,
       fallbackOnAbstain: fallbackOnAbstain.value,
+      persistSession: persistSession.value,
+      persistent: persistent.value,
       timeoutMs: timeoutMs.value,
       maxTurns: maxTurns.value,
       maxErrorStreak: maxErrorStreak.value,
@@ -320,7 +422,80 @@ function validatePiSpawnArgs(rawArgs, activeCount) {
   };
 }
 
-function buildSubagentCliArgsFromSpawn(spec, instructionFilePath) {
+function validatePiResumeArgs(rawArgs, activeCount) {
+  if (!isPlainObject(rawArgs)) {
+    return { ok: false, error: "arguments must be a JSON object" };
+  }
+  if (activeCount >= MAX_CONCURRENT_AGENTS) {
+    return {
+      ok: false,
+      error: `Concurrency limit reached (${activeCount}/${MAX_CONCURRENT_AGENTS} active agents).`,
+    };
+  }
+  const idCheck = validateSafeIdentifier(rawArgs.agent_id, "agent_id");
+  if (!idCheck.ok) return idCheck;
+  const inst = parseOptionalNonEmptyString(rawArgs.instruction, "instruction");
+  if (!inst.ok || inst.value === undefined) {
+    return { ok: false, error: "instruction must be a non-empty string" };
+  }
+  const contextFiles = validateContextFilesSpec(rawArgs.context_files);
+  if (!contextFiles.ok) return contextFiles;
+  const timeoutMs = parseOptionalBoundedInt(rawArgs.timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, "timeout_ms");
+  if (!timeoutMs.ok) return timeoutMs;
+  const maxTurns = parseOptionalBoundedInt(rawArgs.max_turns, MIN_MAX_TURNS, MAX_MAX_TURNS, "max_turns");
+  if (!maxTurns.ok) return maxTurns;
+  const maxErrorStreak = parseOptionalBoundedInt(
+    rawArgs.max_error_streak,
+    MIN_ERROR_STREAK,
+    MAX_ERROR_STREAK,
+    "max_error_streak",
+  );
+  if (!maxErrorStreak.ok) return maxErrorStreak;
+  const budgetUsd = parseOptionalBoundedFloat(rawArgs.budget_usd, MIN_BUDGET_USD, MAX_BUDGET_USD, "budget_usd");
+  if (!budgetUsd.ok) return budgetUsd;
+
+  return {
+    ok: true,
+    spec: {
+      agentId: idCheck.value,
+      instruction: inst.value,
+      contextFiles: contextFiles.items,
+      timeoutMs: timeoutMs.value,
+      maxTurns: maxTurns.value,
+      maxErrorStreak: maxErrorStreak.value,
+      budgetUsd: budgetUsd.value,
+    },
+  };
+}
+
+function validatePiSendInputArgs(rawArgs) {
+  if (!isPlainObject(rawArgs)) {
+    return { ok: false, error: "arguments must be a JSON object" };
+  }
+  const idCheck = validateSafeIdentifier(rawArgs.agent_id, "agent_id");
+  if (!idCheck.ok) return idCheck;
+  const msgCheck = parseOptionalNonEmptyString(rawArgs.message, "message");
+  if (!msgCheck.ok || msgCheck.value === undefined) {
+    return { ok: false, error: "message must be a non-empty string" };
+  }
+  let behavior = "steer";
+  if (rawArgs.behavior !== undefined) {
+    if (typeof rawArgs.behavior !== "string" || !VALID_SEND_BEHAVIORS.has(rawArgs.behavior)) {
+      return { ok: false, error: 'behavior must be "steer", "follow_up", or "prompt"' };
+    }
+    behavior = rawArgs.behavior;
+  }
+  return {
+    ok: true,
+    spec: {
+      agentId: idCheck.value,
+      message: msgCheck.value,
+      behavior,
+    },
+  };
+}
+
+function buildSubagentCliArgsFromSpawn(spec, instructionFilePath, sessionFilePath) {
   const argv = ["run", "--stream-json", "--instruction-file", instructionFilePath, "--model", spec.model];
   if (spec.id) argv.push("--id", spec.id);
   if (spec.role) argv.push("--role", spec.role);
@@ -331,7 +506,9 @@ function buildSubagentCliArgsFromSpawn(spec, instructionFilePath) {
   if (spec.parentRef) argv.push("--parent-ref", spec.parentRef);
   if (spec.retainWorktree) argv.push("--retain-worktree");
   if (spec.noCommit) argv.push("--no-commit");
+  if (sessionFilePath) argv.push("--session", sessionFilePath);
   for (const p of spec.allowWrite) argv.push("--allow-write", p);
+  for (const d of spec.denyCommands) argv.push("--deny-cmd", d);
   if (spec.verifyCmd) argv.push("--verify-cmd", spec.verifyCmd);
   if (spec.timeoutMs !== undefined) argv.push("--timeout-ms", String(spec.timeoutMs));
   if (spec.maxTurns !== undefined) argv.push("--max-turns", String(spec.maxTurns));
@@ -340,6 +517,38 @@ function buildSubagentCliArgsFromSpawn(spec, instructionFilePath) {
   if (spec.skipRecon) argv.push("--skip-recon");
   if (spec.fallbackOnAbstain) argv.push("--fallback-on-abstain");
   return argv;
+}
+
+function buildRpcWorkerArgv(input) {
+  const argv = [
+    "--mode", "rpc",
+    "--no-context-files",
+    "--no-extensions",
+    "--extension", input.guardianPath,
+  ];
+  if (input.boardPath) argv.push("--extension", input.boardPath);
+  if (input.sessionFile) argv.push("--session", input.sessionFile);
+  else argv.push("--no-session");
+  argv.push("--no-mcp");
+  if (input.provider) argv.push("--provider", input.provider);
+  argv.push("--model", input.model);
+  if (input.thinking) argv.push("--thinking", input.thinking);
+  return argv;
+}
+
+function buildRpcSendCommand(behavior, message, reqId, isStreaming) {
+  if (!isStreaming || behavior === "prompt") {
+    return {
+      id: reqId,
+      type: "prompt",
+      message,
+      ...(isStreaming ? { streamingBehavior: "steer" } : {}),
+    };
+  }
+  if (behavior === "follow_up") {
+    return { id: reqId, type: "follow_up", message };
+  }
+  return { id: reqId, type: "steer", message };
 }
 
 function validatePiWaitArgs(rawArgs) {
@@ -372,12 +581,24 @@ function validatePiWaitArgs(rawArgs) {
   const timeoutCheck = parseOptionalBoundedInt(args.timeout_ms, MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, "timeout_ms");
   if (!timeoutCheck.ok) return timeoutCheck;
 
+  let boardId;
+  if (args.board_id !== undefined) {
+    const boardCheck = validateSafeIdentifier(args.board_id, "board_id");
+    if (!boardCheck.ok) return boardCheck;
+    boardId = boardCheck.value;
+  }
+
+  const offsetCheck = parseOptionalBoundedInt(args.board_since_offset, 0, Number.MAX_SAFE_INTEGER, "board_since_offset");
+  if (!offsetCheck.ok) return offsetCheck;
+
   return {
     ok: true,
     spec: {
       agentIds,
       mode,
       timeoutMs: timeoutCheck.value === undefined ? DEFAULT_WAIT_TIMEOUT_MS : timeoutCheck.value,
+      boardId,
+      boardSinceOffset: offsetCheck.value === undefined ? 0 : offsetCheck.value,
     },
   };
 }
@@ -421,8 +642,8 @@ function validateBoardReadArgs(rawArgs) {
   const boardCheck = validateSafeIdentifier(rawArgs.board_id, "board_id");
   if (!boardCheck.ok) return boardCheck;
 
-  const sinceCheck = parseOptionalBoundedInt(rawArgs.since_seq, 0, 1_000_000_000, "since_seq");
-  if (!sinceCheck.ok) return sinceCheck;
+  const offsetCheck = parseOptionalBoundedInt(rawArgs.since_offset, 0, Number.MAX_SAFE_INTEGER, "since_offset");
+  if (!offsetCheck.ok) return offsetCheck;
 
   const limitCheck = parseOptionalBoundedInt(rawArgs.limit, 1, MAX_BOARD_READ_LIMIT, "limit");
   if (!limitCheck.ok) return limitCheck;
@@ -438,7 +659,7 @@ function validateBoardReadArgs(rawArgs) {
     ok: true,
     spec: {
       boardId: boardCheck.value,
-      sinceSeq: sinceCheck.value === undefined ? 0 : sinceCheck.value,
+      sinceOffset: offsetCheck.value === undefined ? 0 : offsetCheck.value,
       limit: limitCheck.value === undefined ? DEFAULT_BOARD_READ_LIMIT : limitCheck.value,
       mention,
     },
@@ -451,7 +672,7 @@ function extractBoardMentions(text) {
   MENTION_RE.lastIndex = 0;
   let match = MENTION_RE.exec(text);
   while (match !== null) {
-    const name = match[1];
+    const name = match[1].toLowerCase();
     if (!seen.has(name)) {
       seen.add(name);
       out.push(name);
@@ -459,6 +680,79 @@ function extractBoardMentions(text) {
     match = MENTION_RE.exec(text);
   }
   return out;
+}
+
+function parseBoardBuffer(buf, startOffset, droppedPartialHead) {
+  const base = Number.isInteger(startOffset) && startOffset >= 0 ? startOffset : 0;
+  if (buf.length === 0) return { entries: [], nextOffset: base };
+
+  let sliceStart = 0;
+  if (droppedPartialHead) {
+    const firstNl = buf.indexOf(0x0a);
+    if (firstNl === -1) return { entries: [], nextOffset: base + buf.length };
+    sliceStart = firstNl + 1;
+  }
+
+  const lastNl = buf.lastIndexOf(0x0a);
+  if (lastNl < sliceStart) {
+    return { entries: [], nextOffset: base + sliceStart };
+  }
+
+  const entries = [];
+  let pos = sliceStart;
+  while (pos <= lastNl) {
+    const nl = buf.indexOf(0x0a, pos);
+    const lineEnd = nl > pos && buf[nl - 1] === 0x0d ? nl - 1 : nl;
+    const line = Buffer.from(buf.buffer, buf.byteOffset + pos, lineEnd - pos).toString("utf8").trim();
+    const entryOffset = base + pos;
+    pos = nl + 1;
+    if (!line) continue;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed)) continue;
+    if (
+      typeof parsed.ts !== "string" ||
+      typeof parsed.sender !== "string" ||
+      typeof parsed.message !== "string"
+    ) {
+      continue;
+    }
+    const id = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : `off-${entryOffset}`;
+    const mentions = Array.isArray(parsed.mentions)
+      ? parsed.mentions.filter((m) => typeof m === "string").map((m) => m.toLowerCase())
+      : extractBoardMentions(parsed.message);
+    entries.push({
+      id,
+      offset: entryOffset,
+      ts: parsed.ts,
+      sender: parsed.sender,
+      message: parsed.message,
+      mentions,
+    });
+  }
+
+  return { entries, nextOffset: base + lastNl + 1 };
+}
+
+function filterBoardEntries(entries, opts) {
+  const limit = opts && Number.isInteger(opts.limit) && opts.limit >= 1
+    ? Math.min(opts.limit, MAX_BOARD_READ_LIMIT)
+    : DEFAULT_BOARD_READ_LIMIT;
+  const mention = opts && typeof opts.mention === "string" ? opts.mention.trim().toLowerCase() : "";
+
+  const matched = [];
+  for (const entry of entries) {
+    if (mention && !entry.mentions.includes(mention) && !entry.mentions.includes("all")) continue;
+    matched.push(entry);
+  }
+  const truncated = matched.length > limit;
+  const sliced = truncated ? matched.slice(matched.length - limit) : matched;
+  return { entries: sliced, truncated };
 }
 
 function parseJsonRpcLine(rawLine) {
@@ -506,31 +800,44 @@ module.exports = {
   ALLOWED_NATIVE_SUBAGENT_TYPES,
   BLOCKED_NATIVE_TOOLS,
   VALID_ROLES,
+  VALID_SEND_BEHAVIORS,
   MAX_CONCURRENT_AGENTS,
   DEFAULT_WAIT_TIMEOUT_MS,
   MIN_WAIT_TIMEOUT_MS,
   MAX_WAIT_TIMEOUT_MS,
   MAX_WAIT_IDS,
   MAX_ALLOW_WRITE_PATHS,
+  MAX_DENY_COMMANDS,
   MAX_CONTEXT_FILES,
   MAX_CONTEXT_FILE_BYTES,
   MAX_TOTAL_CONTEXT_BYTES,
+  MAX_CONTEXT_SOURCE_BYTES,
   MAX_RESULT_CHARS,
   MAX_JSONRPC_LINE_BYTES,
   MAX_BOARD_MESSAGE_BYTES,
   MAX_BOARD_READ_LIMIT,
   DEFAULT_BOARD_READ_LIMIT,
+  BINARY_NUL_PROBE_BYTES,
   negotiateProtocolVersion,
   evaluateAntigravityPreToolUse,
   validateSafeIdentifier,
   validateContextFilesSpec,
+  hasBinaryNulByte,
   formatContextSlice,
+  normalizePathForOverlap,
+  validateAllowWriteOverlap,
   validatePiSpawnArgs,
+  validatePiResumeArgs,
+  validatePiSendInputArgs,
   buildSubagentCliArgsFromSpawn,
+  buildRpcWorkerArgv,
+  buildRpcSendCommand,
   validatePiWaitArgs,
   validateBoardPostArgs,
   validateBoardReadArgs,
   extractBoardMentions,
+  parseBoardBuffer,
+  filterBoardEntries,
   parseJsonRpcLine,
   truncateResultText,
 };

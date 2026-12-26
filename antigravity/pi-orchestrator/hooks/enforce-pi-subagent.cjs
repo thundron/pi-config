@@ -3,13 +3,23 @@
 
 // Antigravity PreToolUse hook: redirects native subagent/swarm/workflow calls
 // to Pi Orchestrator MCP tools while keeping native browser and image-generator
-// subagents allowed. Emits strict protojson on stdout and exits 0.
+// subagents allowed. Emits strict protojson on stdout and exits 0; logs a
+// one-line diagnostic to stderr whenever fail-open triggers so bypasses never
+// go unnoticed.
 
 const { existsSync } = require("node:fs");
 const { homedir } = require("node:os");
 const { join, resolve } = require("node:path");
 
 const MAX_STDIN_BYTES = 1024 * 1024;
+
+function warnFailOpen(reason) {
+  try {
+    process.stderr.write(`[pi-orchestrator hook] fail-open: ${reason}\n`);
+  } catch {
+    /* ignore stderr write errors */
+  }
+}
 
 function resolvePolicyPath() {
   const candidates = [
@@ -38,25 +48,38 @@ function readStdinBounded() {
       total += buf.length;
     });
     process.stdin.once("end", () => {
-      resolveRead(truncated ? "" : Buffer.concat(chunks).toString("utf8"));
+      resolveRead({
+        text: truncated ? "" : Buffer.concat(chunks).toString("utf8"),
+        truncated,
+      });
     });
-    process.stdin.once("error", () => resolveRead(""));
+    process.stdin.once("error", (err) => {
+      warnFailOpen(`stdin read error (${err.message})`);
+      resolveRead({ text: "", truncated: false, readError: true });
+    });
   });
 }
 
 async function main() {
   const policyPath = resolvePolicyPath();
   if (!policyPath) {
+    warnFailOpen("pi-mcp-policy.cjs not found in ~/.local/bin or pi-config/bin");
     process.stdout.write('{"decision":"allow"}\n');
     return;
   }
   const { evaluateAntigravityPreToolUse } = require(policyPath);
-  const raw = await readStdinBounded();
+  const stdinRes = await readStdinBounded();
+  if (stdinRes.truncated) {
+    warnFailOpen(`stdin payload exceeded ${MAX_STDIN_BYTES} bytes limit`);
+    process.stdout.write('{"decision":"allow"}\n');
+    return;
+  }
   let payload = null;
-  if (raw.trim().length > 0) {
+  if (stdinRes.text.trim().length > 0) {
     try {
-      payload = JSON.parse(raw);
-    } catch {
+      payload = JSON.parse(stdinRes.text);
+    } catch (err) {
+      warnFailOpen(`invalid stdin JSON (${err instanceof Error ? err.message : String(err)})`);
       payload = null;
     }
   }
@@ -68,7 +91,8 @@ async function main() {
 
 main()
   .then(() => process.exit(0))
-  .catch(() => {
+  .catch((err) => {
+    warnFailOpen(`unexpected hook error (${err instanceof Error ? err.message : String(err)})`);
     process.stdout.write('{"decision":"allow"}\n');
     process.exit(0);
   });

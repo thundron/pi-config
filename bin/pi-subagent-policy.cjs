@@ -313,6 +313,8 @@ function parseRunSubcommand(rest) {
     retainWorktree: false,
     noCommit: false,
     allowWrite: [],
+    denyCommands: [],
+    sessionFile: undefined,
     id: undefined,
     timeoutMs: undefined,
     maxTurns: undefined,
@@ -362,6 +364,28 @@ function parseRunSubcommand(rest) {
         return { action: "error", message: "Invalid --allow-write: must not be empty" };
       }
       opts.allowWrite.push(trimmed);
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--deny-cmd") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const trimmed = taken.value.trim();
+      if (!trimmed) {
+        return { action: "error", message: "Invalid --deny-cmd: must not be empty" };
+      }
+      opts.denyCommands.push(trimmed);
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--session") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const trimmed = taken.value.trim();
+      if (!trimmed) {
+        return { action: "error", message: "Invalid --session: must not be empty" };
+      }
+      opts.sessionFile = trimmed;
       i = taken.nextIndex;
       continue;
     }
@@ -672,7 +696,7 @@ function buildCliSubagentChildArgv(input) {
   const argv = [
     "-p",
     "--mode", "json",
-    "--no-session",
+    ...(input.sessionFile ? ["--session", input.sessionFile] : ["--no-session"]),
     "--no-context-files",
     "--no-extensions",
     "--extension", input.guardianPath,

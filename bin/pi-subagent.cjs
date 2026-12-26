@@ -364,6 +364,8 @@ async function runSingleChildInvocation({
   maxErrorStreak,
   noCommit,
   allowWrite,
+  denyCommands,
+  sessionFile,
   onProgress,
   fleetHome,
 }) {
@@ -375,6 +377,7 @@ async function runSingleChildInvocation({
     instruction,
     guardianPath,
     extraExtensions,
+    sessionFile,
     model: resolvedModel.model,
     provider: resolvedModel.provider,
     thinking: resolvedModel.thinking,
@@ -404,6 +407,7 @@ async function runSingleChildInvocation({
     PI_GUARDIAN_NO_COMMIT: _dropNoCommit,
     PI_GUARDIAN_MAX_TURNS: _dropMaxTurns,
     PI_GUARDIAN_ALLOW_WRITE: _dropAllowWrite,
+    PI_GUARDIAN_DENY_COMMANDS: _dropDenyCommands,
     PI_WRAPPER_HOPS: _dropHops,
     ...inheritedEnv
   } = process.env;
@@ -411,6 +415,7 @@ async function runSingleChildInvocation({
   void _dropNoCommit;
   void _dropMaxTurns;
   void _dropAllowWrite;
+  void _dropDenyCommands;
   void _dropHops;
 
   const wrapperPath = join(__dirname, "pi-wrapper.cjs");
@@ -418,6 +423,7 @@ async function runSingleChildInvocation({
   const stderrPath = join(agentDirOut, "stderr.log");
   const startedAt = Date.now();
   const normalizedAllowWrite = Array.isArray(allowWrite) && allowWrite.length > 0 ? allowWrite : undefined;
+  const normalizedDenyCommands = Array.isArray(denyCommands) && denyCommands.length > 0 ? denyCommands : undefined;
 
   const child = spawn(process.execPath, [wrapperPath, ...childArgv], {
     cwd: effectiveCwd,
@@ -435,6 +441,7 @@ async function runSingleChildInvocation({
       ...(noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
       ...(maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(maxTurns) } : {}),
       ...(normalizedAllowWrite ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(normalizedAllowWrite) } : {}),
+      ...(normalizedDenyCommands ? { PI_GUARDIAN_DENY_COMMANDS: JSON.stringify(normalizedDenyCommands) } : {}),
       ...(boardFile ? { PI_BOARD_FILE: boardFile, PI_BOARD_AGENT_ID: process.env.PI_BOARD_AGENT_ID || agentId } : {}),
       PI_FLEET_RUN_ID: runId,
       PI_FLEET_AGENT_ID: agentId,
@@ -953,6 +960,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     maxErrorStreak: opts.maxErrorStreak,
     noCommit: opts.noCommit,
     allowWrite: opts.allowWrite,
+    denyCommands: opts.denyCommands,
+    sessionFile: cascadePlan ? undefined : opts.sessionFile,
     onProgress,
     fleetHome,
   });
@@ -1088,6 +1097,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         maxErrorStreak: opts.maxErrorStreak,
         noCommit: opts.noCommit,
         allowWrite: opts.allowWrite,
+        denyCommands: opts.denyCommands,
+        sessionFile: opts.sessionFile,
         onProgress,
         fleetHome,
       });
@@ -1216,6 +1227,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         maxErrorStreak: opts.maxErrorStreak,
         noCommit: opts.noCommit,
         allowWrite: opts.allowWrite,
+        denyCommands: opts.denyCommands,
+        sessionFile: opts.sessionFile,
         onProgress,
         fleetHome,
       });
@@ -1282,6 +1295,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     thinking: activeModel.thinking,
     role: opts.role,
     cwd: effectiveCwd,
+    session_file: opts.sessionFile,
     worktree: worktree ? worktree.wtPath : undefined,
     branch: worktree ? worktree.branch : undefined,
     worktree_cleanup: worktreeCleanup,
