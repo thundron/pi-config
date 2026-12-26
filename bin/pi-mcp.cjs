@@ -73,7 +73,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.4.0";
+const SERVER_VERSION = "1.5.0";
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
 const MAX_DIFF_PATCH_CHARS = 48_000;
@@ -393,6 +393,34 @@ function readPidFile(filePath) {
   }
 }
 
+function peekRunningEventsTail(eventsPath) {
+  const tail = readTailFileBounded(eventsPath, 8192);
+  if (!tail) return { lastTool: undefined, streaming: false };
+  const lines = tail.split(/\r?\n/);
+  let lastTool;
+  let streaming = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i].trim();
+    if (!raw || !raw.startsWith("{")) continue;
+    let ev;
+    try { ev = JSON.parse(raw); } catch { continue; }
+    if (!ev || typeof ev !== "object") continue;
+    if (ev.type === "message_update" && !lastTool) {
+      streaming = true;
+    } else if (ev.type === "tool_execution_start" && typeof ev.toolName === "string") {
+      const a = ev.args && typeof ev.args === "object" ? ev.args : null;
+      const hint = a && typeof a.path === "string"
+        ? a.path.split(/[\\/]/).pop()
+        : (a && typeof a.command === "string" ? a.command.trim().slice(0, 24) : "");
+      lastTool = hint ? `${ev.toolName}: ${hint}` : ev.toolName;
+      break;
+    } else if (ev.type === "tool_execution_end" && typeof ev.toolName === "string" && !lastTool) {
+      lastTool = ev.toolName;
+    }
+  }
+  return { lastTool, streaming };
+}
+
 function listDiskRuns(fleetHome, maxRuns = 24) {
   const runsDir = join(fleetHome, "runs");
   if (!existsSync(runsDir)) return [];
@@ -442,6 +470,7 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
         try { stateMtimeMs = statSync(join(aDir, "state.json")).mtimeMs; } catch { /* ignore */ }
       }
       try { eventsBytes = statSync(join(aDir, "events.jsonl")).size; } catch { /* ignore */ }
+      const livePeek = alive ? peekRunningEventsTail(join(aDir, "events.jsonl")) : { lastTool: undefined, streaming: false };
       const rawWallMs = (stateDoc && typeof stateDoc.wall_ms === "number" && stateDoc.wall_ms > 0) ? stateDoc.wall_ms : 0;
       const endedMs = stateDoc ? (stateMtimeMs || entry.mtimeMs) : (alive ? undefined : entry.mtimeMs);
       const startedMs = (rawWallMs > 0 && endedMs) ? Math.max(0, endedMs - rawWallMs) : agentMtimeMs;
@@ -463,8 +492,9 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
         allow_write: (agentDoc && agentDoc.allowWrite) || [],
         turns: (stateDoc && stateDoc.turns) || 0,
         tool_calls: (stateDoc && stateDoc.tool_calls) || 0,
-        stream_chars: (stateDoc && stateDoc.stream_chars) || 0,
+        stream_chars: (stateDoc && stateDoc.stream_chars) || (livePeek.streaming ? Math.max(1, Math.round(eventsBytes / 18)) : 0),
         events_bytes: eventsBytes,
+        last_tool: livePeek.lastTool,
         partial_result: Boolean(stateDoc && stateDoc.partial_result),
         cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
         started_at: new Date(startedMs).toISOString(),

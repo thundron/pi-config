@@ -1,39 +1,44 @@
-// Pi Swarm Studio — Spatial Mission Control MCP App UI (v1.4.0)
-// Zero-list default: Canvas (Orbit / Hive / Mentions) · Timeline (Swimlanes) · Territory (Treemap) · Board
-// Every Pi Swarm superpower preserved in a sleek Slide-Over Inspector Drawer & Floating Quick-Steer Dock.
+// Pi Swarm Studio — Spatial Mission Control MCP App UI (v1.5.0)
+// Zero-list default, zero native <select> popups, zero-jank in-place telemetry patching,
+// corner-anchored morphing canvas controls, Perfetto swimlanes, squarified codebase treemap.
 
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import {
 	createAvatarSvg,
-	createMemberPill,
 	createProgressRingSvg,
 	renderRichMarkdown,
 } from "./render-helpers.js";
 import {
+	patchSpatialTelemetry,
 	renderSpatialCanvas,
 	renderTerritoryView,
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const app = new App({ name: "Pi Swarm Studio", version: "1.4.0" }, {});
+const app = new App({ name: "Pi Swarm Studio", version: "1.5.0" }, {});
 
 const state = {
 	snapshot: null,
 	lens: "canvas", // "canvas" | "timeline" | "territory" | "board"
 	canvasLayout: "orbit", // "orbit" | "hive" | "mentions"
 	canvasViewports: {
-		orbit: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false },
-		hive: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false },
-		mentions: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false },
+		orbit: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false, isInteracting: false },
+		hive: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false, isInteracting: false },
+		mentions: { tx: 0, ty: 0, scale: 1, nodeOffsets: new Map(), initialized: false, isInteracting: false },
 	},
 	hideInactive: false,
 	expandAll: true,
+	replayMode: false, // morphs bottom-center dock between Quick Broadcast and Time-Travel Scrubber
+
+	// Timeline lens controls
+	timelineRange: "wave", // "wave" | "1h" | "all"
+	timelineZoom: 1, // 1 | 2 | 4
 
 	// Territory lens controls
 	territoryMode: "files", // "files" | "spend"
 	territoryMetric: "cost", // "cost" | "duration" | "turns"
 
-	// Replay scrubber (used on Canvas)
+	// Replay scrubber
 	replayLive: true,
 	replayIndex: 0,
 	replayPlaying: false,
@@ -51,11 +56,14 @@ const state = {
 	boardFollow: true,
 	boardFiltersOpen: false,
 	composerMode: "board", // "board" | "rpc"
+	rpcTargetId: "",
+	rpcBehavior: "steer",
+	tickerExpanded: false,
 
 	// Slide-Over Inspector Drawer state
 	drawerAgentId: "",
 	drawerRunId: "",
-	drawerTab: "timeline", // "timeline" | "result" | "diff" | "artifacts" | "guardrails"
+	drawerTab: "timeline",
 	detail: null,
 	eventsOffset: 0,
 	eventsList: [],
@@ -64,11 +72,11 @@ const state = {
 	timelineFilter: "all",
 	timelineSearch: "",
 
-	// Host capabilities
+	// Host & polling
 	caps: {},
 	pollTimer: null,
 	toastTimer: null,
-	lastCanvasKey: "",
+	lastStructuralKey: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -89,6 +97,25 @@ function fmtDur(ms) {
 	const m = Math.floor(s / 60);
 	const rem = s % 60;
 	return rem ? `${m}m ${rem}s` : `${m}m`;
+}
+
+function fmtRelative(iso) {
+	if (!iso) return "";
+	const ms = Date.now() - Date.parse(iso);
+	if (Number.isNaN(ms) || ms < 0) return "just now";
+	const s = Math.floor(ms / 1000);
+	if (s < 45) return "just now";
+	const m = Math.floor(s / 60);
+	if (m < 60) return `${m}m ago`;
+	const h = Math.floor(m / 60);
+	if (h < 24) return `${h}h ago`;
+	return `${Math.floor(h / 24)}d ago`;
+}
+
+function fmtBytes(b) {
+	const n = Number(b) || 0;
+	if (n < 1024) return `${n} B`;
+	return `${(n / 1024).toFixed(1)} KB`;
 }
 
 function fmtClock(iso) {
@@ -115,6 +142,105 @@ function showToast(msg, isErr = false) {
 		el.className = "toast";
 	}, 2600);
 }
+
+// ── CUSTOM OBSIDIAN GLASS POPOVER MENU (ZERO NATIVE <SELECT> CHROME) ─────────
+
+let activeMenuCleanup = null;
+
+function closeGlassMenu() {
+	if (activeMenuCleanup) {
+		activeMenuCleanup();
+		activeMenuCleanup = null;
+	}
+	const pop = $("glassMenu");
+	if (pop) {
+		pop.classList.add("hidden");
+		pop.textContent = "";
+	}
+}
+
+function openGlassMenu(anchorEl, items, onSelect, opts = {}) {
+	const pop = $("glassMenu");
+	if (!pop || !anchorEl) return;
+	const wasSame = !pop.classList.contains("hidden") && pop.dataset.anchorId === (anchorEl.id || "");
+	closeGlassMenu();
+	if (wasSame) return;
+
+	pop.dataset.anchorId = anchorEl.id || "";
+	pop.textContent = "";
+
+	if (opts.header) {
+		const hdr = document.createElement("div");
+		hdr.className = "gm-header";
+		hdr.textContent = opts.header;
+		pop.appendChild(hdr);
+	}
+
+	for (const it of items) {
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = `gm-item ${it.active ? "active" : ""}`;
+
+		const left = document.createElement("div");
+		left.className = "gm-left";
+		if (it.avatarId) left.appendChild(createAvatarSvg(it.avatarId, 16, { bare: true }));
+		else if (it.dot) {
+			const dot = document.createElement("span");
+			dot.className = `gm-dot ${it.dot}`;
+			left.appendChild(dot);
+		}
+		const lbl = document.createElement("span");
+		lbl.className = "gm-label";
+		lbl.textContent = it.label;
+		left.appendChild(lbl);
+		btn.appendChild(left);
+
+		if (it.meta || it.active) {
+			const right = document.createElement("div");
+			right.className = "gm-right";
+			if (it.meta) {
+				const m = document.createElement("span");
+				m.className = "gm-meta";
+				m.textContent = it.meta;
+				right.appendChild(m);
+			}
+			if (it.active) {
+				const chk = document.createElement("span");
+				chk.className = "gm-check";
+				chk.textContent = "✓";
+				right.appendChild(chk);
+			}
+			btn.appendChild(right);
+		}
+
+		btn.addEventListener("click", (ev) => {
+			ev.stopPropagation();
+			closeGlassMenu();
+			onSelect(it.value);
+		});
+		pop.appendChild(btn);
+	}
+
+	pop.classList.remove("hidden");
+	const r = anchorEl.getBoundingClientRect();
+	const vw = window.innerWidth || 960;
+	const vh = window.innerHeight || 640;
+	const popW = Math.max(185, pop.offsetWidth || 220);
+	const popH = pop.offsetHeight || 200;
+	const left = Math.min(vw - popW - 10, Math.max(10, opts.align === "right" ? r.right - popW : r.left));
+	const fitsBelow = r.bottom + 6 + popH <= vh - 12;
+	const top = fitsBelow ? r.bottom + 6 : Math.max(10, r.top - popH - 6);
+	pop.style.left = `${left}px`;
+	pop.style.top = `${top}px`;
+
+	const onDocClick = (ev) => {
+		if (!pop.contains(ev.target) && !anchorEl.contains(ev.target)) closeGlassMenu();
+	};
+	setTimeout(() => document.addEventListener("pointerdown", onDocClick), 0);
+	activeMenuCleanup = () => document.removeEventListener("pointerdown", onDocClick);
+}
+
+// ── FILE LINK BRIDGE ─────────────────────────────────────────────────────────
 
 function toFileUri(filePath, cwd) {
 	if (!filePath) return "";
@@ -152,7 +278,6 @@ async function openFileInHost(filePath, cwd) {
 	}
 }
 
-// All recent runs (not deduplicated — used by Timeline swimlanes)
 function getAllRuns() {
 	const snap = state.snapshot;
 	if (!snap) return [];
@@ -160,7 +285,6 @@ function getAllRuns() {
 	return snap.live_agents || [];
 }
 
-// Deduplicated agents (latest entry per agent_id — used by Canvas & Territory)
 function getUniqueAgents() {
 	const seen = new Map();
 	for (const a of getAllRuns()) {
@@ -184,7 +308,18 @@ function getAllAgentsById(agentId) {
 	return getUniqueAgents().find((a) => a.agent_id.toLowerCase() === low) || null;
 }
 
-// ── FLOATING HOVER MICRO-CARD (ZERO CANVAS CLUTTER) ──────────────────────────
+function getBoardParticipantSet() {
+	const set = new Set();
+	for (const e of state.boardEntries) {
+		if (e.sender) set.add(String(e.sender).toLowerCase());
+		for (const m of e.mentions || []) {
+			if (m && m !== "all") set.add(String(m).toLowerCase());
+		}
+	}
+	return set;
+}
+
+// ── FLOATING HOVER MICRO-CARD ────────────────────────────────────────────────
 
 function showHoverCard(agent, pos) {
 	const card = $("hoverCard");
@@ -210,6 +345,13 @@ function showHoverCard(agent, pos) {
 	top.appendChild(titles);
 	card.appendChild(top);
 
+	if (agent._focusFile) {
+		const fp = document.createElement("div");
+		fp.className = "hc-scope";
+		fp.textContent = agent._focusFile;
+		card.appendChild(fp);
+	}
+
 	if (agent.task_title && agent.task_title !== agent.agent_id) {
 		const task = document.createElement("div");
 		task.className = "hc-task";
@@ -220,7 +362,7 @@ function showHoverCard(agent, pos) {
 	const stats = document.createElement("div");
 	stats.className = "hc-stats";
 	const chips = [
-		`${agent.turns || 0} turns`,
+		agent.last_tool && agent.status === "running" ? agent.last_tool : `${agent.turns || 0} turns`,
 		`${agent.tool_calls || 0} tools`,
 		fmtDur(agent.elapsed_ms),
 		fmtCost(agent.cost_usd),
@@ -233,35 +375,58 @@ function showHoverCard(agent, pos) {
 	}
 	card.appendChild(stats);
 
-	if (Array.isArray(agent.allow_write) && agent.allow_write.length > 0) {
+	if (!agent._focusFile && Array.isArray(agent.allow_write) && agent.allow_write.length > 0) {
 		const scope = document.createElement("div");
 		scope.className = "hc-scope";
-		scope.textContent = `Owns: ${agent.allow_write.slice(0, 3).join(", ")}${agent.allow_write.length > 3 ? ` +${agent.allow_write.length - 3}` : ""}`;
+		scope.textContent = `Owns: ${agent.allow_write.slice(0, 2).join(", ")}${agent.allow_write.length > 2 ? ` +${agent.allow_write.length - 2}` : ""}`;
 		card.appendChild(scope);
 	}
 
 	const hint = document.createElement("div");
 	hint.className = "hc-hint";
-	hint.textContent = "Click to inspect · Drag to arrange";
+	hint.textContent = state.lens === "canvas" ? "Click to inspect · Drag to arrange" : "Click to inspect in drawer";
 	card.appendChild(hint);
 
 	const vw = window.innerWidth || 960;
 	const vh = window.innerHeight || 640;
-	const left = Math.min(vw - 296, Math.max(12, pos.x + 16));
-	const topY = Math.min(vh - 180, Math.max(60, pos.y - 12));
+	const left = Math.min(vw - 300, Math.max(12, pos.x + 16));
+	const topY = Math.min(vh - 190, Math.max(58, pos.y - 12));
 	card.style.left = `${left}px`;
 	card.style.top = `${topY}px`;
 	card.classList.remove("hidden");
 }
 
-// ── HEADER HUD RENDERING ─────────────────────────────────────────────────────
+// ── HEADER HUD (UNIFIED TITLE/BOARD SWITCHER — ZERO DUPLICATION) ─────────────
 
 function renderHeaderHud() {
 	const snap = state.snapshot;
 	if (!snap) return;
 
-	const titleEl = $("swarmTitle");
-	if (titleEl) titleEl.textContent = snap.meta?.title || state.selectedBoardId || "Pi Swarm";
+	const boards = snap.boards || [];
+	const metaTitle = (snap.meta?.title || "").trim();
+	const activeBoardId = state.selectedBoardId || (boards[0] ? boards[0].board_id : "");
+	const hasDistinctTitle = Boolean(metaTitle && !boards.some((b) => b.board_id === metaTitle));
+
+	const brand = $("brandLogo");
+	if (brand && brand.childElementCount === 0) {
+		brand.appendChild(createAvatarSvg("coordinator", 24));
+	}
+
+	// Unified Title + Wave Switcher: NEVER duplicates wave name!
+	const customTitleEl = $("customSwarmTitle");
+	if (customTitleEl) {
+		customTitleEl.textContent = hasDistinctTitle ? metaTitle : "";
+		customTitleEl.classList.toggle("hidden", !hasDistinctTitle);
+	}
+	const switcherBtn = $("boardSwitcherBtn");
+	const switcherLbl = $("boardSwitcherLabel");
+	const switcherChev = $("boardSwitcherChevron");
+	if (switcherBtn && switcherLbl) {
+		switcherLbl.textContent = activeBoardId || "Pi Swarm";
+		switcherBtn.classList.toggle("is-primary-title", !hasDistinctTitle);
+		switcherBtn.disabled = boards.length <= 1;
+		if (switcherChev) switcherChev.classList.toggle("hidden", boards.length <= 1);
+	}
 
 	const agents = getUniqueAgents();
 	const active = agents.filter((a) => a.status === "running" || a.status === "idle").length;
@@ -270,17 +435,10 @@ function renderHeaderHud() {
 	const totalCost = getAllRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
 	const maxSlots = snap.kpis?.max_concurrent || 12;
 
-	// Brand bee icon (once)
-	const brand = $("brandLogo");
-	if (brand && brand.childElementCount === 0) {
-		brand.appendChild(createAvatarSvg("coordinator", 24));
-	}
-
-	// Telemetry micro-dials
 	const activeDial = $("dialActive");
 	if (activeDial) {
 		activeDial.textContent = "";
-		activeDial.appendChild(createProgressRingSvg(active, maxSlots, 18));
+		activeDial.appendChild(createProgressRingSvg(active, maxSlots, 17));
 		const span = document.createElement("span");
 		span.textContent = `${active}/${maxSlots}`;
 		activeDial.appendChild(span);
@@ -290,7 +448,7 @@ function renderHeaderHud() {
 	const doneDial = $("dialDone");
 	if (doneDial) {
 		doneDial.textContent = "";
-		doneDial.appendChild(createProgressRingSvg(done, Math.max(1, total), 18));
+		doneDial.appendChild(createProgressRingSvg(done, Math.max(1, total), 17));
 		const span = document.createElement("span");
 		span.textContent = `${done}/${total}`;
 		doneDial.appendChild(span);
@@ -305,44 +463,20 @@ function renderHeaderHud() {
 		livePill.querySelector(".live-text").textContent = active > 0 ? "Live" : "Idle";
 	}
 
-	// Board badge on Board lens tab
 	const bc = $("boardTabCount");
 	if (bc) bc.textContent = state.boardEntries.length > 0 ? String(state.boardEntries.length) : "";
-
-	// Board selector dropdown
-	const sel = $("boardSelect");
-	const boards = snap.boards || [];
-	if (sel) {
-		const curKey = boards.map((b) => b.board_id).join(",");
-		if (sel.dataset.keys !== curKey) {
-			sel.dataset.keys = curKey;
-			sel.textContent = "";
-			if (boards.length === 0) {
-				const opt = document.createElement("option");
-				opt.value = "";
-				opt.textContent = "No board";
-				sel.appendChild(opt);
-			} else {
-				for (const b of boards) {
-					const opt = document.createElement("option");
-					opt.value = b.board_id;
-					opt.textContent = b.board_id;
-					sel.appendChild(opt);
-				}
-			}
-		}
-		if (state.selectedBoardId && sel.value !== state.selectedBoardId) {
-			sel.value = state.selectedBoardId;
-		}
-		sel.classList.toggle("hidden", boards.length === 0);
-	}
 }
 
-// ── LENS 1: SPATIAL CANVAS ───────────────────────────────────────────────────
+// ── LENS 1: SPATIAL CANVAS (ZERO-JANK STRUCTURAL VS TELEMETRY SPLIT) ─────────
 
 function renderCanvasLens(force = false) {
 	const mount = $("canvasMount");
 	if (!mount) return;
+
+	const vp = state.canvasViewports[state.canvasLayout];
+	// Never tear down or jitter while user is actively dragging/panning!
+	if (!force && vp.isInteracting) return;
+
 	const agents = getUniqueAgents();
 	const entries = state.boardEntries;
 	const maxIdx = Math.max(0, entries.length - 1);
@@ -352,26 +486,29 @@ function renderCanvasLens(force = false) {
 	const stepsUpToCursor = entries.length > 0 ? entries.slice(0, state.replayIndex + 1) : [];
 	const activeStep = entries.length > 0 ? entries[state.replayIndex] : null;
 
-	// Avoid needless full SVG rebuild if nothing changed during an idle poll
-	const key = JSON.stringify({
+	// Structural key: only changes when topology/statuses/selection/replay step actually changes!
+	const structuralKey = JSON.stringify({
 		layout: state.canvasLayout,
 		hide: state.hideInactive,
 		exp: state.expandAll,
 		sel: state.drawerAgentId,
 		idx: state.replayIndex,
 		ec: entries.length,
-		agents: agents.map((a) => [a.agent_id, a.status, a.turns, a.tool_calls, a.stream_chars, a.events_bytes, a.last_tool]),
+		board: state.selectedBoardId,
+		roster: agents.map((a) => [a.agent_id, a.status, a.allow_write?.length || 0]),
 	});
-	if (!force && key === state.lastCanvasKey) {
+
+	if (!force && structuralKey === state.lastStructuralKey && state.lastCanvasSvg && state.canvasLayout === "orbit") {
+		// In-place 0-jank telemetry patch! Keeps pulse rings, equalizers, and light-packets silky!
+		patchSpatialTelemetry(state.lastCanvasSvg, agents);
 		updateCanvasControls(entries, activeStep);
 		return;
 	}
-	state.lastCanvasKey = key;
+	state.lastStructuralKey = structuralKey;
 
-	const vp = state.canvasViewports[state.canvasLayout];
 	state.lastCanvasSvg = renderSpatialCanvas(mount, {
 		agents,
-		boardEntries: entries,
+		boardParticipants: getBoardParticipantSet(),
 		activeStep,
 		stepsUpToCursor,
 		layout: state.canvasLayout,
@@ -396,6 +533,15 @@ function updateZoomLabel() {
 }
 
 function updateCanvasControls(entries, activeStep) {
+	// Morphing center capsule: Quick Broadcast vs Replay Scrubber
+	$("broadcastMode")?.classList.toggle("hidden", state.replayMode);
+	$("replayBarMode")?.classList.toggle("hidden", !state.replayMode);
+
+	const replayBtnCount = $("replayEnterCount");
+	if (replayBtnCount) replayBtnCount.textContent = entries.length > 0 ? String(entries.length) : "";
+	const replayEnter = $("replayEnterBtn");
+	if (replayEnter) replayEnter.classList.toggle("hidden", entries.length === 0);
+
 	const slider = $("replaySlider");
 	if (slider) {
 		slider.max = String(Math.max(0, entries.length - 1));
@@ -403,28 +549,26 @@ function updateCanvasControls(entries, activeStep) {
 		slider.disabled = entries.length <= 1;
 	}
 	const playBtn = $("replayPlay");
-	if (playBtn) playBtn.textContent = state.replayPlaying ? "❚❚" : "▶";
+	if (playBtn) playBtn.dataset.playing = state.replayPlaying ? "1" : "0";
 	const liveBtn = $("replayLiveBtn");
 	if (liveBtn) liveBtn.classList.toggle("active", state.replayLive);
 
 	const info = $("replayStamp");
 	if (info) {
-		if (!activeStep) {
-			info.textContent = "No board events";
-		} else {
-			info.textContent = `#${state.replayIndex + 1}/${entries.length} · ${fmtClock(activeStep.ts)} (${fmtDelta(entries[0]?.ts, activeStep.ts)})`;
-		}
+		info.textContent = activeStep
+			? `#${state.replayIndex + 1}/${entries.length} · ${fmtClock(activeStep.ts)} (${fmtDelta(entries[0]?.ts, activeStep.ts)})`
+			: "No events";
 	}
 
-	// Floating compact comms ticker chip (shows the active/scrubbed board message cleanly without a list wall!)
+	// Top subtle comms ticker (live mode)
 	const ticker = $("commsTicker");
 	if (ticker) {
-		if (!activeStep) {
+		if (!activeStep || state.replayMode) {
 			ticker.classList.add("hidden");
 		} else {
 			ticker.classList.remove("hidden");
 			ticker.textContent = "";
-			ticker.appendChild(createAvatarSvg(activeStep.sender || "coordinator", 18, { bare: true }));
+			ticker.appendChild(createAvatarSvg(activeStep.sender || "coordinator", 17, { bare: true }));
 			const from = document.createElement("span");
 			from.className = "ct-from";
 			from.textContent = `@${activeStep.sender || "coordinator"}`;
@@ -438,12 +582,65 @@ function updateCanvasControls(entries, activeStep) {
 			const preview = document.createElement("span");
 			preview.className = "ct-msg";
 			const firstLine = String(activeStep.message || "").split(/\r?\n/).find((l) => l.trim()) || "";
-			preview.textContent = firstLine.length > 92 ? `${firstLine.slice(0, 91)}…` : firstLine;
+			preview.textContent = firstLine.length > 84 ? `${firstLine.slice(0, 83)}…` : firstLine;
 			ticker.appendChild(preview);
 		}
 	}
 
-	// Layout pill active state
+	// Floating Replay / Expanded Comms Detail Card (renders full Markdown over the corner!)
+	const card = $("replayStepCard");
+	if (card) {
+		const showCard = Boolean(activeStep && (state.replayMode || state.tickerExpanded));
+		card.classList.toggle("hidden", !showCard);
+		if (showCard && activeStep) {
+			card.textContent = "";
+			const hdr = document.createElement("div");
+			hdr.className = "rsc-head";
+			const left = document.createElement("div");
+			left.className = "rsc-who";
+			left.appendChild(createAvatarSvg(activeStep.sender || "coordinator", 20));
+			const sEl = document.createElement("span");
+			sEl.className = "rsc-sender";
+			sEl.textContent = `@${activeStep.sender || "coordinator"}`;
+			left.appendChild(sEl);
+			if (activeStep.mentions?.length) {
+				const aEl = document.createElement("span");
+				aEl.className = "ct-arrow";
+				aEl.textContent = `→ ${activeStep.mentions.map((m) => `@${m}`).join(" ")}`;
+				left.appendChild(aEl);
+			}
+			const right = document.createElement("div");
+			right.className = "rsc-right";
+			const tEl = document.createElement("span");
+			tEl.className = "rsc-time";
+			tEl.textContent = `#${state.replayIndex + 1} · ${fmtClock(activeStep.ts)}`;
+			const openBoardBtn = document.createElement("button");
+			openBoardBtn.type = "button";
+			openBoardBtn.className = "rsc-link";
+			openBoardBtn.textContent = "Board →";
+			openBoardBtn.addEventListener("click", () => switchLens("board"));
+			right.append(tEl, openBoardBtn);
+			if (!state.replayMode) {
+				const xBtn = document.createElement("button");
+				xBtn.type = "button";
+				xBtn.className = "rsc-x";
+				xBtn.textContent = "×";
+				xBtn.addEventListener("click", () => {
+					state.tickerExpanded = false;
+					updateCanvasControls(entries, activeStep);
+				});
+				right.appendChild(xBtn);
+			}
+			hdr.append(left, right);
+
+			const md = document.createElement("div");
+			md.className = "rsc-body";
+			const cwd = getAllAgentsById(activeStep.sender)?.cwd || getUniqueAgents()[0]?.cwd || "";
+			renderRichMarkdown(md, activeStep.message || "", (fp) => openFileInHost(fp, cwd));
+			card.append(hdr, md);
+		}
+	}
+
 	document.querySelectorAll(".layout-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.layout === state.canvasLayout);
 	});
@@ -451,36 +648,58 @@ function updateCanvasControls(entries, activeStep) {
 	$("optExpandAll")?.classList.toggle("active", state.expandAll);
 }
 
-// ── LENS 2: PERFETTO SWIMLANE TIMELINE ───────────────────────────────────────
+// ── LENS 2: PERFETTO TIMELINE ────────────────────────────────────────────────
 
 function renderTimelineLens() {
 	const mount = $("timelineMount");
 	if (!mount) return;
+	document.querySelectorAll(".tl-range-btn").forEach((b) => {
+		b.classList.toggle("active", b.dataset.tlrange === state.timelineRange);
+	});
+	document.querySelectorAll(".tl-zoom-btn").forEach((b) => {
+		b.classList.toggle("active", Number(b.dataset.tlzoom) === state.timelineZoom);
+	});
 	renderTimelineView(mount, {
 		allRuns: getAllRuns(),
 		boardEntries: state.boardEntries,
+		timeRange: state.timelineRange,
+		zoom: state.timelineZoom,
 		onSelectAgent: (id) => openDrawer(id),
 		onHoverAgent: (agent, pos) => showHoverCard(agent, pos),
 	});
 }
 
-// ── LENS 3: SQUARIFIED CODEBASE TERRITORY ────────────────────────────────────
+// ── LENS 3: TERRITORY TREEMAP ────────────────────────────────────────────────
 
 function renderTerritoryLens() {
 	const mount = $("territoryMount");
 	if (!mount) return;
+	const agents = getUniqueAgents();
 	document.querySelectorAll(".terr-mode-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.tmode === state.territoryMode);
 	});
 	document.querySelectorAll(".terr-metric-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.tmetric === state.territoryMetric);
 	});
+
+	const ownedSet = new Set();
+	let activeWriters = 0;
+	for (const a of agents) {
+		if (Array.isArray(a.allow_write) && a.allow_write.length > 0) {
+			if (a.status === "running" || a.status === "idle") activeWriters += 1;
+			for (const p of a.allow_write) ownedSet.add(String(p).replace(/\\/g, "/").toLowerCase());
+		}
+	}
 	const metricBar = $("terrMetricGroup");
-	const hasFiles = getUniqueAgents().some((a) => Array.isArray(a.allow_write) && a.allow_write.length > 0);
-	if (metricBar) metricBar.classList.toggle("hidden", state.territoryMode === "files" && hasFiles);
+	if (metricBar) metricBar.classList.toggle("hidden", state.territoryMode === "files" && ownedSet.size > 0);
+
+	const summaryEl = $("terrSummary");
+	if (summaryEl) {
+		summaryEl.textContent = `${ownedSet.size} owned files · ${activeWriters} live writer${activeWriters === 1 ? "" : "s"}`;
+	}
 
 	renderTerritoryView(mount, {
-		agents: getUniqueAgents(),
+		agents,
 		mode: state.territoryMode,
 		metric: state.territoryMetric,
 		onSelectAgent: (id, tab) => openDrawer(id, tab),
@@ -489,44 +708,28 @@ function renderTerritoryLens() {
 	});
 }
 
-// ── LENS 4: EDITORIAL BOARD ──────────────────────────────────────────────────
+// ── LENS 4: EDITORIAL BOARD (ZERO NATIVE <SELECT>s) ──────────────────────────
+
+function getBoardParticipantsList() {
+	const participants = new Set(["coordinator"]);
+	for (const a of getUniqueAgents()) participants.add(a.agent_id);
+	for (const e of state.boardEntries) {
+		if (e.sender) participants.add(e.sender);
+		for (const m of e.mentions || []) if (m !== "all") participants.add(m);
+	}
+	return Array.from(participants);
+}
 
 function renderBoardLens() {
 	const agents = getUniqueAgents();
 	const entries = state.boardEntries;
+	const pList = getBoardParticipantsList();
 
-	// Populate From / To filters
-	const participants = new Set(["coordinator"]);
-	for (const a of agents) participants.add(a.agent_id);
-	for (const e of entries) {
-		if (e.sender) participants.add(e.sender);
-		for (const m of e.mentions || []) if (m !== "all") participants.add(m);
-	}
-	const pList = Array.from(participants);
+	const fromBtn = $("boardFromBtn");
+	if (fromBtn) fromBtn.textContent = state.boardFrom ? `From ${state.boardFrom} ▾` : "From anyone ▾";
+	const toBtn = $("boardToBtn");
+	if (toBtn) toBtn.textContent = state.boardTo ? `To ${state.boardTo} ▾` : "To anyone ▾";
 
-	const populateSelect = (sel, allLabel, prefix, current) => {
-		if (!sel) return;
-		const key = pList.join(",");
-		if (sel.dataset.keys !== key) {
-			sel.dataset.keys = key;
-			sel.textContent = "";
-			const o0 = document.createElement("option");
-			o0.value = "";
-			o0.textContent = allLabel;
-			sel.appendChild(o0);
-			for (const name of pList) {
-				const o = document.createElement("option");
-				o.value = name;
-				o.textContent = `${prefix} ${name}`;
-				sel.appendChild(o);
-			}
-		}
-		if (sel.value !== current) sel.value = current;
-	};
-	populateSelect($("boardFrom"), "From anyone", "From", state.boardFrom);
-	populateSelect($("boardTo"), "To anyone", "To", state.boardTo);
-
-	// Activity chips
 	const counts = new Map();
 	for (const e of entries) {
 		const s = String(e.sender || "coordinator");
@@ -537,6 +740,9 @@ function renderBoardLens() {
 		chipsEl.textContent = "";
 		for (const name of pList) {
 			const c = counts.get(name) || 0;
+			if (c === 0 && name !== "coordinator" && !agents.some((a) => a.agent_id === name && (a.status === "running" || a.status === "idle"))) {
+				continue;
+			}
 			const btn = document.createElement("button");
 			btn.type = "button";
 			btn.className = `activity-chip ${state.boardFrom === name ? "active" : ""}`;
@@ -555,7 +761,6 @@ function renderBoardLens() {
 		}
 	}
 
-	// Filtered feed
 	const q = state.boardSearch.trim().toLowerCase();
 	const filtered = entries.filter((e) => {
 		if (state.boardFrom && String(e.sender || "").toLowerCase() !== state.boardFrom.toLowerCase()) return false;
@@ -623,68 +828,75 @@ function renderBoardLens() {
 		}
 	}
 
-	// RPC target dropdown
-	const rpcTarget = $("composerTarget");
-	if (rpcTarget) {
-		const rpcAgents = agents.filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
-		rpcTarget.textContent = "";
-		if (rpcAgents.length === 0) {
-			const o = document.createElement("option");
-			o.value = "";
-			o.textContent = "No live RPC worker";
-			rpcTarget.appendChild(o);
-		} else {
-			for (const a of rpcAgents) {
-				const o = document.createElement("option");
-				o.value = a.agent_id;
-				o.textContent = `${a.agent_id} (${a.status})`;
-				rpcTarget.appendChild(o);
-			}
-		}
-		rpcTarget.classList.toggle("hidden", state.composerMode !== "rpc");
-		$("composerBehavior")?.classList.toggle("hidden", state.composerMode !== "rpc");
+	// Custom glass RPC target / behavior buttons
+	const rpcAgents = agents.filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
+	if (!state.rpcTargetId && rpcAgents.length > 0) state.rpcTargetId = rpcAgents[0].agent_id;
+	const tgtBtn = $("composerTargetBtn");
+	if (tgtBtn) {
+		tgtBtn.textContent = state.rpcTargetId ? `${state.rpcTargetId} ▾` : "No live RPC ▾";
+		tgtBtn.classList.toggle("hidden", state.composerMode !== "rpc");
+	}
+	const behBtn = $("composerBehaviorBtn");
+	if (behBtn) {
+		behBtn.textContent = `${state.rpcBehavior} ▾`;
+		behBtn.classList.toggle("hidden", state.composerMode !== "rpc");
 	}
 }
 
-// ── SLIDE-OVER INSPECTOR DRAWER (ALL PI SWARM SUPERPOWERS) ───────────────────
+// ── SLIDE-OVER INSPECTOR DRAWER (SMART TAB + DIRECT STEER) ───────────────────
 
-async function openDrawer(agentId, preferredTab = "timeline") {
+async function openDrawer(agentId, preferredTab = "") {
 	if (!agentId || agentId.toLowerCase() === "coordinator") return;
 	showHoverCard(null, null);
+	closeGlassMenu();
 	const known = getAllAgentsById(agentId);
+	const isLive = known && (known.status === "running" || known.status === "idle");
+	const smartTab = preferredTab || (isLive ? "timeline" : "result");
+
 	state.drawerAgentId = agentId;
 	state.drawerRunId = known?.run_id || "";
-	state.drawerTab = preferredTab || "timeline";
+	state.drawerTab = smartTab;
 	state.detail = null;
 	state.eventsOffset = 0;
 	state.eventsList = [];
 	state.streamTail = "";
 	state.resultText = "";
-	$("drawerBackdrop")?.classList.remove("hidden");
+
+	const bd = $("drawerBackdrop");
+	bd?.classList.remove("hidden");
+	requestAnimationFrame(() => bd?.classList.add("open"));
+
 	renderDrawer();
 	if (state.lens === "canvas") renderCanvasLens(true);
-	await refreshDrawerDetail(preferredTab === "diff");
+	await refreshDrawerDetail(smartTab === "diff");
 }
 
 function closeDrawer() {
 	state.drawerAgentId = "";
 	state.drawerRunId = "";
-	$("drawerBackdrop")?.classList.add("hidden");
+	const bd = $("drawerBackdrop");
+	bd?.classList.remove("open");
+	setTimeout(() => {
+		if (!state.drawerAgentId) bd?.classList.add("hidden");
+	}, 160);
 	if (state.lens === "canvas") renderCanvasLens(true);
 }
 
 async function refreshDrawerDetail(includeDiff = false) {
 	if (!state.drawerAgentId) return;
+	const reqAgent = state.drawerAgentId;
+	const reqRun = state.drawerRunId;
 	try {
 		const res = await app.callServerTool({
 			name: "pi_ui_worker_detail",
 			arguments: {
-				agent_id: state.drawerAgentId,
-				run_id: state.drawerRunId || undefined,
+				agent_id: reqAgent,
+				run_id: reqRun || undefined,
 				events_offset: state.eventsOffset,
 				include_diff: includeDiff || state.drawerTab === "diff",
 			},
 		});
+		if (state.drawerAgentId !== reqAgent || state.drawerRunId !== reqRun) return;
 		const sc = res?.structuredContent;
 		if (!sc || sc.error) return;
 		state.detail = sc;
@@ -880,25 +1092,6 @@ function renderDrawer() {
 			resWrap.textContent = "No result text yet.";
 		}
 		body.appendChild(resWrap);
-
-		// Warm Resume footer
-		if (a.session_file && a.status !== "running" && a.status !== "idle") {
-			const resBox = document.createElement("div");
-			resBox.className = "d-resume-box";
-			const inp = document.createElement("input");
-			inp.type = "text";
-			inp.className = "d-input";
-			inp.placeholder = `Warm-resume ${a.agent_id} (reuses prompt cache)…`;
-			const btn = mkBtn("Warm Resume", async () => {
-				const txt = inp.value.trim();
-				if (!txt) return;
-				await runUiAction({ action: "resume", agent_id: a.agent_id, instruction: txt });
-				inp.value = "";
-			});
-			btn.classList.add("primary");
-			resBox.append(inp, btn);
-			body.appendChild(resBox);
-		}
 	} else if (state.drawerTab === "diff") {
 		const git = d?.git;
 		if (!git) {
@@ -1001,6 +1194,66 @@ function renderDrawer() {
 			body.appendChild(pre);
 		}
 	}
+
+	// Persistent Drawer Footer: Live Direct Steer OR Warm Resume!
+	const footer = $("drawerFooter");
+	if (footer) {
+		footer.textContent = "";
+		const isLive = a.status === "running" || a.status === "idle";
+		if (isLive) {
+			footer.classList.remove("hidden");
+			const inp = document.createElement("input");
+			inp.type = "text";
+			inp.className = "d-input";
+			inp.placeholder = a.mode === "rpc" ? `Steer live RPC @${a.agent_id}…` : `Post @${a.agent_id} on board (pushed at next turn)…`;
+			const send = async () => {
+				const txt = inp.value.trim();
+				if (!txt) return;
+				const ok = a.mode === "rpc"
+					? await runUiAction({ action: "send_input", agent_id: a.agent_id, message: txt, behavior: "steer" })
+					: await runUiAction({ action: "board_post", board_id: a.board_id || state.selectedBoardId || "default", sender: "coordinator", message: `@${a.agent_id} ${txt}` });
+				if (ok) inp.value = "";
+			};
+			inp.addEventListener("keydown", (ev) => {
+				if (ev.key === "Enter") {
+					ev.preventDefault();
+					void send();
+				}
+			});
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "action-btn primary";
+			btn.textContent = a.mode === "rpc" ? "Steer" : "Send";
+			btn.addEventListener("click", send);
+			footer.append(inp, btn);
+		} else if (a.session_file) {
+			footer.classList.remove("hidden");
+			const inp = document.createElement("input");
+			inp.type = "text";
+			inp.className = "d-input";
+			inp.placeholder = `Warm-resume @${a.agent_id} (reuses prompt cache)…`;
+			const send = async () => {
+				const txt = inp.value.trim();
+				if (!txt) return;
+				const ok = await runUiAction({ action: "resume", agent_id: a.agent_id, instruction: txt });
+				if (ok) inp.value = "";
+			};
+			inp.addEventListener("keydown", (ev) => {
+				if (ev.key === "Enter") {
+					ev.preventDefault();
+					void send();
+				}
+			});
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "action-btn primary";
+			btn.textContent = "Warm Resume";
+			btn.addEventListener("click", send);
+			footer.append(inp, btn);
+		} else {
+			footer.classList.add("hidden");
+		}
+	}
 }
 
 // ── REPLAY & EXPORT ──────────────────────────────────────────────────────────
@@ -1092,12 +1345,14 @@ async function pollSnapshot() {
 }
 
 async function pollBoard() {
-	if (!state.selectedBoardId) return;
+	const reqBoard = state.selectedBoardId;
+	if (!reqBoard) return;
 	try {
 		const res = await app.callServerTool({
 			name: "pi_ui_board_tail",
-			arguments: { board_id: state.selectedBoardId, since_offset: state.boardOffset, limit: 200 },
+			arguments: { board_id: reqBoard, since_offset: state.boardOffset, limit: 200 },
 		});
+		if (state.selectedBoardId !== reqBoard) return;
 		const sc = res?.structuredContent;
 		if (!sc) return;
 		if (Array.isArray(sc.entries) && sc.entries.length > 0) {
@@ -1118,6 +1373,7 @@ async function pollBoard() {
 function switchLens(lens) {
 	state.lens = lens;
 	showHoverCard(null, null);
+	closeGlassMenu();
 	document.querySelectorAll(".lens-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.lens === lens);
 	});
@@ -1151,25 +1407,49 @@ function scheduleNextPoll() {
 // ── EVENT WIRING ─────────────────────────────────────────────────────────────
 
 function wireEvents() {
-	// Lens switcher buttons
+	// Unified Obsidian Glass Board/Wave Switcher
+	$("boardSwitcherBtn")?.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		const boards = state.snapshot?.boards || [];
+		if (boards.length <= 1) return;
+		const items = boards.map((b, idx) => ({
+			value: b.board_id,
+			label: b.board_id,
+			meta: `${fmtRelative(b.updated_at)} · ${fmtBytes(b.bytes)}`,
+			dot: idx === 0 ? "live" : "dim",
+			active: b.board_id === state.selectedBoardId,
+		}));
+		openGlassMenu(
+			$("boardSwitcherBtn"),
+			items,
+			(boardId) => {
+				if (boardId === state.selectedBoardId) return;
+				state.selectedBoardId = boardId;
+				state.boardOffset = 0;
+				state.boardEntries = [];
+				state.replayLive = true;
+				state.replayIndex = 0;
+				state.tickerExpanded = false;
+				state.canvasViewports.orbit.initialized = false;
+				renderHeaderHud();
+				void pollBoard();
+			},
+			{ header: "Swarm boards" },
+		);
+	});
+
+	// Lens switcher
 	document.querySelectorAll(".lens-btn").forEach((btn) => {
 		btn.addEventListener("click", () => switchLens(btn.dataset.lens));
 	});
 
-	// Clicking comms ticker jumps cleanly to Board
-	$("commsTicker")?.addEventListener("click", () => switchLens("board"));
-
-	// Board selector
-	$("boardSelect")?.addEventListener("change", (ev) => {
-		state.selectedBoardId = ev.target.value;
-		state.boardOffset = 0;
-		state.boardEntries = [];
-		state.replayLive = true;
-		state.replayIndex = 0;
-		void pollBoard();
+	// Top comms ticker expands floating glass preview card on Canvas
+	$("commsTicker")?.addEventListener("click", () => {
+		state.tickerExpanded = !state.tickerExpanded;
+		updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
 	});
 
-	// Canvas layout & zoom controls
+	// Canvas layout & zoom
 	document.querySelectorAll(".layout-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			state.canvasLayout = btn.dataset.layout;
@@ -1178,6 +1458,7 @@ function wireEvents() {
 	});
 	$("optHideInactive")?.addEventListener("click", () => {
 		state.hideInactive = !state.hideInactive;
+		state.canvasViewports.orbit.initialized = false;
 		renderCanvasLens(true);
 	});
 	$("optExpandAll")?.addEventListener("click", () => {
@@ -1191,7 +1472,7 @@ function wireEvents() {
 	});
 	$("zoomOut")?.addEventListener("click", () => {
 		const vp = state.canvasViewports[state.canvasLayout];
-		vp.scale = Math.max(0.42, vp.scale * 0.85);
+		vp.scale = Math.max(0.4, vp.scale * 0.85);
 		renderCanvasLens(true);
 	});
 	$("zoomFit")?.addEventListener("click", () => {
@@ -1205,7 +1486,19 @@ function wireEvents() {
 	});
 	$("exportSvgBtn")?.addEventListener("click", exportCanvasSvg);
 
-	// Replay controls
+	// Morphing Center Capsule: Broadcast <-> Time-Travel Replay
+	$("replayEnterBtn")?.addEventListener("click", () => {
+		state.replayMode = true;
+		state.tickerExpanded = false;
+		updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+	});
+	$("replayExitBtn")?.addEventListener("click", () => {
+		stopReplay();
+		state.replayMode = false;
+		state.replayLive = true;
+		state.replayIndex = Math.max(0, state.boardEntries.length - 1);
+		renderCanvasLens(true);
+	});
 	$("replayFirst")?.addEventListener("click", () => {
 		stopReplay();
 		state.replayLive = false;
@@ -1248,7 +1541,7 @@ function wireEvents() {
 		renderCanvasLens(true);
 	});
 
-	// Floating Quick-Steer / Broadcast pill on Canvas
+	// Quick Broadcast input on Canvas
 	const sendQuickSteer = async () => {
 		const inp = $("quickSteerInput");
 		const msg = inp?.value.trim();
@@ -1265,6 +1558,20 @@ function wireEvents() {
 		}
 	});
 
+	// Timeline controls
+	document.querySelectorAll(".tl-range-btn").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			state.timelineRange = btn.dataset.tlrange;
+			renderTimelineLens();
+		});
+	});
+	document.querySelectorAll(".tl-zoom-btn").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			state.timelineZoom = Number(btn.dataset.tlzoom) || 1;
+			renderTimelineLens();
+		});
+	});
+
 	// Territory controls
 	document.querySelectorAll(".terr-mode-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
@@ -1279,7 +1586,7 @@ function wireEvents() {
 		});
 	});
 
-	// Board filters & composer
+	// Board filters (custom glass popovers — zero native selects!)
 	$("boardSearch")?.addEventListener("input", (ev) => {
 		state.boardSearch = ev.target.value;
 		renderBoardLens();
@@ -1289,13 +1596,27 @@ function wireEvents() {
 		$("boardFiltersRow")?.classList.toggle("hidden", !state.boardFiltersOpen);
 		$("boardFilterToggle")?.classList.toggle("active", state.boardFiltersOpen);
 	});
-	$("boardFrom")?.addEventListener("change", (ev) => {
-		state.boardFrom = ev.target.value;
-		renderBoardLens();
+	$("boardFromBtn")?.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		const items = [
+			{ value: "", label: "From anyone", active: !state.boardFrom },
+			...getBoardParticipantsList().map((p) => ({ value: p, label: p, avatarId: p, active: state.boardFrom === p })),
+		];
+		openGlassMenu($("boardFromBtn"), items, (v) => {
+			state.boardFrom = v;
+			renderBoardLens();
+		});
 	});
-	$("boardTo")?.addEventListener("change", (ev) => {
-		state.boardTo = ev.target.value;
-		renderBoardLens();
+	$("boardToBtn")?.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		const items = [
+			{ value: "", label: "To anyone", active: !state.boardTo },
+			...getBoardParticipantsList().map((p) => ({ value: p, label: p, avatarId: p, active: state.boardTo === p })),
+		];
+		openGlassMenu($("boardToBtn"), items, (v) => {
+			state.boardTo = v;
+			renderBoardLens();
+		});
 	});
 	$("boardFollow")?.addEventListener("change", (ev) => {
 		state.boardFollow = ev.target.checked;
@@ -1307,16 +1628,37 @@ function wireEvents() {
 			renderBoardLens();
 		});
 	});
+	$("composerTargetBtn")?.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		const rpcAgents = getUniqueAgents().filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
+		if (rpcAgents.length === 0) return showToast("No live persistent RPC workers", true);
+		const items = rpcAgents.map((a) => ({ value: a.agent_id, label: a.agent_id, meta: a.status, avatarId: a.agent_id, active: state.rpcTargetId === a.agent_id }));
+		openGlassMenu($("composerTargetBtn"), items, (v) => {
+			state.rpcTargetId = v;
+			renderBoardLens();
+		});
+	});
+	$("composerBehaviorBtn")?.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		const items = [
+			{ value: "steer", label: "steer", meta: "interrupt mid-turn", active: state.rpcBehavior === "steer" },
+			{ value: "follow_up", label: "follow_up", meta: "after current turn", active: state.rpcBehavior === "follow_up" },
+			{ value: "prompt", label: "prompt", meta: "next turn when idle", active: state.rpcBehavior === "prompt" },
+		];
+		openGlassMenu($("composerBehaviorBtn"), items, (v) => {
+			state.rpcBehavior = v;
+			renderBoardLens();
+		});
+	});
+
 	const sendBoardComposer = async () => {
 		const inp = $("composerInput");
 		const msg = inp?.value.trim();
 		if (!msg) return;
 		let ok = false;
 		if (state.composerMode === "rpc") {
-			const agentId = $("composerTarget")?.value;
-			const behavior = $("composerBehavior")?.value || "steer";
-			if (!agentId) return showToast("No live RPC worker", true);
-			ok = await runUiAction({ action: "send_input", agent_id: agentId, message: msg, behavior });
+			if (!state.rpcTargetId) return showToast("No live RPC worker", true);
+			ok = await runUiAction({ action: "send_input", agent_id: state.rpcTargetId, message: msg, behavior: state.rpcBehavior });
 		} else {
 			const boardId = state.selectedBoardId || "default";
 			ok = await runUiAction({ action: "board_post", board_id: boardId, sender: "coordinator", message: msg });
@@ -1344,12 +1686,19 @@ function wireEvents() {
 		});
 	});
 
-	// Keyboard shortcuts (zero clutter, pro ergonomics)
+	// Keyboard ergonomics
 	window.addEventListener("keydown", (ev) => {
 		const tag = ev.target?.tagName;
-		const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+		const typing = tag === "INPUT" || tag === "TEXTAREA";
 		if (ev.key === "Escape") {
+			closeGlassMenu();
 			if (state.drawerAgentId) closeDrawer();
+			else if (state.tickerExpanded) {
+				state.tickerExpanded = false;
+				updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+			} else if (state.replayMode) {
+				$("replayExitBtn")?.click();
+			}
 			return;
 		}
 		if (typing) return;
@@ -1358,21 +1707,32 @@ function wireEvents() {
 		else if (ev.key === "3") switchLens("territory");
 		else if (ev.key === "4") switchLens("board");
 		else if (ev.key === "f" || ev.key === "F") $("zoomFit")?.click();
-		else if (ev.key === " ") {
+		else if (ev.key === "r" || ev.key === "R") {
+			if (state.lens === "canvas" && state.boardEntries.length > 0) {
+				state.replayMode = !state.replayMode;
+				updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+			}
+		} else if (ev.key === " ") {
 			if (state.lens === "canvas" && state.boardEntries.length > 1) {
 				ev.preventDefault();
+				if (!state.replayMode) state.replayMode = true;
 				$("replayPlay")?.click();
 			}
 		} else if (ev.key === "/") {
 			ev.preventDefault();
-			if (state.lens === "canvas") $("quickSteerInput")?.focus();
-			else if (state.lens === "board") $("boardSearch")?.focus();
+			if (state.lens === "canvas") {
+				state.replayMode = false;
+				updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+				$("quickSteerInput")?.focus();
+			} else if (state.lens === "board") {
+				$("boardSearch")?.focus();
+			}
 		}
 	});
 
-	// Re-layout smoothly on pane resize
 	let resizeTimer = null;
 	window.addEventListener("resize", () => {
+		closeGlassMenu();
 		if (resizeTimer) clearTimeout(resizeTimer);
 		resizeTimer = setTimeout(() => {
 			if (state.lens === "canvas") {

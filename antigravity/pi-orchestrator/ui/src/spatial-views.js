@@ -1,7 +1,8 @@
-// Visual spatial lenses for Pi Swarm Studio:
-// 1. Interactive Pan/Zoom/Drag Spatial Canvas (Orbit / Hive / Mentions) with animated comms arcs
-// 2. Perfetto-inspired Live Swimlane & Concurrency Waterfall Timeline
-// 3. Squarified Codebase Territory & Spend/Duration Treemap
+// Visual spatial lenses for Pi Swarm Studio (v1.5.0):
+// 1. Collision-free, auto-fit, zero-jank Spatial Canvas (Orbit / Hive / Mentions)
+//    with in-place SVG telemetry patching & hover edge highlighting
+// 2. Perfetto-inspired Live Swimlane & Concurrency Waterfall with time-window focus & NOW cursor
+// 3. Deduplicated Squarified Codebase Territory & Spend/Duration Treemap
 // Pure DOM + SVG (zero innerHTML on untrusted text, 100% CSP-clean, zero external deps).
 
 import {
@@ -50,17 +51,17 @@ function shortClock(ms) {
 function shortModel(m) {
 	if (!m) return "auto";
 	const tail = String(m).includes("/") ? String(m).split("/").pop() : String(m);
-	return tail.length > 20 ? `${tail.slice(0, 19)}…` : tail;
+	return tail.length > 18 ? `${tail.slice(0, 17)}…` : tail;
 }
 
-function shortStatusLabel(a) {
+export function shortStatusLabel(a) {
 	if (a.status === "running") {
 		if (a.last_tool) {
-			const t = String(a.last_tool).split(":")[0].trim();
-			return `${t}…`;
+			const clean = String(a.last_tool).replace(/:\s*/, " · ");
+			return clean.length > 21 ? `${clean.slice(0, 20)}…` : clean;
 		}
-		if ((a.stream_chars || 0) > 0) return `Streaming ${(a.stream_chars / 1000).toFixed(1)}k`;
-		if ((a.events_bytes || 0) > 0) return `Working · ${(a.events_bytes / 1024).toFixed(0)}KB`;
+		if ((a.stream_chars || 0) > 50) return `Streaming ${(a.stream_chars / 1000).toFixed(1)}k`;
+		if ((a.events_bytes || 0) > 0) return `Active · ${(a.events_bytes / 1024).toFixed(0)}KB`;
 		return "Thinking…";
 	}
 	if (a.status === "idle") return "Idle · RPC ready";
@@ -81,32 +82,56 @@ function statusStroke(status) {
 	return "#52525b";
 }
 
-function hexPoints(cx, cy, r) {
-	const pts = [];
-	for (let i = 0; i < 6; i++) {
-		const a = (Math.PI / 3) * i;
-		pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
-	}
-	return pts;
+function statusTextColor(status) {
+	if (status === "running") return "#6ee7b7";
+	if (status === "idle") return "#7dd3fc";
+	if (status === "timeout" || status === "stalled") return "#fcd34d";
+	if (status === "error" || status === "auth_error" || status === "verify_failed") return "#fca5a5";
+	return "#8b8b96";
 }
 
 function hexPath(cx, cy, r) {
-	return `${hexPoints(cx, cy, r).map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ")} Z`;
+	const pts = [];
+	for (let i = 0; i < 6; i++) {
+		const a = (Math.PI / 3) * i;
+		pts.push(`${i === 0 ? "M" : "L"}${(cx + r * Math.cos(a)).toFixed(1)},${(cy + r * Math.sin(a)).toFixed(1)}`);
+	}
+	return `${pts.join(" ")} Z`;
+}
+
+// ── IN-PLACE ZERO-JANK TELEMETRY PATCHING ────────────────────────────────────
+// Updates live elapsed timers and tool status labels without tearing down SVG
+// or resetting CSS pulse / equalizer / light-packet animations!
+
+export function patchSpatialTelemetry(svg, agents) {
+	if (!svg || !Array.isArray(agents)) return false;
+	for (const a of agents) {
+		const pod = svg.querySelector(`.worker-pod[data-agent-id="${CSS.escape(a.agent_id)}"]`);
+		if (!pod) continue;
+		const stEl = pod.querySelector("[data-role='pod-status']");
+		if (stEl) {
+			const sl = shortStatusLabel(a);
+			stEl.textContent = sl.length > 20 ? `${sl.slice(0, 19)}…` : sl;
+			stEl.setAttribute("fill", statusTextColor(a.status));
+		}
+		const durEl = pod.querySelector("[data-role='pod-dur']");
+		if (durEl) durEl.textContent = fmtDur(a.elapsed_ms);
+	}
+	return true;
 }
 
 // ── 1. SPATIAL MISSION CONTROL CANVAS ────────────────────────────────────────
-// Preserves pan, zoom, and custom node drag offsets across live polls!
 
 export function renderSpatialCanvas(mountEl, opts) {
 	const {
-		agents, // deduplicated workers (latest per agent_id)
-		boardEntries,
+		agents,
+		boardParticipants, // Set<lowercase agent_id> from active board
 		activeStep,
 		stepsUpToCursor,
 		layout, // "orbit" | "hive" | "mentions"
 		hideInactive,
 		expandAll,
-		viewport, // { tx, ty, scale, nodeOffsets: Map<id, {dx, dy}>, initialized: bool }
+		viewport, // { tx, ty, scale, nodeOffsets: Map, initialized, isInteracting }
 		selectedId,
 		onSelectAgent,
 		onViewportChange,
@@ -115,7 +140,7 @@ export function renderSpatialCanvas(mountEl, opts) {
 
 	mountEl.textContent = "";
 
-	// Hive & Mentions reuse our crisp SVGs wrapped in the same pan/zoom viewport
+	// Hive & Mentions reuse crisp SVGs inside the same pan/zoom spatial stage
 	if (layout === "hive" || layout === "mentions") {
 		const stage = document.createElement("div");
 		stage.className = "spatial-stage";
@@ -134,9 +159,8 @@ export function renderSpatialCanvas(mountEl, opts) {
 				if (!groupMap.has(k)) groupMap.set(k, { name: k, members: [] });
 				groupMap.get(k).members.push(a.agent_id);
 			}
-			const threads = Array.from(groupMap.values());
 			svgRef = renderHiveSvg(inner, {
-				threads,
+				threads: Array.from(groupMap.values()),
 				activeStep,
 				doneIds,
 				totalTasks: agents.length,
@@ -167,13 +191,95 @@ export function renderSpatialCanvas(mountEl, opts) {
 	mountEl.appendChild(stage);
 
 	const rect = mountEl.getBoundingClientRect();
-	const vw = Math.max(680, Math.round(rect.width || 960));
-	const vh = Math.max(420, Math.round(rect.height || 580));
+	const vw = Math.max(640, Math.round(rect.width || 960));
+	const vh = Math.max(400, Math.round(rect.height || 580));
 
+	const POD_W = 192;
+	const POD_H = 74;
+
+	// Smart prioritization: ALL live workers on inner priority ring;
+	// outer ring shows board participants + newest retired (capped at 10 so canvas stays calm & scannable)
+	const activeList = agents.filter((a) => a.status === "running" || a.status === "idle");
+	const retiredPool = agents.filter((a) => a.status !== "running" && a.status !== "idle");
+	const boardSet = boardParticipants || new Set();
+	retiredPool.sort((a, b) => {
+		const ab = boardSet.has(a.agent_id.toLowerCase()) ? 1 : 0;
+		const bb = boardSet.has(b.agent_id.toLowerCase()) ? 1 : 0;
+		if (ab !== bb) return bb - ab;
+		return (Date.parse(b.updated_at || "") || 0) - (Date.parse(a.updated_at || "") || 0);
+	});
+	const retiredList = hideInactive ? [] : retiredPool.slice(0, activeList.length > 0 ? 8 : 10);
+	const visibleWorkers = [...activeList, ...retiredList];
+
+	// Collision-free polar ring sizing (guaranteed clearance between adjacent pods!)
+	const minRadiusForCount = (n, baseMin) => {
+		if (n <= 1) return baseMin;
+		// Account for pod diagonal (~206px) on elliptical aspect (1.26x / 0.88y)
+		const circumferenceNeeded = n * (POD_W * 0.96 + 34);
+		return Math.max(baseMin, Math.ceil(circumferenceNeeded / (2 * Math.PI)));
+	};
+
+	const innerR = activeList.length > 0 ? minRadiusForCount(activeList.length, 188) : 0;
+	const outerR = retiredList.length > 0
+		? Math.max(activeList.length > 0 ? innerR + 156 : 196, minRadiusForCount(retiredList.length, 224))
+		: 0;
+
+	const positions = new Map();
+	positions.set("coordinator", { x: 0, y: 0 });
+
+	function placeRing(list, radius, phaseOffset) {
+		const n = list.length;
+		if (n === 0) return;
+		for (let i = 0; i < n; i++) {
+			const a = list[i];
+			const angle = -Math.PI / 2 + phaseOffset + (2 * Math.PI * i) / n;
+			const baseX = Math.cos(angle) * radius * 1.24;
+			const baseY = Math.sin(angle) * radius * 0.86;
+			const off = viewport.nodeOffsets.get(a.agent_id) || { dx: 0, dy: 0 };
+			positions.set(a.agent_id.toLowerCase(), {
+				x: baseX + off.dx,
+				y: baseY + off.dy,
+				baseX,
+				baseY,
+				agent: a,
+			});
+		}
+	}
+
+	if (activeList.length > 0) {
+		placeRing(activeList, innerR, activeList.length === 4 ? Math.PI / 4 : 0);
+		placeRing(retiredList, outerR, Math.PI / Math.max(4, retiredList.length));
+	} else {
+		placeRing(retiredList, outerR, 0);
+	}
+
+	// Auto-fit bounding box on first open or after Fit so NOTHING clips behind top/bottom chrome!
 	if (!viewport.initialized) {
-		viewport.tx = vw / 2;
-		viewport.ty = vh / 2 - 14;
-		viewport.scale = 1;
+		let minX = -70;
+		let maxX = 70;
+		let minY = -70;
+		let maxY = 70;
+		for (const a of visibleWorkers) {
+			const pt = positions.get(a.agent_id.toLowerCase());
+			if (!pt) continue;
+			minX = Math.min(minX, pt.x - POD_W / 2 - 16);
+			maxX = Math.max(maxX, pt.x + POD_W / 2 + 16);
+			minY = Math.min(minY, pt.y - POD_H / 2 - 16);
+			maxY = Math.max(maxY, pt.y + POD_H / 2 + 16);
+		}
+		const contentW = Math.max(240, maxX - minX);
+		const contentH = Math.max(200, maxY - minY);
+		const padTop = 62;
+		const padBottom = 86;
+		const padSide = 36;
+		const availW = Math.max(200, vw - padSide * 2);
+		const availH = Math.max(180, vh - padTop - padBottom);
+		const fitScale = Math.min(1.06, Math.max(0.44, Math.min(availW / contentW, availH / contentH)));
+		const cx = (minX + maxX) / 2;
+		const cy = (minY + maxY) / 2;
+		viewport.scale = fitScale;
+		viewport.tx = vw / 2 - cx * fitScale;
+		viewport.ty = padTop + availH / 2 - cy * fitScale;
 		viewport.initialized = true;
 	}
 
@@ -186,21 +292,13 @@ export function renderSpatialCanvas(mountEl, opts) {
 	stage.appendChild(svg);
 
 	const defs = svgEl("defs");
-	// Subtle radial glow for coordinator & active workers
 	const coordGlow = svgEl("radialGradient", { id: "coord-glow", cx: "50%", cy: "50%", r: "50%" });
 	coordGlow.append(
-		svgEl("stop", { offset: "0%", "stop-color": "#fbbf24", "stop-opacity": "0.22" }),
-		svgEl("stop", { offset: "60%", "stop-color": "#f59e0b", "stop-opacity": "0.06" }),
+		svgEl("stop", { offset: "0%", "stop-color": "#fbbf24", "stop-opacity": "0.2" }),
+		svgEl("stop", { offset: "60%", "stop-color": "#f59e0b", "stop-opacity": "0.05" }),
 		svgEl("stop", { offset: "100%", "stop-color": "#f59e0b", "stop-opacity": "0" }),
 	);
 	defs.appendChild(coordGlow);
-
-	const runGlow = svgEl("radialGradient", { id: "run-glow", cx: "50%", cy: "50%", r: "50%" });
-	runGlow.append(
-		svgEl("stop", { offset: "0%", "stop-color": "#34d399", "stop-opacity": "0.24" }),
-		svgEl("stop", { offset: "100%", "stop-color": "#34d399", "stop-opacity": "0" }),
-	);
-	defs.appendChild(runGlow);
 
 	const arrowBlue = svgEl("marker", {
 		id: "orbit-arrow-blue",
@@ -223,48 +321,42 @@ export function renderSpatialCanvas(mountEl, opts) {
 		markerHeight: 5,
 		orient: "auto-start-reverse",
 	});
-	arrowDim.appendChild(svgEl("path", { d: "M 0 1.5 L 8.5 5 L 0 8.5 z", fill: "rgba(161,161,170,0.45)" }));
+	arrowDim.appendChild(svgEl("path", { d: "M 0 1.5 L 8.5 5 L 0 8.5 z", fill: "rgba(161,161,170,0.42)" }));
 	defs.appendChild(arrowDim);
-
 	svg.appendChild(defs);
 
-	// World transform group
 	const world = svgEl("g", {
 		class: "spatial-world",
 		transform: `translate(${viewport.tx.toFixed(1)},${viewport.ty.toFixed(1)}) scale(${viewport.scale.toFixed(3)})`,
 	});
 	svg.appendChild(world);
 
-	// Partition workers: active (running/idle) on inner priority ring; recent settled on calm outer ring
-	const activeList = agents.filter((a) => a.status === "running" || a.status === "idle");
-	const retiredList = agents.filter((a) => a.status !== "running" && a.status !== "idle").slice(0, 14);
-	const visibleWorkers = hideInactive ? activeList : [...activeList, ...retiredList];
-
-	const innerR = activeList.length <= 4 ? 205 : Math.min(255, 195 + activeList.length * 10);
-	const outerR = activeList.length > 0 ? innerR + 148 : (retiredList.length <= 6 ? 215 : 275);
-
-	// Subtle orbital radar rings centered at (0,0)
+	// Subtle elliptical orbital radar rings
 	const radarLayer = svgEl("g", { class: "radar-layer" });
-	radarLayer.appendChild(svgEl("circle", { cx: 0, cy: 0, r: 96, fill: "url(#coord-glow)" }));
-	radarLayer.appendChild(
-		svgEl("circle", {
-			cx: 0,
-			cy: 0,
-			r: innerR,
-			fill: "none",
-			stroke: "rgba(255,255,255,0.055)",
-			"stroke-width": 1,
-			"stroke-dasharray": "4 6",
-		}),
-	);
-	if (visibleWorkers.length > activeList.length && activeList.length > 0) {
+	radarLayer.appendChild(svgEl("circle", { cx: 0, cy: 0, r: 98, fill: "url(#coord-glow)" }));
+	if (innerR > 0) {
 		radarLayer.appendChild(
-			svgEl("circle", {
+			svgEl("ellipse", {
 				cx: 0,
 				cy: 0,
-				r: outerR,
+				rx: (innerR * 1.24).toFixed(1),
+				ry: (innerR * 0.86).toFixed(1),
 				fill: "none",
-				stroke: "rgba(255,255,255,0.035)",
+				stroke: "rgba(52, 211, 153, 0.10)",
+				"stroke-width": 1,
+				"stroke-dasharray": "4 6",
+			}),
+		);
+	}
+	if (outerR > 0) {
+		radarLayer.appendChild(
+			svgEl("ellipse", {
+				cx: 0,
+				cy: 0,
+				rx: (outerR * 1.24).toFixed(1),
+				ry: (outerR * 0.86).toFixed(1),
+				fill: "none",
+				stroke: "rgba(255,255,255,0.04)",
 				"stroke-width": 1,
 				"stroke-dasharray": "2 8",
 			}),
@@ -272,57 +364,28 @@ export function renderSpatialCanvas(mountEl, opts) {
 	}
 	world.appendChild(radarLayer);
 
-	// Compute deterministic polar coordinates (plus user drag offsets)
-	const positions = new Map();
-	positions.set("coordinator", { x: 0, y: 0 });
-
-	function placeRing(list, radius, phaseOffset) {
-		const n = list.length;
-		if (n === 0) return;
-		for (let i = 0; i < n; i++) {
-			const a = list[i];
-			const angle = -Math.PI / 2 + phaseOffset + (2 * Math.PI * i) / n;
-			// Elliptical aspect ratio matches widescreen panes much better than tall circles!
-			const baseX = Math.cos(angle) * radius * 1.24;
-			const baseY = Math.sin(angle) * radius * 0.88;
-			const off = viewport.nodeOffsets.get(a.agent_id) || { dx: 0, dy: 0 };
-			positions.set(a.agent_id.toLowerCase(), {
-				x: baseX + off.dx,
-				y: baseY + off.dy,
-				baseX,
-				baseY,
-				agent: a,
-			});
-		}
-	}
-
-	if (activeList.length > 0) {
-		placeRing(activeList, innerR, 0);
-		placeRing(retiredList, outerR, Math.PI / Math.max(4, retiredList.length));
-	} else {
-		placeRing(retiredList, outerR, 0);
-	}
-
-	// Build edges from board messages up to cursor (plus subtle radial spokes from Coordinator to every worker)
+	// Edges layer
 	const edgeLayer = svgEl("g", { class: "edge-layer" });
 	world.appendChild(edgeLayer);
 
-	// Subtle radial tethers for every worker pod
+	// Radial tethers from Coordinator to every visible worker
 	for (const a of visibleWorkers) {
 		const pt = positions.get(a.agent_id.toLowerCase());
 		if (!pt) continue;
 		const isRun = a.status === "running";
-		const tether = svgEl("line", {
-			x1: 0,
-			y1: 0,
-			x2: pt.x.toFixed(1),
-			y2: pt.y.toFixed(1),
-			stroke: isRun ? "rgba(52, 211, 153, 0.22)" : "rgba(255,255,255,0.055)",
-			"stroke-width": isRun ? 1.4 : 1,
-			"stroke-dasharray": isRun ? undefined : "3 5",
-			"data-edge-node": a.agent_id.toLowerCase(),
-		});
-		edgeLayer.appendChild(tether);
+		edgeLayer.appendChild(
+			svgEl("line", {
+				x1: 0,
+				y1: 0,
+				x2: pt.x.toFixed(1),
+				y2: pt.y.toFixed(1),
+				stroke: isRun ? "rgba(52, 211, 153, 0.24)" : "rgba(255,255,255,0.05)",
+				"stroke-width": isRun ? 1.4 : 1,
+				"stroke-dasharray": isRun ? undefined : "3 6",
+				class: "spatial-edge",
+				"data-edge-node": a.agent_id.toLowerCase(),
+			}),
+		);
 	}
 
 	// Tally real board communication arcs up to cursor
@@ -353,7 +416,6 @@ export function renderSpatialCanvas(mountEl, opts) {
 		}
 	}
 
-	// Highlighted edge(s) for active replay step or most recent board message
 	const activeKeys = new Set();
 	if (activeStep) {
 		const from = String(activeStep.sender || "coordinator").toLowerCase();
@@ -371,7 +433,6 @@ export function renderSpatialCanvas(mountEl, opts) {
 		}
 	}
 
-	let pathIdx = 0;
 	for (const [k, e] of edgeCounts.entries()) {
 		const pA = positions.get(e.from);
 		const pB = positions.get(e.to);
@@ -382,9 +443,9 @@ export function renderSpatialCanvas(mountEl, opts) {
 		const dist = Math.hypot(dx, dy) || 1;
 		const nx = -dy / dist;
 		const ny = dx / dist;
-		const bend = Math.min(48, Math.max(18, dist * 0.14));
-		const startPad = e.from === "coordinator" ? 56 : 64;
-		const endPad = e.to === "coordinator" ? 58 : 74;
+		const bend = Math.min(50, Math.max(20, dist * 0.14));
+		const startPad = e.from === "coordinator" ? 56 : 66;
+		const endPad = e.to === "coordinator" ? 58 : 78;
 		const sx = pA.x + (dx / dist) * startPad;
 		const sy = pA.y + (dy / dist) * startPad;
 		const ex = pB.x - (dx / dist) * endPad;
@@ -392,48 +453,42 @@ export function renderSpatialCanvas(mountEl, opts) {
 		const cx = (sx + ex) / 2 + nx * bend;
 		const cy = (sy + ey) / 2 + ny * bend;
 
-		const pid = `comm-arc-${++pathIdx}`;
 		const dStr = `M ${sx.toFixed(1)},${sy.toFixed(1)} Q ${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
 		edgeLayer.appendChild(
 			svgEl("path", {
-				id: pid,
 				d: dStr,
 				fill: "none",
 				stroke: isHi ? "#60a5fa" : "rgba(96, 165, 250, 0.28)",
-				"stroke-width": isHi ? 2.2 : Math.min(2.6, 1 + e.count * 0.35),
+				"stroke-width": isHi ? 2.2 : Math.min(2.6, 1.1 + e.count * 0.35),
 				"stroke-dasharray": e.viaAll ? "4 4" : undefined,
 				"marker-end": isHi ? "url(#orbit-arrow-blue)" : "url(#orbit-arrow-dim)",
+				class: "spatial-edge",
 				"data-edge-from": e.from,
 				"data-edge-to": e.to,
 			}),
 		);
 
-		// Animated light packet gliding along active comms arc!
 		if (isHi) {
-			const pulse = svgEl("circle", { r: 3.4, fill: "#93c5fd", class: "comm-packet" });
-			const anim = svgEl("animateMotion", {
-				dur: "1.6s",
-				repeatCount: "indefinite",
-				path: dStr,
-			});
-			pulse.appendChild(anim);
+			const pulse = svgEl("circle", { r: 3.5, fill: "#93c5fd" });
+			pulse.appendChild(svgEl("animateMotion", { dur: "1.6s", repeatCount: "indefinite", path: dStr }));
 			edgeLayer.appendChild(pulse);
 		}
 	}
 
-	// ── COORDINATOR CORE HEX AT (0,0) ──
+	// Nodes layer
 	const nodeLayer = svgEl("g", { class: "node-layer" });
 	world.appendChild(nodeLayer);
 
+	// Coordinator hex core
 	const totalTasks = agents.length;
 	const doneTasks = agents.filter((a) => a.status === "done").length;
 	const coordHexR = 54;
 	const coordG = svgEl("g", { class: "orbit-coord-node" });
 	coordG.appendChild(
 		svgEl("path", {
-			d: hexPath(0, 0, coordHexR + 6),
+			d: hexPath(0, 0, coordHexR + 7),
 			fill: "none",
-			stroke: "rgba(251, 191, 36, 0.16)",
+			stroke: "rgba(251, 191, 36, 0.15)",
 			"stroke-width": 1,
 		}),
 	);
@@ -441,7 +496,7 @@ export function renderSpatialCanvas(mountEl, opts) {
 		svgEl("path", {
 			d: hexPath(0, 0, coordHexR),
 			fill: "#131317",
-			stroke: activeList.length > 0 ? "rgba(251, 191, 36, 0.55)" : "rgba(255,255,255,0.16)",
+			stroke: activeList.length > 0 ? "rgba(251, 191, 36, 0.58)" : "rgba(255,255,255,0.16)",
 			"stroke-width": 1.6,
 		}),
 	);
@@ -460,32 +515,30 @@ export function renderSpatialCanvas(mountEl, opts) {
 		);
 	}
 	embedPixelSpriteInSvg(coordG, "coordinator", -15, -24, 30);
-	const cLbl = svgEl("text", {
-		x: 0,
-		y: 20,
-		"text-anchor": "middle",
-		fill: "#f4f4f5",
-		"font-size": 11,
-		"font-weight": 700,
-	});
+	const cLbl = svgEl("text", { x: 0, y: 20, "text-anchor": "middle", fill: "#f4f4f5", "font-size": 11, "font-weight": 700 });
 	cLbl.textContent = "Coordinator";
 	coordG.appendChild(cLbl);
-	const cSub = svgEl("text", {
-		x: 0,
-		y: 33,
-		"text-anchor": "middle",
-		fill: "#71717a",
-		"font-size": 9.5,
-		"font-family": "var(--mono)",
-	});
+	const cSub = svgEl("text", { x: 0, y: 33, "text-anchor": "middle", fill: "#71717a", "font-size": 9.5, "font-family": "var(--mono)" });
 	cSub.textContent = activeList.length > 0 ? `${activeList.length} live · ${doneTasks}/${totalTasks}` : `${doneTasks}/${totalTasks} done`;
 	coordG.appendChild(cSub);
 	nodeLayer.appendChild(coordG);
 
-	// ── WORKER PODS ──
-	const POD_W = 186;
-	const POD_H = 74;
+	// Helper to highlight connected edges on pod hover
+	const highlightPodEdges = (agentLow) => {
+		edgeLayer.querySelectorAll(".spatial-edge").forEach((el) => {
+			if (!agentLow) {
+				el.style.opacity = "";
+				return;
+			}
+			const match =
+				el.getAttribute("data-edge-node") === agentLow ||
+				el.getAttribute("data-edge-from") === agentLow ||
+				el.getAttribute("data-edge-to") === agentLow;
+			el.style.opacity = match ? "1" : "0.18";
+		});
+	};
 
+	// Worker Pods
 	for (const a of visibleWorkers) {
 		const pt = positions.get(a.agent_id.toLowerCase());
 		if (!pt) continue;
@@ -493,16 +546,16 @@ export function renderSpatialCanvas(mountEl, opts) {
 		const isRun = a.status === "running";
 		const isIdle = a.status === "idle";
 		const isDone = a.status === "done";
+		const isRetired = !isRun && !isIdle;
 		const isSel = selectedId && selectedId === a.agent_id;
 		const stColor = statusStroke(a.status);
 
 		const pod = svgEl("g", {
-			class: `worker-pod ${isRun ? "is-running" : ""} ${isSel ? "is-selected" : ""}`,
+			class: `worker-pod ${isRun ? "is-running" : ""} ${isRetired && activeList.length > 0 ? "is-retired" : ""} ${isSel ? "is-selected" : ""}`,
 			transform: `translate(${(pt.x - POD_W / 2).toFixed(1)},${(pt.y - POD_H / 2).toFixed(1)})`,
 			"data-agent-id": a.agent_id,
 		});
 
-		// Breathing aura for running pods
 		if (isRun) {
 			pod.appendChild(
 				svgEl("rect", {
@@ -512,14 +565,13 @@ export function renderSpatialCanvas(mountEl, opts) {
 					height: POD_H + 10,
 					rx: 16,
 					fill: "none",
-					stroke: "rgba(52, 211, 153, 0.35)",
+					stroke: "rgba(52, 211, 153, 0.36)",
 					"stroke-width": 1.4,
 					class: "pod-pulse-ring",
 				}),
 			);
 		}
 
-		// Architectural glass card body
 		pod.appendChild(
 			svgEl("rect", {
 				x: 0,
@@ -527,13 +579,13 @@ export function renderSpatialCanvas(mountEl, opts) {
 				width: POD_W,
 				height: POD_H,
 				rx: 12,
-				fill: isRun ? "#131716" : (isSel ? "#17171d" : "#121216"),
+				fill: isRun ? "#131816" : (isSel ? "#181820" : "#121216"),
 				stroke: isSel ? "#60a5fa" : (isRun ? "rgba(52,211,153,0.48)" : "rgba(255,255,255,0.09)"),
 				"stroke-width": isSel ? 1.8 : 1.1,
 			}),
 		);
 
-		// Subtle colored top accent hairline matching worker's palette
+		// Top subtle colored identity rail
 		pod.appendChild(
 			svgEl("rect", {
 				x: 12,
@@ -542,11 +594,11 @@ export function renderSpatialCanvas(mountEl, opts) {
 				height: 1.5,
 				rx: 1,
 				fill: pal.body,
-				opacity: isRun || isIdle ? "0.75" : "0.32",
+				opacity: isRun || isIdle ? "0.8" : "0.3",
 			}),
 		);
 
-		// Avatar well + pixel-art sprite
+		// Avatar well + sprite
 		pod.appendChild(
 			svgEl("rect", {
 				x: 10,
@@ -555,26 +607,17 @@ export function renderSpatialCanvas(mountEl, opts) {
 				height: 34,
 				rx: 9,
 				fill: pal.bg,
-				stroke: "rgba(255,255,255,0.07)",
+				stroke: "rgba(255,255,255,0.08)",
 				"stroke-width": 1,
 			}),
 		);
 		embedPixelSpriteInSvg(pod, a.agent_id, 15, 17, 24);
-
-		// Status corner dot on avatar
 		pod.appendChild(
-			svgEl("circle", {
-				cx: 41,
-				cy: 43,
-				r: 4.5,
-				fill: stColor,
-				stroke: "#121216",
-				"stroke-width": 2,
-			}),
+			svgEl("circle", { cx: 41, cy: 43, r: 4.5, fill: stColor, stroke: "#121216", "stroke-width": 2 }),
 		);
 
 		// Agent handle
-		const nameStr = a.agent_id.length > 14 ? `${a.agent_id.slice(0, 13)}…` : a.agent_id;
+		const nameStr = a.agent_id.length > 15 ? `${a.agent_id.slice(0, 14)}…` : a.agent_id;
 		const nameEl = svgEl("text", {
 			x: 54,
 			y: 25,
@@ -585,19 +628,20 @@ export function renderSpatialCanvas(mountEl, opts) {
 		nameEl.textContent = nameStr;
 		pod.appendChild(nameEl);
 
-		// Compact live 2-word status (zero paragraphs!)
+		// Live status / tool activity
 		const statEl = svgEl("text", {
 			x: 54,
 			y: 41,
-			fill: isRun ? "#6ee7b7" : (isIdle ? "#7dd3fc" : (a.status === "timeout" ? "#fcd34d" : (a.status === "error" || a.status === "auth_error" ? "#fca5a5" : "#8b8b96"))),
+			fill: statusTextColor(a.status),
 			"font-size": 10.5,
 			"font-family": "var(--mono)",
+			"data-role": "pod-status",
 		});
 		const sl = shortStatusLabel(a);
-		statEl.textContent = sl.length > 18 ? `${sl.slice(0, 17)}…` : sl;
+		statEl.textContent = sl.length > 20 ? `${sl.slice(0, 19)}…` : sl;
 		pod.appendChild(statEl);
 
-		// Live equalizer bars in top-right when running, or checkmark when done
+		// Equalizer bars when running, check seal when done
 		if (isRun) {
 			const eq = svgEl("g", { transform: `translate(${POD_W - 24}, 14)`, class: "pod-eq" });
 			eq.appendChild(svgEl("rect", { x: 0, y: 4, width: 2.5, height: 10, rx: 1, fill: "#34d399", class: "eq-b1" }));
@@ -605,54 +649,63 @@ export function renderSpatialCanvas(mountEl, opts) {
 			eq.appendChild(svgEl("rect", { x: 10, y: 6, width: 2.5, height: 8, rx: 1, fill: "#34d399", class: "eq-b3" }));
 			pod.appendChild(eq);
 		} else if (isDone) {
-			const chk = svgEl("circle", { cx: POD_W - 16, cy: 19, r: 6.5, fill: "rgba(74, 222, 128, 0.14)", stroke: "rgba(74, 222, 128, 0.45)", "stroke-width": 1 });
-			pod.appendChild(chk);
+			pod.appendChild(svgEl("circle", { cx: POD_W - 16, cy: 19, r: 6.5, fill: "rgba(74, 222, 128, 0.14)", stroke: "rgba(74, 222, 128, 0.42)", "stroke-width": 1 }));
 			pod.appendChild(svgEl("path", { d: `M ${POD_W - 19} 19 L ${POD_W - 17} 21.2 L ${POD_W - 13} 16.8`, fill: "none", stroke: "#4ade80", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" }));
 		}
 
-		// Bottom micro-telemetry strip: model + scope/duration
-		const footLeft = svgEl("text", {
-			x: 12,
-			y: POD_H - 9,
-			fill: "#686873",
-			"font-size": 9.5,
-			"font-family": "var(--mono)",
-		});
+		// Footer micro-telemetry
+		const footLeft = svgEl("text", { x: 12, y: POD_H - 11, fill: "#686873", "font-size": 9.5, "font-family": "var(--mono)" });
 		const filesN = Array.isArray(a.allow_write) ? a.allow_write.length : 0;
 		footLeft.textContent = filesN > 0 ? `${filesN} file${filesN > 1 ? "s" : ""} · ${shortModel(a.model)}` : shortModel(a.model);
 		pod.appendChild(footLeft);
 
 		const footRight = svgEl("text", {
 			x: POD_W - 12,
-			y: POD_H - 9,
+			y: POD_H - 11,
 			"text-anchor": "end",
 			fill: "#686873",
 			"font-size": 9.5,
 			"font-family": "var(--mono)",
+			"data-role": "pod-dur",
 		});
 		footRight.textContent = fmtDur(a.elapsed_ms);
 		pod.appendChild(footRight);
 
-		// Drag individual pod OR click to open Inspector Drawer
+		// Bottom 2px status energy bar (instant peripheral-vision scan!)
+		pod.appendChild(
+			svgEl("rect", {
+				x: 12,
+				y: POD_H - 3.5,
+				width: POD_W - 24,
+				height: 2,
+				rx: 1,
+				fill: stColor,
+				opacity: isRun ? "0.78" : (isDone ? "0.42" : "0.52"),
+				class: isRun ? "pod-energy-bar" : undefined,
+			}),
+		);
+
+		// Drag or click pod (sets viewport.isInteracting so polls never interrupt drags!)
 		let dragState = null;
 		pod.addEventListener("pointerdown", (ev) => {
 			if (ev.button !== 0) return;
 			ev.stopPropagation();
 			pod.setPointerCapture?.(ev.pointerId);
+			viewport.isInteracting = true;
 			const curOff = viewport.nodeOffsets.get(a.agent_id) || { dx: 0, dy: 0 };
-			dragState = {
-				startX: ev.clientX,
-				startY: ev.clientY,
-				origDx: curOff.dx,
-				origDy: curOff.dy,
-				moved: false,
-			};
+			dragState = { startX: ev.clientX, startY: ev.clientY, origDx: curOff.dx, origDy: curOff.dy, moved: false };
 		});
 		pod.addEventListener("pointermove", (ev) => {
-			if (!dragState) return;
+			if (!dragState) {
+				onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY });
+				return;
+			}
 			const dx = (ev.clientX - dragState.startX) / viewport.scale;
 			const dy = (ev.clientY - dragState.startY) / viewport.scale;
-			if (Math.hypot(dx, dy) > 4) dragState.moved = true;
+			if (Math.hypot(dx, dy) > 4) {
+				dragState.moved = true;
+				onHoverAgent?.(null, null);
+			}
 			if (dragState.moved) {
 				const nextDx = dragState.origDx + dx;
 				const nextDy = dragState.origDy + dy;
@@ -660,7 +713,6 @@ export function renderSpatialCanvas(mountEl, opts) {
 				const nx = pt.baseX + nextDx;
 				const ny = pt.baseY + nextDy;
 				pod.setAttribute("transform", `translate(${(nx - POD_W / 2).toFixed(1)},${(ny - POD_H / 2).toFixed(1)})`);
-				// Live-update radial tether while dragging
 				const tether = edgeLayer.querySelector(`line[data-edge-node="${CSS.escape(a.agent_id.toLowerCase())}"]`);
 				if (tether) {
 					tether.setAttribute("x2", nx.toFixed(1));
@@ -668,29 +720,29 @@ export function renderSpatialCanvas(mountEl, opts) {
 				}
 			}
 		});
-		pod.addEventListener("pointerup", (ev) => {
+		const finishDrag = (ev) => {
 			if (!dragState) return;
 			const wasClick = !dragState.moved;
 			dragState = null;
+			viewport.isInteracting = false;
 			pod.releasePointerCapture?.(ev.pointerId);
 			if (wasClick) onSelectAgent?.(a.agent_id);
-		});
+		};
+		pod.addEventListener("pointerup", finishDrag);
+		pod.addEventListener("pointercancel", finishDrag);
 
-		// Floating glass hover micro-card
 		pod.addEventListener("pointerenter", (ev) => {
+			highlightPodEdges(a.agent_id.toLowerCase());
 			onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY });
 		});
-		pod.addEventListener("pointermove", (ev) => {
-			if (!dragState) onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY });
-		});
 		pod.addEventListener("pointerleave", () => {
+			highlightPodEdges(null);
 			onHoverAgent?.(null, null);
 		});
 
 		nodeLayer.appendChild(pod);
 	}
 
-	// Pan & cursor-centered zoom on the canvas stage
 	attachSvgPanZoom(stage, svg, world, viewport, onViewportChange);
 	return svg;
 }
@@ -706,6 +758,7 @@ function attachSvgPanZoom(stage, svg, worldG, viewport, onViewportChange) {
 		if (ev.target.closest?.(".worker-pod")) return;
 		stage.setPointerCapture?.(ev.pointerId);
 		stage.classList.add("panning");
+		viewport.isInteracting = true;
 		pan = { x: ev.clientX, y: ev.clientY, tx: viewport.tx, ty: viewport.ty };
 	});
 	stage.addEventListener("pointermove", (ev) => {
@@ -717,6 +770,7 @@ function attachSvgPanZoom(stage, svg, worldG, viewport, onViewportChange) {
 	const endPan = (ev) => {
 		if (!pan) return;
 		pan = null;
+		viewport.isInteracting = false;
 		stage.releasePointerCapture?.(ev.pointerId);
 		stage.classList.remove("panning");
 	};
@@ -730,7 +784,7 @@ function attachSvgPanZoom(stage, svg, worldG, viewport, onViewportChange) {
 			const mx = ev.clientX - r.left;
 			const my = ev.clientY - r.top;
 			const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-			const nextScale = Math.max(0.42, Math.min(2.4, viewport.scale * factor));
+			const nextScale = Math.max(0.4, Math.min(2.4, viewport.scale * factor));
 			const ratio = nextScale / viewport.scale;
 			viewport.tx = mx - (mx - viewport.tx) * ratio;
 			viewport.ty = my - (my - viewport.ty) * ratio;
@@ -752,6 +806,7 @@ function attachPanZoom(stage, innerEl, viewport, onViewportChange) {
 		if (ev.target.closest?.(".graph-node-hit")) return;
 		stage.setPointerCapture?.(ev.pointerId);
 		stage.classList.add("panning");
+		viewport.isInteracting = true;
 		pan = { x: ev.clientX, y: ev.clientY, tx: viewport.tx, ty: viewport.ty };
 	});
 	stage.addEventListener("pointermove", (ev) => {
@@ -763,6 +818,7 @@ function attachPanZoom(stage, innerEl, viewport, onViewportChange) {
 	const endPan = (ev) => {
 		if (!pan) return;
 		pan = null;
+		viewport.isInteracting = false;
 		stage.releasePointerCapture?.(ev.pointerId);
 		stage.classList.remove("panning");
 	};
@@ -783,25 +839,19 @@ function attachPanZoom(stage, innerEl, viewport, onViewportChange) {
 // ── 2. PERFETTO-INSPIRED LIVE SWIMLANE & CONCURRENCY TIMELINE ────────────────
 
 export function renderTimelineView(mountEl, opts) {
-	const { allRuns, boardEntries, onSelectAgent, onHoverAgent } = opts;
+	const { allRuns, boardEntries, timeRange = "wave", zoom = 1, onSelectAgent, onHoverAgent } = opts;
 	mountEl.textContent = "";
 
 	const now = Date.now();
-	// Normalize spans with real timestamps
-	const spans = [];
+	const rawSpans = [];
 	for (const a of allRuns || []) {
 		const startMs = a.started_at ? Date.parse(a.started_at) : (a.updated_at ? Date.parse(a.updated_at) - (a.elapsed_ms || 30_000) : now - 60_000);
 		const endMs = a.ended_at ? Date.parse(a.ended_at) : (a.status === "running" || a.status === "idle" ? now : startMs + Math.max(2000, a.elapsed_ms || 5000));
 		if (Number.isNaN(startMs) || Number.isNaN(endMs)) continue;
-		spans.push({
-			agent: a,
-			id: a.agent_id,
-			startMs,
-			endMs: Math.max(startMs + 1000, endMs),
-		});
+		rawSpans.push({ agent: a, id: a.agent_id, startMs, endMs: Math.max(startMs + 1000, endMs) });
 	}
 
-	if (spans.length === 0) {
+	if (rawSpans.length === 0) {
 		const empty = document.createElement("div");
 		empty.className = "empty-lens";
 		empty.textContent = "No worker execution spans yet — spawn a Pi wave to watch live parallel swimlanes.";
@@ -809,9 +859,13 @@ export function renderTimelineView(mountEl, opts) {
 		return;
 	}
 
-	// Group spans into per-agent lanes (sorted by most recently active first)
+	const globalMax = Math.max(...rawSpans.map((s) => s.endMs));
+	const cutoffMs = timeRange === "wave" ? globalMax - 20 * 60_000 : (timeRange === "1h" ? globalMax - 60 * 60_000 : 0);
+	const spans = cutoffMs > 0 ? rawSpans.filter((s) => s.endMs >= cutoffMs) : rawSpans;
+	const effectiveSpans = spans.length > 0 ? spans : rawSpans;
+
 	const laneMap = new Map();
-	for (const sp of spans) {
+	for (const sp of effectiveSpans) {
 		if (!laneMap.has(sp.id)) laneMap.set(sp.id, { id: sp.id, latest: sp.agent, spans: [], maxEnd: 0, totalCost: 0, totalMs: 0 });
 		const ln = laneMap.get(sp.id);
 		ln.spans.push(sp);
@@ -820,26 +874,26 @@ export function renderTimelineView(mountEl, opts) {
 		ln.totalMs += Math.max(0, sp.endMs - sp.startMs);
 		if (sp.endMs >= ln.maxEnd) ln.latest = sp.agent;
 	}
-	const lanes = Array.from(laneMap.values()).sort((a, b) => {
-		const aRun = a.latest.status === "running" || a.latest.status === "idle" ? 1 : 0;
-		const bRun = b.latest.status === "running" || b.latest.status === "idle" ? 1 : 0;
-		if (aRun !== bRun) return bRun - aRun;
-		return b.maxEnd - a.maxEnd;
-	}).slice(0, 18);
+	const lanes = Array.from(laneMap.values())
+		.sort((a, b) => {
+			const aRun = a.latest.status === "running" || a.latest.status === "idle" ? 1 : 0;
+			const bRun = b.latest.status === "running" || b.latest.status === "idle" ? 1 : 0;
+			if (aRun !== bRun) return bRun - aRun;
+			return b.maxEnd - a.maxEnd;
+		})
+		.slice(0, 20);
 
-	// Time window spans the visible lanes + recent board messages within window
 	let minTs = Infinity;
 	let maxTs = -Infinity;
+	let hasLive = false;
 	for (const ln of lanes) {
 		for (const sp of ln.spans) {
 			if (sp.startMs < minTs) minTs = sp.startMs;
 			if (sp.endMs > maxTs) maxTs = sp.endMs;
+			if (sp.agent.status === "running" || sp.agent.status === "idle") hasLive = true;
 		}
 	}
-	if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
-		minTs = now - 60_000;
-		maxTs = now;
-	}
+	if (hasLive && now > maxTs) maxTs = now;
 	const padMs = Math.max(5_000, (maxTs - minTs) * 0.04);
 	const winStart = minTs - padMs;
 	const winEnd = maxTs + padMs;
@@ -850,15 +904,17 @@ export function renderTimelineView(mountEl, opts) {
 	mountEl.appendChild(wrap);
 
 	const GUTTER = 198;
-	const CHART_W = Math.max(560, Math.round((mountEl.getBoundingClientRect().width || 920) - GUTTER - 44));
+	const baseW = Math.max(520, Math.round((mountEl.getBoundingClientRect().width || 920) - GUTTER - 6));
+	const CHART_W = Math.round(baseW * Math.max(1, zoom));
 	const toX = (ms) => ((ms - winStart) / winSpan) * CHART_W;
 
-	// ── TOP CONCURRENCY & COST SPARK-AREA STRIP ──
+	// ── TOP CONCURRENCY & BURN SPARK-AREA ──
 	const topStrip = document.createElement("div");
 	topStrip.className = "tl-top-strip";
 	const topMeta = document.createElement("div");
 	topMeta.className = "tl-gutter tl-top-meta";
-	const buckets = 90;
+
+	const buckets = 96;
 	const conc = [];
 	const cumCost = [];
 	let peakConc = 1;
@@ -867,7 +923,7 @@ export function renderTimelineView(mountEl, opts) {
 		const t = winStart + (winSpan * i) / buckets;
 		let c = 0;
 		let costSoFar = 0;
-		for (const sp of spans) {
+		for (const sp of effectiveSpans) {
 			if (sp.startMs <= t && sp.endMs >= t) c += 1;
 			if (sp.endMs <= t) costSoFar += Number(sp.agent.cost_usd) || 0;
 			else if (sp.startMs < t) {
@@ -890,48 +946,26 @@ export function renderTimelineView(mountEl, opts) {
 	topMeta.append(mTitle, mSub);
 	topStrip.appendChild(topMeta);
 
-	const sparkH = 68;
+	const sparkScroll = document.createElement("div");
+	sparkScroll.className = "tl-spark-scroll";
+	const sparkH = 70;
 	const sparkSvg = svgEl("svg", { width: CHART_W, height: sparkH, class: "tl-spark-svg" });
 	const sDefs = svgEl("defs");
 	const areaGrad = svgEl("linearGradient", { id: "conc-grad", x1: "0", y1: "0", x2: "0", y2: "1" });
 	areaGrad.append(
-		svgEl("stop", { offset: "0%", "stop-color": "#34d399", "stop-opacity": "0.35" }),
+		svgEl("stop", { offset: "0%", "stop-color": "#34d399", "stop-opacity": "0.34" }),
 		svgEl("stop", { offset: "100%", "stop-color": "#34d399", "stop-opacity": "0.02" }),
 	);
 	sDefs.appendChild(areaGrad);
 	sparkSvg.appendChild(sDefs);
 
-	// Concurrency area polygon
-	const cPts = conc.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 12 - (p.c / peakConc) * (sparkH - 22)).toFixed(1)}`);
-	sparkSvg.appendChild(
-		svgEl("path", {
-			d: `M 0,${sparkH - 12} L ${cPts.join(" L ")} L ${CHART_W},${sparkH - 12} Z`,
-			fill: "url(#conc-grad)",
-		}),
-	);
-	sparkSvg.appendChild(
-		svgEl("path", {
-			d: `M ${cPts.join(" L ")}`,
-			fill: "none",
-			stroke: "#34d399",
-			"stroke-width": 1.6,
-		}),
-	);
+	const cPts = conc.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 14 - (p.c / peakConc) * (sparkH - 24)).toFixed(1)}`);
+	sparkSvg.appendChild(svgEl("path", { d: `M 0,${sparkH - 14} L ${cPts.join(" L ")} L ${CHART_W},${sparkH - 14} Z`, fill: "url(#conc-grad)" }));
+	sparkSvg.appendChild(svgEl("path", { d: `M ${cPts.join(" L ")}`, fill: "none", stroke: "#34d399", "stroke-width": 1.6 }));
 
-	// Cumulative cost amber curve
-	const costPts = cumCost.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 12 - (p.cost / maxCost) * (sparkH - 22)).toFixed(1)}`);
-	sparkSvg.appendChild(
-		svgEl("path", {
-			d: `M ${costPts.join(" L ")}`,
-			fill: "none",
-			stroke: "#fbbf24",
-			"stroke-width": 1.3,
-			"stroke-dasharray": "3 3",
-			opacity: "0.85",
-		}),
-	);
+	const costPts = cumCost.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 14 - (p.cost / maxCost) * (sparkH - 24)).toFixed(1)}`);
+	sparkSvg.appendChild(svgEl("path", { d: `M ${costPts.join(" L ")}`, fill: "none", stroke: "#fbbf24", "stroke-width": 1.3, "stroke-dasharray": "3 3", opacity: "0.85" }));
 
-	// Board post diamonds along top rail
 	const visiblePosts = (boardEntries || []).filter((e) => {
 		const t = Date.parse(e.ts);
 		return !Number.isNaN(t) && t >= winStart && t <= winEnd;
@@ -939,26 +973,17 @@ export function renderTimelineView(mountEl, opts) {
 	for (const post of visiblePosts) {
 		const px = toX(Date.parse(post.ts));
 		sparkSvg.appendChild(
-			svgEl("rect", {
-				x: (px - 3).toFixed(1),
-				y: 4,
-				width: 6,
-				height: 6,
-				transform: `rotate(45 ${px.toFixed(1)} 7)`,
-				fill: "#60a5fa",
-				opacity: "0.85",
-			}),
+			svgEl("rect", { x: (px - 3).toFixed(1), y: 4, width: 6, height: 6, transform: `rotate(45 ${px.toFixed(1)} 7)`, fill: "#60a5fa", opacity: "0.9" }),
 		);
 	}
 
-	// Time axis tick labels
-	const tickCount = 6;
+	const tickCount = Math.min(12, Math.max(5, Math.round(CHART_W / 140)));
 	for (let i = 0; i <= tickCount; i++) {
 		const tx = (CHART_W * i) / tickCount;
 		const tVal = winStart + (winSpan * i) / tickCount;
 		const lbl = svgEl("text", {
 			x: Math.min(CHART_W - 26, Math.max(24, tx)),
-			y: sparkH - 1,
+			y: sparkH - 2,
 			"text-anchor": "middle",
 			fill: "#686873",
 			"font-size": 9.5,
@@ -968,13 +993,18 @@ export function renderTimelineView(mountEl, opts) {
 		sparkSvg.appendChild(lbl);
 	}
 
-	// Shared interactive playhead line inside sparkSvg
-	const sparkCursor = svgEl("line", { x1: -10, y1: 0, x2: -10, y2: sparkH, stroke: "rgba(96,165,250,0.7)", "stroke-width": 1, class: "tl-cursor" });
+	if (hasLive) {
+		const nx = toX(now);
+		sparkSvg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: 0, x2: nx.toFixed(1), y2: sparkH - 14, stroke: "#34d399", "stroke-width": 1.2, "stroke-dasharray": "2 2" }));
+	}
+
+	const sparkCursor = svgEl("line", { x1: -10, y1: 0, x2: -10, y2: sparkH, stroke: "rgba(96,165,250,0.75)", "stroke-width": 1, class: "tl-cursor" });
 	sparkSvg.appendChild(sparkCursor);
-	topStrip.appendChild(sparkSvg);
+	sparkScroll.appendChild(sparkSvg);
+	topStrip.appendChild(sparkScroll);
 	wrap.appendChild(topStrip);
 
-	// ── SWIMLANE BODY (Synchronized SVG tracks + gutter) ──
+	// ── SWIMLANE TRACKS ──
 	const body = document.createElement("div");
 	body.className = "tl-body";
 	wrap.appendChild(body);
@@ -982,7 +1012,6 @@ export function renderTimelineView(mountEl, opts) {
 	const ROW_H = 44;
 	const lanesH = lanes.length * ROW_H + 8;
 
-	// Left gutter rows
 	const gutterCol = document.createElement("div");
 	gutterCol.className = "tl-gutter-col";
 	const laneIndexById = new Map();
@@ -1008,34 +1037,29 @@ export function renderTimelineView(mountEl, opts) {
 	});
 	body.appendChild(gutterCol);
 
-	// Right SVG tracks
 	const trackWrap = document.createElement("div");
 	trackWrap.className = "tl-track-wrap";
 	const trackSvg = svgEl("svg", { width: CHART_W, height: lanesH, class: "tl-track-svg" });
 	const tDefs = svgEl("defs");
 	const stripe = svgEl("pattern", { id: "run-stripes", width: 10, height: 10, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" });
-	stripe.appendChild(svgEl("rect", { width: 10, height: 10, fill: "rgba(52,211,153,0.22)" }));
-	stripe.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 10, stroke: "rgba(52,211,153,0.38)", "stroke-width": 4 }));
+	stripe.appendChild(svgEl("rect", { width: 10, height: 10, fill: "rgba(52,211,153,0.20)" }));
+	stripe.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 10, stroke: "rgba(52,211,153,0.40)", "stroke-width": 4 }));
 	tDefs.appendChild(stripe);
 	trackSvg.appendChild(tDefs);
 
-	// Vertical time gridlines
 	for (let i = 0; i <= tickCount; i++) {
 		const gx = (CHART_W * i) / tickCount;
 		trackSvg.appendChild(svgEl("line", { x1: gx, y1: 0, x2: gx, y2: lanesH, stroke: "rgba(255,255,255,0.04)", "stroke-width": 1 }));
 	}
 
-	// Horizontal lane stripes + execution bars
 	lanes.forEach((ln, idx) => {
 		const y = idx * ROW_H;
-		trackSvg.appendChild(
-			svgEl("line", { x1: 0, y1: y + ROW_H, x2: CHART_W, y2: y + ROW_H, stroke: "rgba(255,255,255,0.045)", "stroke-width": 1 }),
-		);
+		trackSvg.appendChild(svgEl("line", { x1: 0, y1: y + ROW_H, x2: CHART_W, y2: y + ROW_H, stroke: "rgba(255,255,255,0.045)", "stroke-width": 1 }));
 
 		for (const sp of ln.spans) {
 			const x1 = Math.max(0, toX(sp.startMs));
 			const x2 = Math.min(CHART_W, toX(sp.endMs));
-			const bw = Math.max(10, x2 - x1);
+			const bw = Math.max(12, x2 - x1);
 			const by = y + 9;
 			const bh = ROW_H - 18;
 			const a = sp.agent;
@@ -1057,35 +1081,18 @@ export function renderTimelineView(mountEl, opts) {
 				}),
 			);
 
-			// Subtle internal turn notches so you visually feel execution cadence
-			const turns = Math.min(24, a.turns || 0);
-			if (turns > 1 && bw > 36) {
+			const turns = Math.min(28, a.turns || 0);
+			if (turns > 1 && bw > 40) {
 				for (let t = 1; t < turns; t++) {
 					const nx = x1 + (bw * t) / turns;
-					bg.appendChild(
-						svgEl("line", {
-							x1: nx.toFixed(1),
-							y1: by + 5,
-							x2: nx.toFixed(1),
-							y2: by + bh - 5,
-							stroke: "rgba(255,255,255,0.14)",
-							"stroke-width": 1,
-						}),
-					);
+					bg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: by + 5, x2: nx.toFixed(1), y2: by + bh - 5, stroke: "rgba(255,255,255,0.14)", "stroke-width": 1 }));
 				}
 			}
 
-			// Inside-bar ultra-short label if bar is wide enough
 			if (bw >= 72) {
-				const lbl = svgEl("text", {
-					x: (x1 + 8).toFixed(1),
-					y: by + bh / 2 + 3.5,
-					fill: "#f4f4f5",
-					"font-size": 10,
-					"font-family": "var(--mono)",
-				});
+				const lbl = svgEl("text", { x: (x1 + 8).toFixed(1), y: by + bh / 2 + 3.5, fill: "#f4f4f5", "font-size": 10, "font-family": "var(--mono)" });
 				const txt = shortStatusLabel(a);
-				const maxChars = Math.floor((bw - 14) / 6.2);
+				const maxChars = Math.floor((bw - 14) / 6.1);
 				lbl.textContent = txt.length > maxChars ? `${txt.slice(0, Math.max(2, maxChars - 1))}…` : txt;
 				bg.appendChild(lbl);
 			}
@@ -1098,7 +1105,6 @@ export function renderTimelineView(mountEl, opts) {
 		}
 	});
 
-	// Cross-lane board @mention connectors at exact timestamps
 	for (const post of visiblePosts) {
 		const px = toX(Date.parse(post.ts));
 		const fromIdx = laneIndexById.get(String(post.sender || "").toLowerCase());
@@ -1120,7 +1126,11 @@ export function renderTimelineView(mountEl, opts) {
 		}
 	}
 
-	// Interactive scrubbing playhead
+	if (hasLive) {
+		const nx = toX(now);
+		trackSvg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: 0, x2: nx.toFixed(1), y2: lanesH, stroke: "#34d399", "stroke-width": 1.3, "stroke-dasharray": "3 3" }));
+	}
+
 	const playhead = svgEl("line", { x1: -10, y1: 0, x2: -10, y2: lanesH, stroke: "rgba(96,165,250,0.75)", "stroke-width": 1, class: "tl-cursor" });
 	trackSvg.appendChild(playhead);
 
@@ -1130,6 +1140,11 @@ export function renderTimelineView(mountEl, opts) {
 	trackWrap.appendChild(scrubPill);
 	body.appendChild(trackWrap);
 
+	// Synchronize horizontal scroll between top spark chart and tracks
+	trackWrap.addEventListener("scroll", () => {
+		sparkScroll.scrollLeft = trackWrap.scrollLeft;
+	});
+
 	const updatePlayhead = (ev) => {
 		const r = trackSvg.getBoundingClientRect();
 		const x = Math.max(0, Math.min(CHART_W, ev.clientX - r.left));
@@ -1138,9 +1153,9 @@ export function renderTimelineView(mountEl, opts) {
 		sparkCursor.setAttribute("x1", x.toFixed(1));
 		sparkCursor.setAttribute("x2", x.toFixed(1));
 		const tMs = winStart + (x / CHART_W) * winSpan;
-		const activeAtT = spans.filter((sp) => sp.startMs <= tMs && sp.endMs >= tMs).length;
+		const activeAtT = effectiveSpans.filter((sp) => sp.startMs <= tMs && sp.endMs >= tMs).length;
 		scrubPill.textContent = `${fmtClock(tMs)} · ${activeAtT} running`;
-		scrubPill.style.left = `${Math.min(CHART_W - 140, Math.max(6, x + 8))}px`;
+		scrubPill.style.left = `${Math.min(CHART_W - 146, Math.max(6, x + 8))}px`;
 		scrubPill.classList.remove("hidden");
 	};
 	const hidePlayhead = () => {
@@ -1158,38 +1173,53 @@ export function renderTimelineView(mountEl, opts) {
 
 // ── 3. SQUARIFIED CODEBASE TERRITORY & SPEND TREEMAP ─────────────────────────
 
+function prettyDirBreadcrumb(dir) {
+	const cleaned = String(dir || "root").replace(/^crates\//, "").replace(/\/src$/, "");
+	return cleaned.split("/").join(" / ");
+}
+
 export function renderTerritoryView(mountEl, opts) {
 	const { agents, mode, metric, onSelectAgent, onOpenFile, onHoverAgent } = opts;
 	mountEl.textContent = "";
 
 	const rect = mountEl.getBoundingClientRect();
-	const W = Math.max(620, Math.round(rect.width || 920));
-	const H = Math.max(360, Math.round((rect.height || 520) - 74));
+	const W = Math.max(580, Math.round(rect.width || 920));
+	const H = Math.max(320, Math.round((rect.height || 500) - 56));
 
-	// Build Territory items
-	const fileOwned = [];
+	// Deduplicate by canonical path: running owner wins, then newest updated_at
+	const byPath = new Map();
 	const scouts = [];
-	for (const a of agents || []) {
+	const sortedAgents = [...(agents || [])].sort((a, b) => {
+		const ar = a.status === "running" || a.status === "idle" ? 1 : 0;
+		const br = b.status === "running" || b.status === "idle" ? 1 : 0;
+		if (ar !== br) return br - ar;
+		return (Date.parse(b.updated_at || "") || 0) - (Date.parse(a.updated_at || "") || 0);
+	});
+
+	for (const a of sortedAgents) {
 		const paths = Array.isArray(a.allow_write) ? a.allow_write.filter(Boolean) : [];
 		if (paths.length === 0) {
 			scouts.push(a);
 		} else {
 			for (const p of paths) {
 				const clean = String(p).replace(/\\/g, "/");
+				const key = clean.toLowerCase();
+				if (byPath.has(key)) continue;
 				const parts = clean.split("/");
-				const dir = parts.length > 1 ? parts.slice(0, Math.min(2, parts.length - 1)).join("/") : "root";
+				const dir = parts.length > 1 ? parts.slice(0, Math.min(3, parts.length - 1)).join("/") : "root";
 				const base = parts[parts.length - 1] || clean;
-				fileOwned.push({
+				byPath.set(key, {
 					path: clean,
-					dir,
+					dir: prettyDirBreadcrumb(dir),
 					base,
 					agent: a,
-					weight: Math.max(1, (a.turns || 1) + (a.tool_calls || 0) * 0.4 + (a.status === "running" ? 8 : 0)),
+					weight: Math.max(1.5, (a.turns || 1) + (a.tool_calls || 0) * 0.4 + (a.status === "running" ? 12 : 0)),
 				});
 			}
 		}
 	}
 
+	const fileOwned = Array.from(byPath.values());
 	const effectiveMode = mode === "files" && fileOwned.length === 0 ? "spend" : mode;
 	const container = document.createElement("div");
 	container.className = "terr-canvas";
@@ -1198,7 +1228,6 @@ export function renderTerritoryView(mountEl, opts) {
 	mountEl.appendChild(container);
 
 	if (effectiveMode === "files") {
-		// Group files by directory for architectural nested treemap
 		const dirMap = new Map();
 		for (const f of fileOwned) {
 			if (!dirMap.has(f.dir)) dirMap.set(f.dir, { dir: f.dir, files: [], weight: 0 });
@@ -1220,9 +1249,9 @@ export function renderTerritoryView(mountEl, opts) {
 			header.textContent = dr.item.dir;
 			groupEl.appendChild(header);
 
-			const innerW = Math.max(0, dr.w - 16);
-			const innerH = Math.max(0, dr.h - 32);
-			const fileRects = computeSquarifiedTreemap(dr.item.files, 4, 24, innerW, innerH);
+			const innerW = Math.max(0, dr.w - 14);
+			const innerH = Math.max(0, dr.h - 30);
+			const fileRects = computeSquarifiedTreemap(dr.item.files, 3, 24, innerW, innerH);
 			for (const fr of fileRects) {
 				const f = fr.item;
 				const a = f.agent;
@@ -1237,10 +1266,10 @@ export function renderTerritoryView(mountEl, opts) {
 				block.style.background = pal.bg;
 				block.style.borderColor = isRun ? "#34d399" : `${pal.body}55`;
 
-				if (fr.w > 90 && fr.h > 46) {
+				if (fr.w > 86 && fr.h > 44) {
 					const top = document.createElement("div");
 					top.className = "terr-block-head";
-					top.appendChild(createAvatarSvg(a.agent_id, 18, { bare: true }));
+					top.appendChild(createAvatarSvg(a.agent_id, 17, { bare: true }));
 					const owner = document.createElement("span");
 					owner.className = "terr-owner";
 					owner.textContent = a.agent_id;
@@ -1258,7 +1287,7 @@ export function renderTerritoryView(mountEl, opts) {
 				fname.textContent = f.base;
 				block.appendChild(fname);
 
-				if (fr.w > 130 && fr.h > 78) {
+				if (fr.w > 125 && fr.h > 78) {
 					const sub = document.createElement("div");
 					sub.className = "terr-sub";
 					sub.textContent = `${shortStatusLabel(a)} · ${fmtDur(a.elapsed_ms)}`;
@@ -1287,16 +1316,15 @@ export function renderTerritoryView(mountEl, opts) {
 				}
 
 				block.addEventListener("click", () => onSelectAgent?.(a.agent_id, "diff"));
-				block.addEventListener("pointerenter", (ev) => onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY }));
-				block.addEventListener("pointermove", (ev) => onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY }));
+				block.addEventListener("pointerenter", (ev) => onHoverAgent?.({ ...a, _focusFile: f.path }, { x: ev.clientX, y: ev.clientY }));
+				block.addEventListener("pointermove", (ev) => onHoverAgent?.({ ...a, _focusFile: f.path }, { x: ev.clientX, y: ev.clientY }));
 				block.addEventListener("pointerleave", () => onHoverAgent?.(null, null));
 				groupEl.appendChild(block);
 			}
 			container.appendChild(groupEl);
 		}
 	} else {
-		// Activity & Spend Squarified Treemap across ALL workers
-		const items = (agents || []).map((a) => {
+		const items = sortedAgents.map((a) => {
 			let weight = 1;
 			let valLabel = "";
 			if (metric === "cost") {
@@ -1336,7 +1364,7 @@ export function renderTerritoryView(mountEl, opts) {
 
 			const head = document.createElement("div");
 			head.className = "terr-block-head";
-			head.appendChild(createAvatarSvg(a.agent_id, r.h > 80 ? 24 : 18, { bare: true }));
+			head.appendChild(createAvatarSvg(a.agent_id, r.h > 80 ? 22 : 17, { bare: true }));
 			const nm = document.createElement("span");
 			nm.className = "terr-owner";
 			nm.textContent = a.agent_id;
@@ -1354,7 +1382,7 @@ export function renderTerritoryView(mountEl, opts) {
 				val.textContent = r.item.valLabel;
 				block.appendChild(val);
 			}
-			if (r.w > 130 && r.h > 92) {
+			if (r.w > 128 && r.h > 90) {
 				const sub = document.createElement("div");
 				sub.className = "terr-sub";
 				sub.textContent = `${shortModel(a.model)} · ${a.status}`;
@@ -1369,7 +1397,6 @@ export function renderTerritoryView(mountEl, opts) {
 		}
 	}
 
-	// Read-only scouts dock strip when in File Ownership mode
 	if (effectiveMode === "files" && scouts.length > 0) {
 		const dock = document.createElement("div");
 		dock.className = "terr-scouts-dock";

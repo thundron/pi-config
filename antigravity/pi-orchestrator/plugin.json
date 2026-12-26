@@ -1,7 +1,7 @@
 {
   "name": "pi-orchestrator",
   "displayName": "Pi Orchestrator",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Makes Pi the default subagent and swarm engine in Antigravity with an interactive Pi Swarm MCP App UI (side pane + sidebar), lock-free shared boards, warm session resume, live RPC steering, and a PreToolUse quota-guard hook.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
