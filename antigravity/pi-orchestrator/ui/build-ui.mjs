@@ -733,8 +733,10 @@ const html = `<!doctype html>
       </div>
 
       <div class="dock-capsule">
-        <button type="button" id="optHideInactive" class="dock-btn" title="Show only active workers">Live only</button>
-        <button type="button" id="optExpandAll" class="dock-btn active" title="Show @all broadcast arcs">@all</button>
+        <button type="button" id="optHideInactive" class="dock-btn" title="Filter to active workers only (off shows all)">Live only</button>
+      </div>
+      <div id="mentionsArcCapsule" class="dock-capsule hidden">
+        <button type="button" id="optExpandAll" class="dock-btn active" title="Show fanned-out arrows for @all broadcasts">@all arcs</button>
       </div>
     </div>
   </section>

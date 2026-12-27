@@ -695,6 +695,7 @@ function updateCanvasControls(entries, activeStep) {
 	});
 	$("optHideInactive")?.classList.toggle("active", state.hideInactive);
 	$("optExpandAll")?.classList.toggle("active", state.expandAll);
+	$("mentionsArcCapsule")?.classList.toggle("hidden", state.canvasLayout !== "mentions");
 }
 
 // ── LENS 2: PERFETTO TIMELINE (FINGERPRINT-GUARDED + HOVER-SAFE) ─────────────
