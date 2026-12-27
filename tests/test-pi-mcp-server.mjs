@@ -619,6 +619,23 @@ try {
 	assert.ok(spawnedArgsLog[1].cliArgs.includes("--session"));
 	await callSwarmTool("pi_wait", { agent_ids: ["dormant-w1"], mode: "all", timeout_ms: 5000 });
 
+	// 11e. Regression: >40 historical runs must NEVER push active or newest agents out of pi_ui_snapshot.recent_agents!
+	for (let i = 0; i < 42; i++) {
+		const s = await callSwarmTool("pi_spawn", {
+			id: `hist-${i}`,
+			role: "explorer",
+			cwd: swarmScratch,
+			instruction: `Historical check ${i}`,
+		});
+		assert.equal(s.isError, false);
+		await callSwarmTool("pi_wait", { agent_ids: [`hist-${i}`], mode: "all", timeout_ms: 5000 });
+	}
+	const snapOrder = await callSwarmTool("pi_ui_snapshot", { include_disk_runs: false });
+	assert.equal(snapOrder.isError, false);
+	assert.equal(snapOrder.structuredContent.recent_agents.length, 40);
+	// Newest agent (hist-41) MUST be in recent_agents (at index 0), NOT buried behind hist-0!
+	assert.equal(snapOrder.structuredContent.recent_agents[0].agent_id, "hist-41");
+
 	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");
 } finally {
 	try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore Windows handle release lag */ }

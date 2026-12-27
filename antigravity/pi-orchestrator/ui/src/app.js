@@ -293,11 +293,52 @@ async function openFileInHost(filePath, cwd) {
 	}
 }
 
+function agentRecencyMs(a) {
+	const raw = a && (a.updated_at || a.ended_at || a.started_at);
+	const t = raw ? Date.parse(raw) : 0;
+	return Number.isFinite(t) ? t : 0;
+}
+
 function getAllRuns() {
 	const snap = state.snapshot;
 	if (!snap) return [];
-	if (Array.isArray(snap.recent_agents) && snap.recent_agents.length > 0) return snap.recent_agents;
-	return snap.live_agents || [];
+	// Merge live_agents + recent_agents + disk_runs so older live MCP servers (whose
+	// recent_agents sliced the oldest 40 Map entries) still surface active & newest runs!
+	const byKey = new Map();
+	const addList = (list) => {
+		if (!Array.isArray(list)) return;
+		for (const a of list) {
+			if (!a) continue;
+			const id = a.agent_id || a.id;
+			if (!id) continue;
+			const key = `${a.run_id || ""}::${id.toLowerCase()}`;
+			const prev = byKey.get(key);
+			if (!prev) {
+				byKey.set(key, { ...a, agent_id: id });
+			} else {
+				const curActive = a.status === "running" || a.status === "idle";
+				const prevActive = prev.status === "running" || prev.status === "idle";
+				if ((curActive && !prevActive) || (!prev.from_disk && a.from_disk ? false : agentRecencyMs(a) > agentRecencyMs(prev))) {
+					byKey.set(key, { ...a, agent_id: id });
+				}
+			}
+		}
+	};
+	if (Array.isArray(snap.live_agents)) addList([...snap.live_agents].reverse());
+	addList(snap.recent_agents);
+	if (Array.isArray(snap.disk_runs)) {
+		for (const run of snap.disk_runs) addList(run?.agents);
+	}
+	const merged = Array.from(byKey.values());
+	merged.sort((a, b) => {
+		const aAct = a.status === "running" || a.status === "idle" ? 1 : 0;
+		const bAct = b.status === "running" || b.status === "idle" ? 1 : 0;
+		if (aAct !== bAct) return bAct - aAct;
+		return agentRecencyMs(b) - agentRecencyMs(a);
+	});
+	const active = merged.filter((a) => a.status === "running" || a.status === "idle");
+	const settled = merged.filter((a) => a.status !== "running" && a.status !== "idle").slice(0, 40);
+	return [...active, ...settled];
 }
 
 function getUniqueAgents() {
@@ -312,7 +353,9 @@ function getUniqueAgents() {
 		} else {
 			const curLive = a.status === "running" || a.status === "idle";
 			const prevLive = prev.status === "running" || prev.status === "idle";
-			if (curLive && !prevLive) seen.set(key, { ...a, agent_id: id });
+			if ((curLive && !prevLive) || (curLive === prevLive && agentRecencyMs(a) > agentRecencyMs(prev))) {
+				seen.set(key, { ...a, agent_id: id });
+			}
 		}
 	}
 	return Array.from(seen.values());

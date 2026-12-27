@@ -650,7 +650,8 @@ export class SpatialCanvasEngine {
 		setAttrIfDiff(e.statEl, "fill", statusTextColor(a.status));
 
 		const filesN = Array.isArray(a.allow_write) ? a.allow_write.length : 0;
-		setTextIfDiff(e.footLeft, filesN > 0 ? `${filesN} file${filesN > 1 ? "s" : ""} · ${shortModel(a.model)}` : shortModel(a.model));
+		const rawFoot = filesN > 0 ? `${filesN}f · ${shortModel(a.model)}` : shortModel(a.model);
+		setTextIfDiff(e.footLeft, rawFoot.length > 20 ? `${rawFoot.slice(0, 19)}…` : rawFoot);
 		setTextIfDiff(e.footRight, fmtDur(a.elapsed_ms));
 
 		setAttrIfDiff(e.energyBar, "fill", stColor);

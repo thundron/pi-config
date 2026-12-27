@@ -2701,14 +2701,32 @@ function createMcpDispatcher(options = {}) {
     const boards = listDiskBoards(fleetHome);
     const diskRuns = includeDiskRuns ? listDiskRuns(fleetHome) : [];
     const seenLive = new Set(liveAgents.map((a) => `${a.run_id || ""}::${a.agent_id}`));
-    const mergedRecent = [...liveAgents];
+    // Reverse liveAgents (Map insertion order is oldest-first) so newest-spawned wins same-ms tiebreaks.
+    const mergedRecent = [...liveAgents].reverse();
     for (const run of diskRuns) {
       for (const da of run.agents) {
         const key = `${da.run_id || ""}::${da.agent_id}`;
         if (!seenLive.has(key)) mergedRecent.push(da);
       }
     }
-    const firstCwd = (mergedRecent[0] && mergedRecent[0].cwd) || "";
+    const isActiveStatus = (st) => st === "running" || st === "idle";
+    const recencyMs = (a) => {
+      const raw = a && (a.updated_at || a.ended_at || a.started_at);
+      const t = raw ? Date.parse(raw) : 0;
+      return Number.isFinite(t) ? t : 0;
+    };
+    // Active (running/idle) ALWAYS first, then newest runs descending — never bury live workers behind old history!
+    mergedRecent.sort((a, b) => {
+      const aAct = isActiveStatus(a.status) ? 1 : 0;
+      const bAct = isActiveStatus(b.status) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return recencyMs(b) - recencyMs(a);
+    });
+    const activeRecent = mergedRecent.filter((a) => isActiveStatus(a.status));
+    const settledRecent = mergedRecent.filter((a) => !isActiveStatus(a.status)).slice(0, 40);
+    const recentAgents = [...activeRecent, ...settledRecent];
+
+    const firstCwd = (recentAgents[0] && recentAgents[0].cwd) || "";
     const workspaceName = firstCwd
       ? String(firstCwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || ""
       : "";
@@ -2738,7 +2756,7 @@ function createMcpDispatcher(options = {}) {
         cost_by_provider: costByProvider,
       },
       live_agents: liveAgents,
-      recent_agents: mergedRecent.slice(0, 40),
+      recent_agents: recentAgents,
       ownership,
       boards,
       disk_runs: diskRuns,
