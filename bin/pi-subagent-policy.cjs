@@ -331,6 +331,8 @@ function parseRunSubcommand(rest) {
     fallbackOnAbstain: false,
     json: false,
     streamJson: false,
+    rpc: false,
+    persistent: false,
     quiet: false,
   };
   const positional = [];
@@ -348,6 +350,15 @@ function parseRunSubcommand(rest) {
     }
     if (arg === "--no-commit") {
       opts.noCommit = true;
+      continue;
+    }
+    if (arg === "--rpc") {
+      opts.rpc = true;
+      continue;
+    }
+    if (arg === "--persistent") {
+      opts.rpc = true;
+      opts.persistent = true;
       continue;
     }
     if (arg === "--stream-json") {
@@ -813,9 +824,9 @@ function shouldPassInstructionViaStdin(instruction) {
 }
 
 function buildCliSubagentChildArgv(input) {
+  const isRpc = Boolean(input.rpc);
   const argv = [
-    "-p",
-    "--mode", "json",
+    ...(isRpc ? ["--mode", "rpc"] : ["-p", "--mode", "json"]),
     ...(input.sessionFile ? ["--session", input.sessionFile] : ["--no-session"]),
     "--no-context-files",
     "--no-extensions",
@@ -832,7 +843,7 @@ function buildCliSubagentChildArgv(input) {
   if (input.provider) argv.push("--provider", input.provider);
   argv.push("--model", input.model);
   if (input.thinking) argv.push("--thinking", input.thinking);
-  if (!input.stdinInstruction) {
+  if (!isRpc && !input.stdinInstruction) {
     argv.push("--", input.instruction);
   }
   return argv;

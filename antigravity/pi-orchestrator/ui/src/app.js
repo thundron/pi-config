@@ -14,7 +14,7 @@ import {
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const APP_VERSION = "1.10.0";
+const APP_VERSION = "1.11.0";
 const app = new App({ name: "Pi Swarm Studio", version: APP_VERSION }, {});
 
 const state = {
@@ -51,9 +51,6 @@ const state = {
 	boardTo: "",
 	boardFollow: true,
 	boardFiltersOpen: false,
-	composerMode: "board",
-	rpcTargetId: "",
-	rpcBehavior: "steer",
 	tickerExpanded: false,
 
 	// Slide-Over Inspector Drawer state
@@ -933,28 +930,6 @@ function renderBoardLens(forceRebuild = false) {
 			if (added > 0 && state.boardFollow) feed.scrollTop = feed.scrollHeight;
 		}
 	}
-
-	const rpcAgents = agents.filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
-	const hasRpc = rpcAgents.length > 0;
-	if (!hasRpc && state.composerMode === "rpc") {
-		state.composerMode = "board";
-		state.rpcTargetId = "";
-		document.querySelectorAll(".comp-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.cmode === "board"));
-	}
-	if (hasRpc && !rpcAgents.some((a) => a.agent_id === state.rpcTargetId)) {
-		state.rpcTargetId = rpcAgents[0].agent_id;
-	}
-	$("composerModeGroup")?.classList.toggle("hidden", !hasRpc);
-	const tgtBtn = $("composerTargetBtn");
-	if (tgtBtn) {
-		setText(tgtBtn, state.rpcTargetId ? `${state.rpcTargetId} ▾` : "No live RPC ▾");
-		tgtBtn.classList.toggle("hidden", !hasRpc || state.composerMode !== "rpc");
-	}
-	const behBtn = $("composerBehaviorBtn");
-	if (behBtn) {
-		setText(behBtn, `${state.rpcBehavior} ▾`);
-		behBtn.classList.toggle("hidden", !hasRpc || state.composerMode !== "rpc");
-	}
 }
 
 // ── DELTA-GUARDED SLIDE-OVER INSPECTOR DRAWER ────────────────────────────────
@@ -1314,20 +1289,18 @@ function renderDrawer(force = false) {
 			const ctrl = document.createElement("div");
 			ctrl.className = "d-toolbar";
 			if (a.status === "running" || a.status === "idle") {
+				const cl = document.createElement("button");
+				cl.type = "button";
+				cl.className = "action-btn";
+				cl.textContent = "Graceful stop";
+				cl.addEventListener("click", () => runUiAction({ action: "close", agent_id: a.agent_id }));
+				ctrl.appendChild(cl);
 				const ab = document.createElement("button");
 				ab.type = "button";
 				ab.className = "action-btn danger";
 				ab.textContent = "Abort worker";
 				ab.addEventListener("click", () => runUiAction({ action: "abort", agent_id: a.agent_id }));
 				ctrl.appendChild(ab);
-				if (a.mode === "rpc") {
-					const cl = document.createElement("button");
-					cl.type = "button";
-					cl.className = "action-btn";
-					cl.textContent = "Close RPC";
-					cl.addEventListener("click", () => runUiAction({ action: "close", agent_id: a.agent_id }));
-					ctrl.appendChild(cl);
-				}
 			}
 			if (ctrl.childElementCount > 0) body.appendChild(ctrl);
 
@@ -1340,25 +1313,32 @@ function renderDrawer(force = false) {
 		}
 	}
 
-	// Delta-guarded Drawer Footer (NEVER kills input focus while typing a steer message!)
+	// Delta-guarded Drawer Footer (unified smart send_input / board_post / warm resume)
 	const isLive = a.status === "running" || a.status === "idle";
 	const footerKey = `${a.agent_id}|${isLive ? "live" : (a.session_file ? "resume" : "none")}|${a.mode || ""}`;
 	const footer = $("drawerFooter");
 	if (footer && (force || footerKey !== state.drawerFooterKey)) {
 		state.drawerFooterKey = footerKey;
 		footer.textContent = "";
-		if (isLive) {
+		if (isLive || a.session_file) {
 			footer.classList.remove("hidden");
 			const inp = document.createElement("input");
 			inp.type = "text";
 			inp.className = "d-input";
-			inp.placeholder = a.mode === "rpc" ? `Steer live RPC @${a.agent_id}…` : `Post @${a.agent_id} on board (pushed at next turn)…`;
+			inp.placeholder = isLive
+				? (a.mode === "rpc" ? `Steer @${a.agent_id} live…` : `Message @${a.agent_id} (pushed at next turn)…`)
+				: `Message @${a.agent_id} (wakes cached session)…`;
 			const send = async () => {
 				const txt = inp.value.trim();
 				if (!txt) return;
-				const ok = a.mode === "rpc"
-					? await runUiAction({ action: "send_input", agent_id: a.agent_id, message: txt, behavior: "steer" })
-					: await runUiAction({ action: "board_post", board_id: a.board_id || state.selectedBoardId || "default", sender: "coordinator", message: `@${a.agent_id} ${txt}` });
+				let ok = false;
+				if (isLive) {
+					ok = a.mode === "rpc"
+						? await runUiAction({ action: "send_input", agent_id: a.agent_id, message: txt, behavior: "steer" })
+						: await runUiAction({ action: "board_post", board_id: a.board_id || state.selectedBoardId || "default", sender: "coordinator", message: `@${a.agent_id} ${txt}` });
+				} else {
+					ok = await runUiAction({ action: "resume", agent_id: a.agent_id, instruction: txt });
+				}
 				if (ok) inp.value = "";
 			};
 			inp.addEventListener("keydown", (ev) => {
@@ -1370,31 +1350,7 @@ function renderDrawer(force = false) {
 			const btn = document.createElement("button");
 			btn.type = "button";
 			btn.className = "action-btn primary";
-			btn.textContent = a.mode === "rpc" ? "Steer" : "Send";
-			btn.addEventListener("click", send);
-			footer.append(inp, btn);
-		} else if (a.session_file) {
-			footer.classList.remove("hidden");
-			const inp = document.createElement("input");
-			inp.type = "text";
-			inp.className = "d-input";
-			inp.placeholder = `Warm-resume @${a.agent_id} (reuses prompt cache)…`;
-			const send = async () => {
-				const txt = inp.value.trim();
-				if (!txt) return;
-				const ok = await runUiAction({ action: "resume", agent_id: a.agent_id, instruction: txt });
-				if (ok) inp.value = "";
-			};
-			inp.addEventListener("keydown", (ev) => {
-				if (ev.key === "Enter") {
-					ev.preventDefault();
-					void send();
-				}
-			});
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "action-btn primary";
-			btn.textContent = "Warm Resume";
+			btn.textContent = isLive ? (a.mode === "rpc" ? "Steer" : "Send") : "Wake";
 			btn.addEventListener("click", send);
 			footer.append(inp, btn);
 		} else {
@@ -1772,48 +1728,13 @@ function wireEvents() {
 	$("boardFollow")?.addEventListener("change", (ev) => {
 		state.boardFollow = ev.target.checked;
 	});
-	document.querySelectorAll(".comp-mode-btn").forEach((btn) => {
-		btn.addEventListener("click", () => {
-			state.composerMode = btn.dataset.cmode;
-			document.querySelectorAll(".comp-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.cmode === state.composerMode));
-			renderBoardLens(false);
-		});
-	});
-	$("composerTargetBtn")?.addEventListener("click", (ev) => {
-		ev.stopPropagation();
-		const rpcAgents = getUniqueAgents().filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
-		if (rpcAgents.length === 0) return showToast("No live persistent RPC workers", true);
-		const items = rpcAgents.map((a) => ({ value: a.agent_id, label: a.agent_id, meta: a.status, avatarId: a.agent_id, active: state.rpcTargetId === a.agent_id }));
-		openGlassMenu($("composerTargetBtn"), items, (v) => {
-			state.rpcTargetId = v;
-			renderBoardLens(false);
-		});
-	});
-	$("composerBehaviorBtn")?.addEventListener("click", (ev) => {
-		ev.stopPropagation();
-		const items = [
-			{ value: "steer", label: "steer", meta: "interrupt mid-turn", active: state.rpcBehavior === "steer" },
-			{ value: "follow_up", label: "follow_up", meta: "after current turn", active: state.rpcBehavior === "follow_up" },
-			{ value: "prompt", label: "prompt", meta: "next turn when idle", active: state.rpcBehavior === "prompt" },
-		];
-		openGlassMenu($("composerBehaviorBtn"), items, (v) => {
-			state.rpcBehavior = v;
-			renderBoardLens(false);
-		});
-	});
 
 	const sendBoardComposer = async () => {
 		const inp = $("composerInput");
 		const msg = inp?.value.trim();
 		if (!msg) return;
-		let ok = false;
-		if (state.composerMode === "rpc") {
-			if (!state.rpcTargetId) return showToast("No live RPC worker", true);
-			ok = await runUiAction({ action: "send_input", agent_id: state.rpcTargetId, message: msg, behavior: state.rpcBehavior });
-		} else {
-			const boardId = state.selectedBoardId || "default";
-			ok = await runUiAction({ action: "board_post", board_id: boardId, sender: "coordinator", message: msg });
-		}
+		const boardId = state.selectedBoardId || "default";
+		const ok = await runUiAction({ action: "board_post", board_id: boardId, sender: "coordinator", message: msg });
 		if (ok) inp.value = "";
 	};
 	$("composerSend")?.addEventListener("click", sendBoardComposer);

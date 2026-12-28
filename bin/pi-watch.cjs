@@ -4,179 +4,45 @@
 // Ultra-lightweight, zero-polling reactive wakeup watcher for Antigravity
 // background tasks (`run_command(..., WaitMsBeforeAsync: 500)`).
 //
-// Uses OS kernel fs.watch (~0% CPU, ~15-20 MB RSS, zero external deps) on
-// ~/.pi/fleet/runs/ and ~/.pi/fleet/boards/<board>.jsonl. Exits cleanly with
-// a compact JSON summary the exact millisecond a target Pi worker finishes
+// Uses OS kernel fs.watch (~0% CPU, ~21 MiB private commit, zero external deps)
+// on ~/.pi/fleet/runs/ and ~/.pi/fleet/boards/<board>.jsonl via the shared
+// pi-board-core.cjs and pi-fleet-store.cjs modules. Exits cleanly with a
+// compact JSON summary the exact millisecond a target Pi worker finishes
 // (writes state.json or its PID exits) OR posts @coordinator / @all on the
-// shared board — waking the coordinator natively via Antigravity's reactive
-// messaging without ever blocking regular conversation behind pi_wait.
+// shared board.
 
-const {
-  closeSync,
-  existsSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  statSync,
-  watch,
-} = require("node:fs");
-const { homedir } = require("node:os");
+const { existsSync, statSync, watch } = require("node:fs");
 const { join } = require("node:path");
+const {
+  filterBoardEntries,
+  getBoardFilePath,
+  readBoardRange,
+} = require("./pi-board-core.cjs");
+const {
+  getFleetHome,
+  scanLatestAgentRuns,
+} = require("./pi-fleet-store.cjs");
 const {
   evaluateWatchCompletion,
   parseSubagentCliArgs,
 } = require("./pi-subagent-policy.cjs");
 
-function getFleetHome(override) {
-  return override || process.env.PI_FLEET_HOME || join(homedir(), ".pi", "fleet");
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && err.code === "EPERM");
-  }
-}
-
-function readJsonSafe(p) {
-  if (!existsSync(p)) return null;
-  try {
-    return JSON.parse(readFileSync(p, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function readPidSafe(p) {
-  if (!existsSync(p)) return 0;
-  try {
-    const n = Number(readFileSync(p, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function scanLatestAgentRuns(runsDir, sinceMs) {
-  // Returns Map<agentId, { runId, agentDir, stateDoc, stateMtimeMs, alive, mtimeMs }>
-  const latest = new Map();
-  if (!existsSync(runsDir)) return latest;
-  let runNames;
-  try {
-    runNames = readdirSync(runsDir);
-  } catch {
-    return latest;
-  }
-  const recentRuns = [];
-  for (const name of runNames) {
-    const full = join(runsDir, name);
-    try {
-      const st = statSync(full);
-      if (st.isDirectory()) recentRuns.push({ name, full, mtimeMs: st.mtimeMs });
-    } catch {
-      /* ignore */
-    }
-  }
-  // Newest runs first; only need to inspect the top 48 runs for O(1) low-CPU checks
-  recentRuns.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  for (const run of recentRuns.slice(0, 48)) {
-    // Stop scanning ancient runs once we've passed sinceMs by > 1h and have no missing targets
-    const agentsDir = join(run.full, "agents");
-    if (!existsSync(agentsDir)) continue;
-    let aids;
-    try {
-      aids = readdirSync(agentsDir);
-    } catch {
-      continue;
-    }
-    for (const aid of aids) {
-      if (latest.has(aid)) continue;
-      const aDir = join(agentsDir, aid);
-      const statePath = join(aDir, "state.json");
-      const agentPath = join(aDir, "agent.json");
-      if (!existsSync(statePath) && !existsSync(agentPath)) continue;
-      const stateDoc = readJsonSafe(statePath);
-      let stateMtimeMs = 0;
-      if (stateDoc) {
-        try { stateMtimeMs = statSync(statePath).mtimeMs; } catch { /* ignore */ }
-      }
-      const pid = readPidSafe(join(aDir, "pi.pid"));
-      const alive = !stateDoc && isPidAlive(pid);
-      let dirMtimeMs = run.mtimeMs;
-      try { dirMtimeMs = statSync(agentPath).mtimeMs; } catch { /* ignore */ }
-      // Ignore ancient settled runs from prior hours if watching fresh targets
-      if (stateDoc && sinceMs > 0 && stateMtimeMs < sinceMs && dirMtimeMs < sinceMs) continue;
-      latest.set(aid, {
-        agentId: aid,
-        runId: run.name,
-        agentDir: aDir,
-        stateDoc,
-        stateMtimeMs,
-        alive,
-        pid,
-      });
-    }
-  }
-  return latest;
-}
-
 function readNewBoardAlerts(boardFile, sinceOffset) {
-  if (!boardFile || !existsSync(boardFile)) return { alerts: [], nextOffset: sinceOffset };
-  let size = 0;
-  try {
-    size = statSync(boardFile).size;
-  } catch {
-    return { alerts: [], nextOffset: sinceOffset };
-  }
-  if (size <= sinceOffset) return { alerts: [], nextOffset: sinceOffset };
-  const len = Math.min(size - sinceOffset, 128 * 1024);
-  const start = size - len;
-  const buf = Buffer.allocUnsafe(len);
-  let fd;
-  try {
-    fd = openSync(boardFile, "r");
-    let total = 0;
-    while (total < len) {
-      const n = readSync(fd, buf, total, len - total, start + total);
-      if (n <= 0) break;
-      total += n;
-    }
-  } catch {
-    return { alerts: [], nextOffset: sinceOffset };
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-  }
-  const text = buf.toString("utf8");
-  const lastNl = text.lastIndexOf("\n");
-  if (lastNl === -1) return { alerts: [], nextOffset: sinceOffset };
-  const lines = text.slice(0, lastNl).split(/\r?\n/);
-  const alerts = [];
-  for (const raw of lines) {
-    if (!raw.trim()) continue;
-    let ev;
-    try { ev = JSON.parse(raw); } catch { continue; }
-    if (!ev || typeof ev !== "object" || typeof ev.message !== "string") continue;
-    const sender = String(ev.sender || "").toLowerCase();
-    if (sender === "coordinator") continue;
-    const mentions = Array.isArray(ev.mentions) ? ev.mentions.map((m) => String(m).toLowerCase()) : [];
-    if (mentions.includes("coordinator") || mentions.includes("all")) {
-      alerts.push({
-        id: ev.id,
-        ts: ev.ts,
-        sender: ev.sender,
-        mentions: ev.mentions,
-        message: ev.message.slice(0, 600),
-      });
-    }
-  }
-  const nextOffset = start + Buffer.byteLength(text.slice(0, lastNl + 1), "utf8");
-  return { alerts, nextOffset };
+  const range = readBoardRange(boardFile, sinceOffset);
+  const filtered = filterBoardEntries(range.entries, {
+    mention: "coordinator",
+    excludeSender: "coordinator",
+    limit: 32,
+  });
+  const alerts = filtered.entries.map((ev) => ({
+    id: ev.id,
+    seq: ev.seq,
+    ts: ev.ts,
+    sender: ev.sender,
+    mentions: ev.mentions,
+    message: ev.message.slice(0, 600),
+  }));
+  return { alerts, nextOffset: range.nextOffset };
 }
 
 function summarizeRunEntry(entry) {
@@ -206,7 +72,7 @@ function runWatchParsed(parsed) {
   const fleetHome = getFleetHome(opts.fleetHome);
   const runsDir = join(fleetHome, "runs");
   const boardsDir = join(fleetHome, "boards");
-  const boardFile = opts.boardId ? join(boardsDir, `${opts.boardId}.jsonl`) : "";
+  const boardFile = opts.boardId ? getBoardFilePath(fleetHome, opts.boardId) : "";
   // Default sinceMs looks back 15s so workers that finished between pi_spawn and watch start are caught immediately
   const sinceMs = opts.sinceMs !== undefined ? opts.sinceMs : (Date.now() - 15_000);
   let boardOffset = opts.boardOffset !== undefined

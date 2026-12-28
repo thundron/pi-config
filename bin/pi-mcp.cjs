@@ -18,7 +18,6 @@ const {
   existsSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
@@ -29,10 +28,26 @@ const {
 } = require("node:fs");
 const { homedir } = require("node:os");
 const { dirname, extname, isAbsolute, join, relative, resolve } = require("node:path");
-const zlib = require("node:zlib");
+const {
+  getBoardFilePath,
+  readBoardRange,
+} = require("./pi-board-core.cjs");
+const {
+  ensureSwarmRecord: ensureSwarmRecordOnDisk,
+  getAgentDir,
+  getFleetHome,
+  listDiskBoards,
+  listDiskRuns,
+  readJsonSafe,
+  readSwarmMembers: readSwarmMembersOnDisk,
+  readSwarmPlan: readSwarmPlanOnDisk,
+  readTailFileBounded,
+  readWorkerEventsRange,
+  upsertSwarmMember: upsertSwarmMemberOnDisk,
+  upsertSwarmPlan: upsertSwarmPlanOnDisk,
+} = require("./pi-fleet-store.cjs");
 const {
   DEFAULT_BOARD_READ_LIMIT,
-  DEFAULT_UI_BOARD_READ_LIMIT,
   MAX_BOARD_READ_LIMIT,
   MAX_CONCURRENT_AGENTS,
   MAX_CONTEXT_FILE_BYTES,
@@ -44,7 +59,6 @@ const {
   UI_RESOURCE_MIME,
   UI_RESOURCE_URI,
   buildRpcSendCommand,
-  buildRpcWorkerArgv,
   buildSubagentCliArgsFromSpawn,
   deriveSwarmSlug,
   evaluateBoardAutoWake,
@@ -55,9 +69,7 @@ const {
   formatContextSlice,
   hasBinaryNulByte,
   negotiateProtocolVersion,
-  parseBoardBuffer,
   parseJsonRpcLine,
-  parseWorkerEventRecord,
   truncateResultText,
   validateAllowWriteOverlap,
   validateBoardPostArgs,
@@ -71,17 +83,11 @@ const {
   validateUiBoardTailArgs,
 } = require("./pi-mcp-policy.cjs");
 const { loadModelRouting } = require("./pi-subagent.cjs");
-const { parseArmKey, routeTask } = require("./pi-router.cjs");
-const {
-  evaluateLiveRunawayLimit,
-  formatSubagentModelsTable,
-  resolveSubagentCliModelAndThinking,
-} = require("./pi-subagent-policy.cjs");
+const { routeTask } = require("./pi-router.cjs");
+const { formatSubagentModelsTable } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.10.0";
-const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
-const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
+const SERVER_VERSION = "1.11.0";
 const MAX_DIFF_PATCH_CHARS = 48_000;
 const MAX_IMAGE_PREVIEW_BYTES = 512 * 1024;
 const CONTEXT_CHUNK_BYTES = 64 * 1024;
@@ -91,70 +97,6 @@ const GIT_DIFF_TIMEOUT_MS = 5_000;
 const RPC_ACK_TIMEOUT_MS = 30_000;
 const BOARD_POLL_FALLBACK_MS = 500;
 const GLOB_META_RE = /[*?[]/;
-
-function getAgentDir() {
-  return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-}
-
-function getFleetHome() {
-  return process.env.PI_FLEET_HOME || join(homedir(), ".pi", "fleet");
-}
-
-function getBoardFilePath(fleetHome, boardId) {
-  return join(fleetHome, "boards", `${boardId}.jsonl`);
-}
-
-function readJsonSafe(filePath) {
-  if (!existsSync(filePath)) return undefined;
-  try {
-    return JSON.parse(readFileSync(filePath, "utf8"));
-  } catch {
-    return undefined;
-  }
-}
-
-function readBoardRange(boardFile, sinceOffset) {
-  const requested = Number.isInteger(sinceOffset) && sinceOffset >= 0 ? sinceOffset : 0;
-  if (!existsSync(boardFile)) return { entries: [], nextOffset: requested };
-  let size = 0;
-  try {
-    size = statSync(boardFile).size;
-  } catch {
-    return { entries: [], nextOffset: requested };
-  }
-  if (size <= requested) return { entries: [], nextOffset: requested };
-
-  const unread = size - requested;
-  let readStart = requested;
-  let droppedPartialHead = false;
-  if (unread > MAX_BOARD_WINDOW_BYTES) {
-    readStart = size - MAX_BOARD_WINDOW_BYTES;
-    droppedPartialHead = true;
-  }
-  const bytesToRead = size - readStart;
-  const buf = Buffer.allocUnsafe(bytesToRead);
-  let fd;
-  try {
-    fd = openSync(boardFile, "r");
-    let total = 0;
-    while (total < bytesToRead) {
-      const n = readSync(fd, buf, total, bytesToRead - total, readStart + total);
-      if (n <= 0) break;
-      total += n;
-    }
-    return parseBoardBuffer(buf.subarray(0, total), readStart, droppedPartialHead);
-  } catch {
-    return { entries: [], nextOffset: requested };
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
 
 function killProcessTreeAsync(child) {
   return new Promise((resolveKill) => {
@@ -229,159 +171,6 @@ function resolveUiAppHtmlPath(customPath) {
   return null;
 }
 
-function parseEventsBufferView(view, readStart, droppedHead, requested) {
-  let sliceStart = 0;
-  if (droppedHead) {
-    const firstNl = view.indexOf(0x0a);
-    if (firstNl === -1) return { items: [], nextOffset: readStart + view.length, streamChars: 0, streamTail: "" };
-    sliceStart = firstNl + 1;
-  }
-  const lastNl = view.lastIndexOf(0x0a);
-  if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart, streamChars: 0, streamTail: "" };
-
-  const items = [];
-  let streamChars = 0;
-  let streamTail = "";
-  let pos = sliceStart;
-  while (pos <= lastNl) {
-    const nl = view.indexOf(0x0a, pos);
-    const lineEnd = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
-    const line = view.subarray(pos, lineEnd).toString("utf8");
-    const offset = readStart + pos;
-    pos = nl + 1;
-    const parsed = parseWorkerEventRecord(line);
-    if (parsed) {
-      items.push({ ...parsed, offset });
-      if (parsed.kind === "assistant") streamTail = "";
-    } else if (line.includes('"message_update"') && line.includes('"delta"')) {
-      try {
-        const ev = JSON.parse(line);
-        const ae = ev && ev.assistantMessageEvent;
-        if (ae && typeof ae.delta === "string" && ae.delta.length > 0) {
-          streamChars += ae.delta.length;
-          if (ae.type === "text_delta") {
-            streamTail = (streamTail + ae.delta).slice(-8192);
-          }
-        }
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  return { items, nextOffset: readStart + lastNl + 1, streamChars, streamTail };
-}
-
-function readWorkerEventsRange(eventsPath, sinceOffset) {
-  const requested = Number.isInteger(sinceOffset) && sinceOffset >= 0 ? sinceOffset : 0;
-  if (!eventsPath) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-
-  // Transparently read zstd-compressed settled logs (`events.jsonl.zst`)
-  if (!existsSync(eventsPath)) {
-    const zstPath = `${eventsPath}.zst`;
-    if (typeof zlib.zstdDecompressSync === "function" && existsSync(zstPath)) {
-      try {
-        const raw = zlib.zstdDecompressSync(readFileSync(zstPath));
-        if (raw.length <= requested) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-        const unread = raw.length - requested;
-        const readStart = unread > MAX_EVENTS_WINDOW_BYTES ? raw.length - MAX_EVENTS_WINDOW_BYTES : requested;
-        const droppedHead = readStart > requested;
-        return parseEventsBufferView(raw.subarray(readStart), readStart, droppedHead, requested);
-      } catch {
-        return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-      }
-    }
-    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-  }
-
-  let size = 0;
-  try {
-    size = statSync(eventsPath).size;
-  } catch {
-    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-  }
-  if (size <= requested) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-
-  const unread = size - requested;
-  let readStart = requested;
-  let droppedHead = false;
-  if (unread > MAX_EVENTS_WINDOW_BYTES) {
-    readStart = size - MAX_EVENTS_WINDOW_BYTES;
-    droppedHead = true;
-  }
-  const toRead = size - readStart;
-  const buf = Buffer.allocUnsafe(toRead);
-  let fd;
-  try {
-    fd = openSync(eventsPath, "r");
-    let total = 0;
-    while (total < toRead) {
-      const n = readSync(fd, buf, total, toRead - total, readStart + total);
-      if (n <= 0) break;
-      total += n;
-    }
-    return parseEventsBufferView(buf.subarray(0, total), readStart, droppedHead, requested);
-  } catch {
-    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
-function readHeadFileBounded(filePath, maxBytes) {
-  if (!filePath || !existsSync(filePath)) return "";
-  try {
-    const size = statSync(filePath).size;
-    if (size === 0) return "";
-    const len = Math.min(size, maxBytes);
-    const buf = Buffer.allocUnsafe(len);
-    const fd = openSync(filePath, "r");
-    try {
-      let total = 0;
-      while (total < len) {
-        const n = readSync(fd, buf, total, len - total, total);
-        if (n <= 0) break;
-        total += n;
-      }
-      return buf.subarray(0, total).toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return "";
-  }
-}
-
-function readTailFileBounded(filePath, maxBytes) {
-  if (!filePath || !existsSync(filePath)) return "";
-  try {
-    const size = statSync(filePath).size;
-    if (size === 0) return "";
-    const start = Math.max(0, size - maxBytes);
-    const len = size - start;
-    const buf = Buffer.allocUnsafe(len);
-    const fd = openSync(filePath, "r");
-    try {
-      let total = 0;
-      while (total < len) {
-        const n = readSync(fd, buf, total, len - total, start + total);
-        if (n <= 0) break;
-        total += n;
-      }
-      return buf.subarray(0, total).toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return "";
-  }
-}
-
 function loadImageArtifacts(paths, maxCount = 4) {
   const out = [];
   for (const rawPath of paths) {
@@ -399,183 +188,6 @@ function loadImageArtifacts(paths, maxCount = 4) {
     }
   }
   return out;
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && err.code === "EPERM");
-  }
-}
-
-function readPidFile(filePath) {
-  if (!existsSync(filePath)) return 0;
-  try {
-    const n = Number(readFileSync(filePath, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function peekRunningEventsTail(eventsPath) {
-  const tail = readTailFileBounded(eventsPath, 8192);
-  if (!tail) return { lastTool: undefined, streaming: false };
-  const lines = tail.split(/\r?\n/);
-  let lastTool;
-  let streaming = false;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const raw = lines[i].trim();
-    if (!raw || !raw.startsWith("{")) continue;
-    let ev;
-    try { ev = JSON.parse(raw); } catch { continue; }
-    if (!ev || typeof ev !== "object") continue;
-    if (ev.type === "message_update" && !lastTool) {
-      streaming = true;
-    } else if (ev.type === "tool_execution_start" && typeof ev.toolName === "string") {
-      const a = ev.args && typeof ev.args === "object" ? ev.args : null;
-      const hint = a && typeof a.path === "string"
-        ? a.path.split(/[\\/]/).pop()
-        : (a && typeof a.command === "string" ? a.command.trim().slice(0, 24) : "");
-      lastTool = hint ? `${ev.toolName}: ${hint}` : ev.toolName;
-      break;
-    } else if (ev.type === "tool_execution_end" && typeof ev.toolName === "string" && !lastTool) {
-      lastTool = ev.toolName;
-    }
-  }
-  return { lastTool, streaming };
-}
-
-function listDiskRuns(fleetHome, maxRuns = 24) {
-  const runsDir = join(fleetHome, "runs");
-  if (!existsSync(runsDir)) return [];
-  let runNames;
-  try {
-    runNames = readdirSync(runsDir);
-  } catch {
-    return [];
-  }
-  const withMtime = [];
-  for (const name of runNames) {
-    const full = join(runsDir, name);
-    try {
-      const st = statSync(full);
-      if (st.isDirectory()) withMtime.push({ name, full, mtimeMs: st.mtimeMs });
-    } catch {
-      /* ignore */
-    }
-  }
-  withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const runs = [];
-  for (const entry of withMtime.slice(0, maxRuns)) {
-    const agentsDir = join(entry.full, "agents");
-    if (!existsSync(agentsDir)) continue;
-    let agentIds;
-    try {
-      agentIds = readdirSync(agentsDir);
-    } catch {
-      continue;
-    }
-    const agents = [];
-    for (const aid of agentIds) {
-      const aDir = join(agentsDir, aid);
-      const stateDoc = readJsonSafe(join(aDir, "state.json"));
-      const agentDoc = readJsonSafe(join(aDir, "agent.json"));
-      if (!stateDoc && !agentDoc) continue;
-      const pid = readPidFile(join(aDir, "pi.pid"));
-      const alive = !stateDoc && isPidAlive(pid);
-      const status = (stateDoc && stateDoc.status) || (alive ? "running" : "stopped");
-      const instHead = readHeadFileBounded(join(aDir, "instruction.md"), 4096);
-      const agentIdResolved = (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid;
-      let agentMtimeMs = entry.mtimeMs;
-      let stateMtimeMs = 0;
-      let eventsBytes = 0;
-      try { agentMtimeMs = statSync(join(aDir, "agent.json")).mtimeMs; } catch { /* ignore */ }
-      if (stateDoc) {
-        try { stateMtimeMs = statSync(join(aDir, "state.json")).mtimeMs; } catch { /* ignore */ }
-      }
-      try { eventsBytes = statSync(join(aDir, "events.jsonl")).size; } catch { /* ignore */ }
-      const livePeek = alive ? peekRunningEventsTail(join(aDir, "events.jsonl")) : { lastTool: undefined, streaming: false };
-      const rawWallMs = (stateDoc && typeof stateDoc.wall_ms === "number" && stateDoc.wall_ms > 0) ? stateDoc.wall_ms : 0;
-      const endedMs = stateDoc ? (stateMtimeMs || entry.mtimeMs) : (alive ? undefined : entry.mtimeMs);
-      const startedMs = (rawWallMs > 0 && endedMs) ? Math.max(0, endedMs - rawWallMs) : agentMtimeMs;
-      const elapsedMs = rawWallMs || (endedMs ? Math.max(0, endedMs - startedMs) : Math.max(0, Date.now() - startedMs));
-      const model = stateDoc
-        ? [stateDoc.provider ? `${stateDoc.provider}/${stateDoc.model}` : stateDoc.model, stateDoc.thinking ? `:${stateDoc.thinking}` : ""].filter(Boolean).join("")
-        : (agentDoc ? [agentDoc.provider ? `${agentDoc.provider}/${agentDoc.model}` : agentDoc.model, agentDoc.thinking ? `:${agentDoc.thinking}` : ""].filter(Boolean).join("") : "");
-      agents.push({
-        agent_id: agentIdResolved,
-        run_id: entry.name,
-        mode: entry.name.startsWith("rpc-") ? "rpc" : "oneshot",
-        status,
-        role: (stateDoc && stateDoc.role) || (agentDoc && agentDoc.role),
-        model,
-        task_title: extractTaskTitle(instHead, agentIdResolved),
-        cwd: (stateDoc && stateDoc.cwd) || (agentDoc && agentDoc.cwd),
-        worktree: (stateDoc && stateDoc.worktree) || (agentDoc && agentDoc.worktree),
-        branch: (stateDoc && stateDoc.branch) || (agentDoc && agentDoc.branch),
-        allow_write: (agentDoc && agentDoc.allowWrite) || [],
-        turns: (stateDoc && stateDoc.turns) || 0,
-        tool_calls: (stateDoc && stateDoc.tool_calls) || 0,
-        stream_chars: (stateDoc && stateDoc.stream_chars) || (livePeek.streaming ? Math.max(1, Math.round(eventsBytes / 18)) : 0),
-        events_bytes: eventsBytes,
-        last_tool: livePeek.lastTool,
-        partial_result: Boolean(stateDoc && stateDoc.partial_result),
-        cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
-        started_at: new Date(startedMs).toISOString(),
-        ended_at: endedMs ? new Date(endedMs).toISOString() : undefined,
-        elapsed_ms: elapsedMs,
-        updated_at: new Date(endedMs || entry.mtimeMs).toISOString(),
-        error: stateDoc && stateDoc.error,
-        events_path: join(aDir, "events.jsonl"),
-        stderr_path: join(aDir, "stderr.log"),
-        result_path: join(aDir, "result.md"),
-        instruction_path: join(aDir, "instruction.md"),
-        from_disk: true,
-      });
-    }
-    if (agents.length > 0) {
-      runs.push({
-        run_id: entry.name,
-        updated_at: new Date(entry.mtimeMs).toISOString(),
-        agents,
-      });
-    }
-  }
-  return runs;
-}
-
-function listDiskBoards(fleetHome, maxBoards = 20) {
-  const boardsDir = join(fleetHome, "boards");
-  if (!existsSync(boardsDir)) return [];
-  let names;
-  try {
-    names = readdirSync(boardsDir);
-  } catch {
-    return [];
-  }
-  const out = [];
-  for (const name of names) {
-    if (!name.endsWith(".jsonl")) continue;
-    const full = join(boardsDir, name);
-    try {
-      const st = statSync(full);
-      if (!st.isFile()) continue;
-      out.push({
-        board_id: name.slice(0, -6),
-        bytes: st.size,
-        updated_at: new Date(st.mtimeMs).toISOString(),
-        mtime_ms: st.mtimeMs,
-      });
-    } catch {
-      /* ignore */
-    }
-  }
-  out.sort((a, b) => b.mtime_ms - a.mtime_ms);
-  return out.slice(0, maxBoards).map(({ board_id, bytes, updated_at }) => ({ board_id, bytes, updated_at }));
 }
 
 async function collectScopedGitSummary(rec, includePatch = false) {
@@ -859,20 +471,20 @@ const TOOL_DEFINITIONS = [
   {
     name: "pi_send_input",
     description:
-      "Send a live mid-flight steer, follow_up, or new prompt directly to a persistent (--mode rpc) Pi worker without respawning it.",
+      "Send a live mid-flight steer, follow_up, or new prompt to ANY Pi worker (steers running workers mid-generation over RPC stdin, prompts idle persistent workers, or automatically revives dormant settled workers on their cached --session).",
     inputSchema: {
       type: "object",
       required: ["agent_id", "message"],
       properties: {
         agent_id: { type: "string" },
         message: { type: "string" },
-        behavior: { type: "string", enum: ["steer", "follow_up", "prompt"], description: 'Delivery behavior when worker is streaming ("steer" default, "follow_up", or "prompt"). When idle, starts a new turn.' },
+        behavior: { type: "string", enum: ["steer", "follow_up", "prompt"], description: 'Delivery behavior when worker is streaming ("steer" default, "follow_up", or "prompt"). When idle or dormant, starts a new turn.' },
       },
     },
   },
   {
     name: "pi_close",
-    description: 'Gracefully close a persistent (--mode rpc) Pi worker by closing stdin (flushes session/OAuth/bash children), or pass "all" to close all persistent workers.',
+    description: 'Gracefully stop a running or idle Pi worker by sending close/EOF over stdin (flushes session/OAuth/bash children), or pass "all" to close all active workers.',
     inputSchema: {
       type: "object",
       required: ["agent_id"],
@@ -1089,121 +701,18 @@ function createMcpDispatcher(options = {}) {
   const agentDir = options.agentDir || getAgentDir();
   const uiAppHtmlPath = options.uiAppHtmlPath || undefined;
   const spawnChildFn = options.spawnChildFn || defaultSpawnSubagentProcess;
-  const spawnRpcChildFn = options.spawnRpcChildFn || defaultSpawnRpcProcess;
   const agents = new Map();
   const coordinatorBoardCursors = new Map();
   const boardSeqCounters = new Map();
-  const planFilePath = join(fleetHome, "active-plan.json");
-  const savedPlan = readJsonSafe(planFilePath);
-  const swarmMeta = {
-    title: savedPlan && typeof savedPlan.title === "string" ? savedPlan.title : "",
-    goal: savedPlan && typeof savedPlan.goal === "string" ? savedPlan.goal : "",
-  };
+  const swarmMeta = { title: "", goal: "" };
   let seqCounter = 0;
 
-  // ── Unified Workspace Swarm Store (~/.pi/fleet/swarms/<swarmId>/) ──────────
-  function getSwarmDir(swarmId) {
-    return join(fleetHome, "swarms", swarmId);
-  }
-
-  function ensureSwarmRecord(swarmId, cwd) {
-    if (!swarmId) return;
-    try {
-      const dir = getSwarmDir(swarmId);
-      mkdirSync(dir, { recursive: true });
-      const swarmPath = join(dir, "swarm.json");
-      const nowIso = new Date().toISOString();
-      const existing = readJsonSafe(swarmPath);
-      const doc = {
-        version: 1,
-        swarm_id: swarmId,
-        cwd: cwd || (existing && existing.cwd) || "",
-        created_at: (existing && existing.created_at) || nowIso,
-        updated_at: nowIso,
-      };
-      writeFileSync(swarmPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
-    } catch {
-      /* best-effort persistence */
-    }
-  }
-
-  function readSwarmMembers(swarmId) {
-    if (!swarmId) return {};
-    const doc = readJsonSafe(join(getSwarmDir(swarmId), "members.json"));
-    return doc && typeof doc.members === "object" && doc.members !== null ? doc.members : {};
-  }
-
-  function upsertSwarmMember(swarmId, rec) {
-    if (!swarmId || !rec || !rec.id) return;
-    try {
-      const dir = getSwarmDir(swarmId);
-      mkdirSync(dir, { recursive: true });
-      const membersPath = join(dir, "members.json");
-      const existing = readJsonSafe(membersPath);
-      const members = existing && typeof existing.members === "object" && existing.members !== null ? { ...existing.members } : {};
-      members[rec.id] = {
-        agent_id: rec.id,
-        role: rec.role || "worker",
-        mode: rec.persistent ? "rpc" : "oneshot",
-        model: rec.resolvedModel || rec.requestedModel || "auto",
-        provider: rec.provider,
-        thinking: rec.thinking,
-        cwd: rec.cwd,
-        thread: rec.thread || rec.role || "General",
-        task_title: rec.taskTitle || rec.id,
-        status: rec.status,
-        board_id: swarmId,
-        session_file: rec.sessionFile,
-        allow_write: rec.allowWrite || [],
-        deny_commands: rec.denyCommands || [],
-        no_commit: Boolean(rec.noCommit),
-        worktree: rec.worktree,
-        worktree_root: rec.worktreeRoot,
-        parent_ref: rec.parentRef,
-        retain_worktree: Boolean(rec.retainWorktree),
-        branch: rec.branch,
-        updated_at: new Date().toISOString(),
-      };
-      writeFileSync(membersPath, `${JSON.stringify({ swarm_id: swarmId, members }, null, 2)}\n`, "utf8");
-    } catch {
-      /* best-effort persistence */
-    }
-  }
-
-  function readSwarmPlan(swarmId) {
-    if (!swarmId) return null;
-    return readJsonSafe(join(getSwarmDir(swarmId), "plan.json"));
-  }
-
-  function upsertSwarmPlan(swarmId, patch) {
-    if (!swarmId) return;
-    try {
-      const dir = getSwarmDir(swarmId);
-      mkdirSync(dir, { recursive: true });
-      const pPath = join(dir, "plan.json");
-      const existing = readJsonSafe(pPath) || {};
-      const goal = {
-        title: (patch.title && patch.title.trim()) || (existing.goal && existing.goal.title) || swarmMeta.title || swarmId,
-        line: (patch.goal && patch.goal.trim()) || (existing.goal && existing.goal.line) || swarmMeta.goal || "",
-      };
-      const tasks = existing.tasks && typeof existing.tasks === "object" ? { ...existing.tasks } : {};
-      const threads = Array.isArray(existing.threads) ? existing.threads.map((t) => ({ ...t, tasks: Array.isArray(t.tasks) ? [...t.tasks] : [] })) : [];
-      if (patch.agentId) {
-        tasks[patch.agentId] = patch.taskTitle || tasks[patch.agentId] || patch.agentId;
-        const threadTitle = (patch.thread && String(patch.thread).trim()) || "General";
-        const threadId = threadTitle.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
-        let th = threads.find((t) => t.id === threadId || t.title === threadTitle);
-        if (!th) {
-          th = { id: threadId, title: threadTitle, tasks: [] };
-          threads.push(th);
-        }
-        if (!th.tasks.includes(patch.agentId)) th.tasks.push(patch.agentId);
-      }
-      writeFileSync(pPath, `${JSON.stringify({ goal, tasks, threads, updated_at: new Date().toISOString() }, null, 2)}\n`, "utf8");
-    } catch {
-      /* best-effort persistence */
-    }
-  }
+  // Bind shared per-workspace swarm store to fleetHome
+  const ensureSwarmRecord = (swarmId, cwd) => ensureSwarmRecordOnDisk(fleetHome, swarmId, cwd);
+  const readSwarmMembers = (swarmId) => readSwarmMembersOnDisk(fleetHome, swarmId);
+  const upsertSwarmMember = (swarmId, rec) => upsertSwarmMemberOnDisk(fleetHome, swarmId, rec);
+  const readSwarmPlan = (swarmId) => readSwarmPlanOnDisk(fleetHome, swarmId);
+  const upsertSwarmPlan = (swarmId, patch) => upsertSwarmPlanOnDisk(fleetHome, swarmId, patch, swarmMeta);
 
   function nextBoardSeq(boardId, boardFile) {
     let cur = boardSeqCounters.get(boardId);
@@ -1287,17 +796,6 @@ function createMcpDispatcher(options = {}) {
     const wrapperPath = join(__dirname, "pi-wrapper.cjs");
     return spawn(process.execPath, [wrapperPath, "subagent", ...cliArgs], {
       cwd: opts.cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-      windowsHide: true,
-      env: opts.env,
-    });
-  }
-
-  function defaultSpawnRpcProcess(rpcArgv, opts) {
-    const wrapperPath = join(__dirname, "pi-wrapper.cjs");
-    return spawn(process.execPath, [wrapperPath, ...rpcArgv], {
-      cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
       windowsHide: true,
@@ -1334,7 +832,8 @@ function createMcpDispatcher(options = {}) {
     const out = {
       agent_id: rec.id,
       run_id: rec.runId,
-      mode: rec.persistent ? "rpc" : "oneshot",
+      mode: "rpc",
+      persistent: Boolean(rec.persistent) || undefined,
       status: rec.status,
       role: rec.role,
       model: rec.resolvedModel || rec.requestedModel,
@@ -1371,63 +870,8 @@ function createMcpDispatcher(options = {}) {
     return out;
   }
 
-  function resolveModelForRpc(spec, baseCwd) {
-    const routing = loadModelRouting(agentDir);
-    if (spec.model.trim().toLowerCase() === "auto") {
-      const routed = routeTask({
-        instruction: spec.instruction,
-        role: spec.role,
-        cwd: baseCwd,
-        verifyCmd: spec.verifyCmd,
-        provider: spec.provider,
-        thinking: spec.thinking,
-        budgetUsd: spec.budgetUsd,
-        skipReconCheck: spec.skipRecon,
-        agentDir,
-        fleetHome,
-        routing,
-      });
-      const key =
-        routed.decision === "direct"
-          ? routed.selected
-          : routed.decision === "cascade" && routed.cascade
-            ? routed.cascade.stage1
-            : (spec.fallbackOnAbstain ? routed.safestFallback : null);
-      const parsed = parseArmKey(key);
-      if (!parsed) {
-        return {
-          ok: false,
-          error: `router returned ${routed.decision}: ${routed.reason || "no runnable arm"}`,
-        };
-      }
-      return {
-        ok: true,
-        model: {
-          provider: parsed.provider,
-          model: parsed.model,
-          thinking: spec.thinking || parsed.thinking,
-        },
-        routeDecision: routed.decision,
-      };
-    }
-
-    const settings = readJsonSafe(join(agentDir, "settings.json"));
-    const defaultProvider =
-      settings && typeof settings.defaultProvider === "string" ? settings.defaultProvider : undefined;
-    const roleDoc = spec.role ? readJsonSafe(join(agentDir, "roles", `${spec.role}.json`)) : undefined;
-    const roleThinking = roleDoc && typeof roleDoc.thinking === "string" ? roleDoc.thinking : undefined;
-    const resolved = resolveSubagentCliModelAndThinking({
-      model: spec.model,
-      provider: spec.provider,
-      thinking: spec.thinking,
-      roleThinking,
-      defaultProvider,
-    });
-    if (resolved.error) return { ok: false, error: resolved.error };
-    return { ok: true, model: resolved, routeDecision: undefined };
-  }
-
-  function launchOneShotWorker(agentId, spec, baseCwd, packedInstruction, sessionFile, options = {}) {
+  // Unified RPC worker launcher for BOTH exit-on-idle (persistent=false) and keep-alive (persistent=true) workers.
+  function launchWorker(agentId, spec, baseCwd, packedInstruction, sessionFile, options = {}) {
     const instDir = join(fleetHome, "mcp-instructions");
     mkdirSync(instDir, { recursive: true });
     const instFile = join(instDir, `${agentId}-${Date.now().toString(36)}-${randomBytes(2).toString("hex")}.md`);
@@ -1455,15 +899,18 @@ function createMcpDispatcher(options = {}) {
     }
 
     const child = spawnChildFn(cliArgs, { cwd: baseCwd, env: childEnv });
+    if (child.stdin) {
+      child.stdin.on("error", () => { /* child exited before stdin write */ });
+    }
 
     let resolveTurn;
-    const turnCompletion = new Promise((res) => {
-      resolveTurn = res;
-    });
+    const makeTurnPromise = () => new Promise((res) => { resolveTurn = res; });
+    const pendingAck = new Map();
+    let rpcReqSeq = 0;
 
     const rec = {
       id: agentId,
-      persistent: false,
+      persistent: Boolean(spec.persistent),
       runId: undefined,
       status: "running",
       role: spec.role,
@@ -1504,9 +951,53 @@ function createMcpDispatcher(options = {}) {
       recentEvents: [],
       child,
       instFile,
-      completion: turnCompletion,
-      resolveDone: resolveTurn,
-      rpc: null,
+      completion: makeTurnPromise(),
+      resolveDone: (v) => resolveTurn(v),
+      rpc: {
+        writeLine(obj) {
+          if (!child.stdin || child.stdin.destroyed || child.exitCode !== null) return false;
+          try {
+            child.stdin.write(`${JSON.stringify(obj)}\n`, "utf8");
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        sendCommand(obj, timeoutMs = RPC_ACK_TIMEOUT_MS) {
+          const reqId = obj.id || `rpc-${++rpcReqSeq}`;
+          const payload = { ...obj, id: reqId };
+          return new Promise((resolveAck) => {
+            const timer = setTimeout(() => {
+              pendingAck.delete(reqId);
+              resolveAck({ success: false, error: `RPC command "${payload.type}" timed out after ${timeoutMs}ms` });
+            }, timeoutMs);
+            pendingAck.set(reqId, (resp) => {
+              clearTimeout(timer);
+              resolveAck(resp);
+            });
+            if (!rec.rpc.writeLine(payload)) {
+              clearTimeout(timer);
+              pendingAck.delete(reqId);
+              resolveAck({ success: false, error: "Worker stdin is not writable" });
+            }
+          });
+        },
+        beginTurn() {
+          rec.status = "running";
+          rec.endedAt = undefined;
+          rec.lastActivityAt = Date.now();
+          rec.completion = makeTurnPromise();
+          rec.resolveDone = (v) => resolveTurn(v);
+        },
+        closeGracefully() {
+          if (child.exitCode !== null) return;
+          rec.rpc.writeLine({ type: "close" });
+          try { child.stdin?.end(); } catch { /* ignore */ }
+          setTimeout(() => {
+            if (child.exitCode === null) void killProcessTreeAsync(child);
+          }, 5_000).unref?.();
+        },
+      },
     };
 
     const pushEvent = (ev) => {
@@ -1525,6 +1016,30 @@ function createMcpDispatcher(options = {}) {
         return;
       }
       if (!ev || typeof ev !== "object") return;
+      if (ev.type === "rpc_response" && ev.response && typeof ev.response === "object") {
+        const cb = typeof ev.response.id === "string" ? pendingAck.get(ev.response.id) : undefined;
+        if (cb) {
+          pendingAck.delete(ev.response.id);
+          cb(ev.response);
+        }
+        return;
+      }
+      if (ev.type === "agent_settled") {
+        rec.lastActivityAt = Date.now();
+        if (typeof ev.turns === "number") rec.turns = ev.turns;
+        if (typeof ev.tool_calls === "number") rec.toolCalls = ev.tool_calls;
+        if (typeof ev.cost_usd === "number") rec.costUsd = ev.cost_usd;
+        if (typeof ev.result === "string" && ev.result) rec.result = ev.result;
+        if (typeof ev.session_file === "string") rec.sessionFile = ev.session_file;
+        pushEvent({ type: "agent_settled", aborted: Boolean(ev.aborted), ts: Date.now() });
+        if (rec.persistent && rec.status === "running") {
+          rec.status = "idle";
+          rec.endedAt = Date.now();
+          postWorkerSettlementToBoard(rec);
+          rec.resolveDone(rec);
+        }
+        return;
+      }
       if (ev.type === "start") {
         rec.lastActivityAt = Date.now();
         rec.runId = ev.run_id || rec.runId;
@@ -1597,8 +1112,14 @@ function createMcpDispatcher(options = {}) {
       });
     }
 
+    let finalized = false;
     const finalize = (code, errMsg) => {
-      if (rec.endedAt !== undefined) return;
+      if (finalized) return;
+      finalized = true;
+      for (const [reqId, cb] of pendingAck.entries()) {
+        pendingAck.delete(reqId);
+        cb({ success: false, error: errMsg || `worker exited with code ${code ?? "null"}` });
+      }
       if (stdoutBuf.trim()) handleEventLine(stdoutBuf);
       stdoutBuf = "";
       rec.endedAt = Date.now();
@@ -1607,7 +1128,7 @@ function createMcpDispatcher(options = {}) {
       } catch {
         /* best-effort cleanup */
       }
-      if (rec.status === "running") {
+      if (rec.status === "running" || rec.status === "idle") {
         if (errMsg) {
           rec.status = "error";
           rec.error = errMsg;
@@ -1631,380 +1152,6 @@ function createMcpDispatcher(options = {}) {
       upsertSwarmPlan(spec.boardId, { agentId, taskTitle: rec.taskTitle, thread: rec.thread });
     }
     return rec;
-  }
-
-  function launchPersistentRpcWorker(agentId, spec, baseCwd, packedInstruction, sessionFile) {
-    const guardianPath = join(agentDir, "extensions", "guardian.ts");
-    if (!existsSync(guardianPath)) {
-      return { ok: false, error: `guardian extension not found at ${guardianPath}` };
-    }
-    const modelRes = resolveModelForRpc(spec, baseCwd);
-    if (!modelRes.ok) return modelRes;
-
-    const runId = `rpc-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-    const runDir = join(fleetHome, "runs", runId);
-    const agentDirOut = join(runDir, "agents", agentId);
-    mkdirSync(agentDirOut, { recursive: true });
-
-    const boardExtPath = join(agentDir, "extensions", "board.ts");
-    const boardPath = spec.boardId && existsSync(boardExtPath) ? boardExtPath : undefined;
-    const rpcArgv = buildRpcWorkerArgv({
-      guardianPath,
-      boardPath,
-      sessionFile,
-      provider: modelRes.model.provider,
-      model: modelRes.model.model,
-      thinking: modelRes.model.thinking,
-    });
-
-    const {
-      PI_GUARDIAN_LOADED: _d1,
-      PI_GUARDIAN_NO_COMMIT: _d2,
-      PI_GUARDIAN_MAX_TURNS: _d3,
-      PI_GUARDIAN_ALLOW_WRITE: _d4,
-      PI_GUARDIAN_DENY_COMMANDS: _d5,
-      PI_WRAPPER_HOPS: _d6,
-      ...inheritedEnv
-    } = process.env;
-    void _d1; void _d2; void _d3; void _d4; void _d5; void _d6;
-
-    const childEnv = {
-      ...inheritedEnv,
-      PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
-      PI_GUARDIAN_RUN_ID: runId,
-      PI_GUARDIAN_AGENT_ID: agentId,
-      PI_GUARDIAN_RUN_DIR: runDir,
-      PI_GUARDIAN_AGENT_DIR: agentDirOut,
-      ...(spec.role ? { PI_GUARDIAN_ROLE: spec.role } : {}),
-      ...(spec.noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
-      ...(spec.maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(spec.maxTurns) } : {}),
-      ...(spec.allowWrite.length > 0 ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(spec.allowWrite) } : {}),
-      ...(spec.denyCommands.length > 0 ? { PI_GUARDIAN_DENY_COMMANDS: JSON.stringify(spec.denyCommands) } : {}),
-      PI_FLEET_RUN_ID: runId,
-      PI_FLEET_AGENT_ID: agentId,
-      PI_FLEET_STATE_DIR: runDir,
-      PI_FLEET_AGENT_DIR: agentDirOut,
-    };
-    let boardStartOffset = 0;
-    if (spec.boardId) {
-      const boardFile = getBoardFilePath(fleetHome, spec.boardId);
-      mkdirSync(dirname(boardFile), { recursive: true });
-      ensureSwarmRecord(spec.boardId, baseCwd);
-      boardStartOffset = postWorkerBriefToBoard(spec.boardId, agentId, spec);
-      childEnv.PI_BOARD_FILE = boardFile;
-      childEnv.PI_BOARD_AGENT_ID = agentId;
-      childEnv.PI_BOARD_START_OFFSET = String(boardStartOffset);
-    } else {
-      delete childEnv.PI_BOARD_FILE;
-      delete childEnv.PI_BOARD_AGENT_ID;
-      delete childEnv.PI_BOARD_START_OFFSET;
-    }
-
-    const child = spawnRpcChildFn(rpcArgv, { cwd: baseCwd, env: childEnv });
-    const resolvedModelTag = [
-      modelRes.model.provider ? `${modelRes.model.provider}/${modelRes.model.model}` : modelRes.model.model,
-      modelRes.model.thinking ? `:${modelRes.model.thinking}` : "",
-    ].join("");
-
-    let resolveTurn;
-    const makeTurnPromise = () => new Promise((res) => { resolveTurn = res; });
-
-    const pendingAck = new Map();
-    let rpcReqSeq = 0;
-    let watchdogTimer;
-    let runawayTriggered = false;
-
-    const rec = {
-      id: agentId,
-      persistent: true,
-      runId,
-      status: "running",
-      role: spec.role,
-      taskTitle: extractTaskTitle(spec.instruction, agentId),
-      thread: spec.thread || spec.role || "General",
-      requestedModel: spec.model,
-      resolvedModel: resolvedModelTag,
-      provider: modelRes.model.provider,
-      thinking: modelRes.model.thinking,
-      cwd: baseCwd,
-      worktreeRoot: undefined,
-      parentRef: undefined,
-      retainWorktree: false,
-      noCommit: spec.noCommit,
-      allowWrite: spec.allowWrite || [],
-      denyCommands: spec.denyCommands || [],
-      boardId: spec.boardId,
-      boardStartOffset,
-      sessionFile,
-      worktree: undefined,
-      branch: undefined,
-      eventsPath: join(agentDirOut, "events.jsonl"),
-      startedAt: Date.now(),
-      lastActivityAt: Date.now(),
-      endedAt: undefined,
-      turns: 0,
-      toolCalls: 0,
-      streamChars: 0,
-      partialResult: false,
-      partialStreamText: "",
-      costUsd: 0,
-      errorStreak: 0,
-      lastTool: undefined,
-      verifyOk: undefined,
-      routeDecision: modelRes.routeDecision,
-      result: "",
-      error: undefined,
-      stderrTail: "",
-      recentEvents: [],
-      child,
-      instFile: undefined,
-      completion: makeTurnPromise(),
-      resolveDone: (v) => resolveTurn(v),
-      rpc: {
-        writeLine(obj) {
-          if (!child.stdin || child.stdin.destroyed || child.exitCode !== null) return false;
-          try {
-            child.stdin.write(`${JSON.stringify(obj)}\n`);
-            return true;
-          } catch {
-            return false;
-          }
-        },
-        sendCommand(obj, timeoutMs = RPC_ACK_TIMEOUT_MS) {
-          const reqId = obj.id || `rpc-${++rpcReqSeq}`;
-          const payload = { ...obj, id: reqId };
-          return new Promise((resolveAck) => {
-            const timer = setTimeout(() => {
-              pendingAck.delete(reqId);
-              resolveAck({ success: false, error: `RPC command "${payload.type}" timed out after ${timeoutMs}ms` });
-            }, timeoutMs);
-            pendingAck.set(reqId, (resp) => {
-              clearTimeout(timer);
-              resolveAck(resp);
-            });
-            if (!rec.rpc.writeLine(payload)) {
-              clearTimeout(timer);
-              pendingAck.delete(reqId);
-              resolveAck({ success: false, error: "RPC worker stdin is closed" });
-            }
-          });
-        },
-        armWatchdog(timeoutMs) {
-          if (watchdogTimer) clearTimeout(watchdogTimer);
-          if (!timeoutMs) return;
-          watchdogTimer = setTimeout(() => {
-            if (rec.status !== "running") return;
-            rec.error = `RPC worker turn exceeded ${timeoutMs}ms watchdog timeout`;
-            rec.rpc.writeLine({ id: `wd-${++rpcReqSeq}`, type: "abort" });
-            setTimeout(() => {
-              if (rec.status === "running") {
-                rec.status = "timeout";
-                void killProcessTreeAsync(child);
-              }
-            }, 5_000).unref?.();
-          }, timeoutMs);
-          watchdogTimer.unref?.();
-        },
-        beginTurn() {
-          runawayTriggered = false;
-          rec.status = "running";
-          rec.endedAt = undefined;
-          rec.completion = makeTurnPromise();
-          rec.resolveDone = (v) => resolveTurn(v);
-          rec.rpc.armWatchdog(spec.timeoutMs);
-        },
-        closeGracefully() {
-          if (watchdogTimer) clearTimeout(watchdogTimer);
-          if (child.exitCode !== null) return;
-          try {
-            child.stdin?.end();
-          } catch {
-            /* ignore */
-          }
-          setTimeout(() => {
-            if (child.exitCode === null) void killProcessTreeAsync(child);
-          }, 5_000).unref?.();
-        },
-      },
-    };
-
-    const pushEvent = (ev) => {
-      rec.recentEvents.push(ev);
-      if (rec.recentEvents.length > MAX_EVENT_RING) rec.recentEvents.shift();
-    };
-
-    const hasLimits =
-      spec.budgetUsd !== undefined || spec.maxTurns !== undefined || spec.maxErrorStreak !== undefined;
-    const checkRpcRunaway = () => {
-      if (!hasLimits || runawayTriggered || rec.status !== "running") return;
-      const verdict = evaluateLiveRunawayLimit(
-        { costUsd: rec.costUsd, turns: rec.turns, errorStreak: rec.errorStreak },
-        { budgetUsd: spec.budgetUsd, maxTurns: spec.maxTurns, maxErrorStreak: spec.maxErrorStreak },
-      );
-      if (verdict.stop) {
-        runawayTriggered = true;
-        rec.error = verdict.reason;
-        rec.rpc.writeLine({ id: `lim-${++rpcReqSeq}`, type: "abort" });
-      }
-    };
-
-    const handleRpcLine = (line) => {
-      if (!line.trim()) return;
-      try {
-        appendFileSync(rec.eventsPath, `${line}\n`, "utf8");
-      } catch {
-        /* best-effort event persistence */
-      }
-      let ev;
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (!ev || typeof ev !== "object") return;
-
-      // 1. Auto-cancel unexpected interactive extension_ui_request dialogs so worker never deadlocks.
-      if (ev.type === "extension_ui_request") {
-        const method = ev.method;
-        if (method === "select" || method === "confirm" || method === "input" || method === "editor") {
-          rec.rpc.writeLine({ type: "extension_ui_response", id: ev.id, cancelled: true });
-        }
-        return;
-      }
-
-      // 2. Command response correlation.
-      if (ev.type === "response") {
-        const cb = typeof ev.id === "string" ? pendingAck.get(ev.id) : undefined;
-        if (cb) {
-          pendingAck.delete(ev.id);
-          cb(ev);
-        }
-        return;
-      }
-
-      // 3. Session streaming events.
-      if (ev.type === "message_update" && ev.assistantMessageEvent && typeof ev.assistantMessageEvent === "object") {
-        const ae = ev.assistantMessageEvent;
-        if (typeof ae.delta === "string" && ae.delta.length > 0) {
-          rec.lastActivityAt = Date.now();
-          rec.streamChars += ae.delta.length;
-          if (ae.type === "text_delta" && rec.partialStreamText.length < MAX_RESULT_CHARS) {
-            rec.partialStreamText += ae.delta;
-          }
-        }
-      } else if (ev.type === "tool_execution_start") {
-        rec.lastActivityAt = Date.now();
-        rec.toolCalls += 1;
-        rec.lastTool = typeof ev.toolName === "string" ? ev.toolName : "tool";
-      } else if (ev.type === "tool_execution_end") {
-        rec.lastActivityAt = Date.now();
-        rec.errorStreak = ev.isError ? rec.errorStreak + 1 : 0;
-        checkRpcRunaway();
-      } else if (ev.type === "message_end" && ev.message && ev.message.role === "assistant") {
-        rec.lastActivityAt = Date.now();
-        rec.turns += 1;
-        const totalCost = ev.message.usage && ev.message.usage.cost && ev.message.usage.cost.total;
-        if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
-          rec.costUsd += totalCost;
-        }
-        if (typeof ev.message.errorMessage === "string" && ev.message.errorMessage) {
-          rec.error = ev.message.errorMessage;
-        }
-        if (Array.isArray(ev.message.content)) {
-          const texts = [];
-          for (const block of ev.message.content) {
-            if (block && block.type === "text" && typeof block.text === "string") texts.push(block.text);
-          }
-          if (texts.length > 0) {
-            rec.result = texts.join("\n");
-            rec.partialStreamText = "";
-            rec.partialResult = false;
-          }
-        }
-        checkRpcRunaway();
-      } else if (ev.type === "agent_settled") {
-        if (watchdogTimer) clearTimeout(watchdogTimer);
-        if (!rec.result && rec.partialStreamText) {
-          rec.result = rec.partialStreamText;
-          rec.partialResult = true;
-        }
-        pushEvent({ type: "agent_settled", aborted: Boolean(ev.aborted), ts: Date.now() });
-        if (rec.status === "running") {
-          rec.status = "idle";
-          rec.endedAt = Date.now();
-          postWorkerSettlementToBoard(rec);
-          rec.resolveDone(rec);
-        }
-      }
-    };
-
-    // Strict LF-only JSONL reader on stdout (never Node readline, continuously drained).
-    let rawBuf = Buffer.alloc(0);
-    if (child.stdout) {
-      child.stdout.on("data", (chunk) => {
-        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
-        if (rawBuf.length + bufChunk.length > MAX_STDOUT_BUFFER_BYTES) {
-          rawBuf = Buffer.alloc(0);
-          return;
-        }
-        rawBuf = rawBuf.length > 0 ? Buffer.concat([rawBuf, bufChunk]) : bufChunk;
-        let nl = rawBuf.indexOf(0x0a);
-        while (nl !== -1) {
-          const end = nl > 0 && rawBuf[nl - 1] === 0x0d ? nl - 1 : nl;
-          const line = rawBuf.subarray(0, end).toString("utf8");
-          rawBuf = rawBuf.subarray(nl + 1);
-          handleRpcLine(line);
-          nl = rawBuf.indexOf(0x0a);
-        }
-      });
-    }
-
-    if (child.stderr) {
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk) => {
-        rec.stderrTail = (rec.stderrTail + chunk).slice(-4096);
-      });
-    }
-
-    const finalizeRpcExit = (code, errMsg) => {
-      if (watchdogTimer) clearTimeout(watchdogTimer);
-      for (const [reqId, cb] of pendingAck.entries()) {
-        pendingAck.delete(reqId);
-        cb({ success: false, error: errMsg || `RPC worker exited with code ${code ?? "null"}` });
-      }
-      if (rawBuf.length > 0) {
-        handleRpcLine(rawBuf.toString("utf8"));
-        rawBuf = Buffer.alloc(0);
-      }
-      rec.endedAt = Date.now();
-      if (rec.status === "running" || rec.status === "idle") {
-        if (errMsg) {
-          rec.status = "error";
-          rec.error = errMsg;
-        } else if (code === 0) {
-          rec.status = "done";
-        } else {
-          rec.status = "error";
-          rec.error = rec.stderrTail.trim() || `RPC worker exited with code ${code ?? "null"}`;
-        }
-      }
-      if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
-      rec.resolveDone(rec);
-    };
-
-    child.once("error", (err) => finalizeRpcExit(1, `failed to spawn RPC worker: ${err.message}`));
-    child.once("close", (code) => finalizeRpcExit(code, undefined));
-
-    // Send initial prompt immediately over stdin.
-    rec.rpc.armWatchdog(spec.timeoutMs);
-    rec.rpc.writeLine({ id: `init-${++rpcReqSeq}`, type: "prompt", message: packedInstruction });
-
-    agents.set(agentId, rec);
-    if (spec.boardId) {
-      upsertSwarmMember(spec.boardId, rec);
-      upsertSwarmPlan(spec.boardId, { agentId, taskTitle: rec.taskTitle, thread: rec.thread });
-    }
-    return { ok: true, rec };
   }
 
   function handlePiSpawn(rawArgs) {
@@ -2052,33 +1199,13 @@ function createMcpDispatcher(options = {}) {
       sessionFile = join(sessDir, `${agentId}-${Date.now().toString(36)}.jsonl`);
     }
 
-    if (spec.persistent) {
-      const launched = launchPersistentRpcWorker(agentId, spec, baseCwd, packed.instruction, sessionFile);
-      if (!launched.ok) return { isError: true, data: { error: launched.error } };
-      return {
-        isError: false,
-        data: {
-          agent_id: agentId,
-          mode: "rpc",
-          status: "running",
-          role: spec.role,
-          model: launched.rec.resolvedModel,
-          cwd: baseCwd,
-          board_id: spec.boardId,
-          session_file: sessionFile,
-          context_files_attached: packed.attachedFiles,
-          active_agents: countActiveAgents(),
-          max_concurrent_agents: MAX_CONCURRENT_AGENTS,
-        },
-      };
-    }
-
-    launchOneShotWorker(agentId, spec, baseCwd, packed.instruction, sessionFile);
+    launchWorker(agentId, spec, baseCwd, packed.instruction, sessionFile);
     return {
       isError: false,
       data: {
         agent_id: agentId,
-        mode: "oneshot",
+        mode: "rpc",
+        persistent: Boolean(spec.persistent),
         status: "running",
         role: spec.role,
         model: spec.model,
@@ -2150,7 +1277,7 @@ function createMcpDispatcher(options = {}) {
       budgetUsd,
     };
 
-    launchOneShotWorker(agentId, resumedSpec, prev.cwd, packed.instruction, prev.sessionFile);
+    launchWorker(agentId, resumedSpec, prev.cwd, packed.instruction, prev.sessionFile);
     return {
       isError: false,
       data: {
@@ -2170,36 +1297,61 @@ function createMcpDispatcher(options = {}) {
     const { agentId, message, behavior } = checked.spec;
 
     const rec = agents.get(agentId);
-    if (!rec) return { isError: true, data: { error: `Unknown agent_id "${agentId}"` } };
-    if (!rec.persistent || !rec.rpc) {
+    // Live running or idle worker: deliver directly over unified RPC stdin!
+    if (rec && (rec.status === "running" || rec.status === "idle") && rec.rpc) {
+      const isStreaming = rec.status === "running";
+      const cmd = buildRpcSendCommand(behavior, message, `send-${Date.now().toString(36)}`, isStreaming);
+      if (!isStreaming) rec.rpc.beginTurn();
+      const resp = await rec.rpc.sendCommand(cmd);
+      if (!resp || !resp.success) {
+        return {
+          isError: true,
+          data: { agent_id: agentId, error: (resp && resp.error) || "RPC command failed" },
+        };
+      }
       return {
-        isError: true,
-        data: { error: `Agent "${agentId}" is not a persistent (--mode rpc) worker. Use pi_board_post (for live turn_end steering) or pi_resume (after exit).` },
+        isError: false,
+        data: {
+          agent_id: agentId,
+          status: rec.status,
+          command: cmd.type,
+          disposition: resp.data && resp.data.disposition ? resp.data.disposition : undefined,
+        },
       };
-    }
-    if (rec.status !== "running" && rec.status !== "idle") {
-      return { isError: true, data: { error: `RPC worker "${agentId}" is in terminal status "${rec.status}" and cannot accept input.` } };
     }
 
-    const isStreaming = rec.status === "running";
-    const cmd = buildRpcSendCommand(behavior, message, `send-${Date.now().toString(36)}`, isStreaming);
-    if (!isStreaming) {
-      rec.rpc.beginTurn();
+    // Dormant / settled worker (0 MiB idle RAM): seamlessly revive via cached --session!
+    const activeBoards = listDiskBoards(fleetHome);
+    let cand = rec
+      ? { agentId: rec.id, status: rec.status, persistent: Boolean(rec.persistent), sessionFile: rec.sessionFile, liveRec: rec }
+      : null;
+    let boardId = (rec && rec.boardId) || "";
+    if (!cand) {
+      for (const b of activeBoards) {
+        const found = collectWakeCandidates(b.board_id).find((c) => c.agentId.toLowerCase() === agentId.toLowerCase());
+        if (found) {
+          cand = found;
+          boardId = b.board_id;
+          break;
+        }
+      }
     }
-    const resp = await rec.rpc.sendCommand(cmd);
-    if (!resp || !resp.success) {
-      return {
-        isError: true,
-        data: { agent_id: agentId, error: (resp && resp.error) || "RPC command failed" },
-      };
+    if (!cand) return { isError: true, data: { error: `Unknown agent_id "${agentId}"` } };
+    if (!cand.sessionFile) {
+      return { isError: true, data: { error: `Agent "${agentId}" is in status "${cand.status}" with no persisted session to resume.` } };
     }
+    if (countActiveAgents() >= MAX_CONCURRENT_AGENTS) {
+      return { isError: true, data: { error: `Concurrency limit reached (${MAX_CONCURRENT_AGENTS}/${MAX_CONCURRENT_AGENTS} active agents).` } };
+    }
+    const woken = wakeDormantMemberFromBoard(boardId || deriveSwarmSlug(process.cwd(), ""), cand, message);
+    if (!woken.ok) return { isError: true, data: { error: woken.error } };
     return {
       isError: false,
       data: {
-        agent_id: agentId,
-        status: rec.status,
-        command: cmd.type,
-        disposition: resp.data && resp.data.disposition ? resp.data.disposition : undefined,
+        agent_id: cand.agentId,
+        status: "running",
+        command: "session_resume",
+        resumed: true,
       },
     };
   }
@@ -2209,7 +1361,7 @@ function createMcpDispatcher(options = {}) {
     if (rawId === "all") {
       const closed = [];
       for (const rec of agents.values()) {
-        if (rec.persistent && rec.rpc && (rec.status === "running" || rec.status === "idle")) {
+        if (rec.rpc && (rec.status === "running" || rec.status === "idle")) {
           rec.rpc.closeGracefully();
           closed.push(rec.id);
         }
@@ -2220,8 +1372,8 @@ function createMcpDispatcher(options = {}) {
     if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
     const rec = agents.get(idCheck.value);
     if (!rec) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
-    if (!rec.persistent || !rec.rpc) {
-      return { isError: true, data: { error: `Agent "${idCheck.value}" is not a persistent RPC worker; use pi_abort instead.` } };
+    if (!rec.rpc || (rec.status !== "running" && rec.status !== "idle")) {
+      return { isError: false, data: { agent_id: rec.id, status: rec.status } };
     }
     rec.rpc.closeGracefully();
     return { isError: false, data: { agent_id: rec.id, status: "closing" } };
@@ -2542,7 +1694,7 @@ function createMcpDispatcher(options = {}) {
       budgetUsd: undefined,
     };
     // postBrief: false so the waking post itself stays the single board message (no duplicate brief noise).
-    launchOneShotWorker(cand.agentId, resumedSpec, cwd, resumedSpec.instruction, sessionFile, { postBrief: false });
+    launchWorker(cand.agentId, resumedSpec, cwd, resumedSpec.instruction, sessionFile, { postBrief: false });
     return { ok: true, agentId: cand.agentId, mode: "resume" };
   }
 
@@ -2774,16 +1926,10 @@ function createMcpDispatcher(options = {}) {
       planChanged = true;
     }
     if (planChanged) {
-      try {
-        const targetBoardId = (rawArgs && typeof rawArgs.board_id === "string" && rawArgs.board_id.trim())
-          || (listDiskBoards(fleetHome)[0] && listDiskBoards(fleetHome)[0].board_id)
-          || "default";
-        upsertSwarmPlan(targetBoardId, { title: swarmMeta.title, goal: swarmMeta.goal });
-        mkdirSync(fleetHome, { recursive: true });
-        writeFileSync(planFilePath, JSON.stringify({ title: swarmMeta.title, goal: swarmMeta.goal, updated_at: new Date().toISOString() }, null, 2), "utf8");
-      } catch {
-        /* non-fatal */
-      }
+      const targetBoardId = (rawArgs && typeof rawArgs.board_id === "string" && rawArgs.board_id.trim())
+        || (listDiskBoards(fleetHome)[0] && listDiskBoards(fleetHome)[0].board_id)
+        || "default";
+      upsertSwarmPlan(targetBoardId, { title: swarmMeta.title, goal: swarmMeta.goal });
     }
     const snap = buildUiSnapshot(true);
     const focusBoard = rawArgs && typeof rawArgs.board_id === "string" ? rawArgs.board_id.trim() : undefined;

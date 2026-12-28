@@ -552,10 +552,31 @@ assert.equal(p.parseSubagentCliArgs(["run", "--deny-cmd"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--deny-cmd", "  ", "hi"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--session"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["run", "--session", "  ", "hi"]).action, "error");
-const parsedNew = p.parseSubagentCliArgs(["run", "--deny-cmd", "cargo", "--session", "/tmp/s.jsonl", "hi"]);
+const parsedNew = p.parseSubagentCliArgs(["run", "--rpc", "--persistent", "--deny-cmd", "cargo", "--session", "/tmp/s.jsonl", "hi"]);
 assert.equal(parsedNew.action, "run");
+assert.equal(parsedNew.opts.rpc, true);
+assert.equal(parsedNew.opts.persistent, true);
 assert.deepEqual(parsedNew.opts.denyCommands, ["cargo"]);
 assert.equal(parsedNew.opts.sessionFile, "/tmp/s.jsonl");
+assert.deepEqual(
+	p.buildCliSubagentChildArgv({
+		rpc: true,
+		guardianPath: "/ext/guardian.ts",
+		extraExtensions: [],
+		sessionFile: "/tmp/s.jsonl",
+		model: "gpt-6.2-sol",
+		instruction: "do work",
+	}),
+	[
+		"--mode", "rpc",
+		"--session", "/tmp/s.jsonl",
+		"--no-context-files",
+		"--no-extensions",
+		"--extension", "/ext/guardian.ts",
+		"--no-mcp",
+		"--model", "gpt-6.2-sol",
+	],
+);
 assert.equal(p.shouldPassInstructionViaStdin("short"), false);
 assert.equal(p.shouldPassInstructionViaStdin("x".repeat(p.MAX_ARGV_INSTRUCTION_BYTES + 1)), true);
 assert.deepEqual(

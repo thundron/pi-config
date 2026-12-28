@@ -1,0 +1,561 @@
+"use strict";
+
+// Shared fleet disk store for pi-mcp.cjs, pi-watch.cjs, and pi-subagent.cjs.
+// Single source of truth for PID liveness, bounded file/event reads (including
+// transparent .zst decompression), disk run scanning, board listing, and
+// per-workspace swarm state (~/.pi/fleet/swarms/<slug>/{swarm,members,plan}.json).
+
+const {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} = require("node:fs");
+const { homedir } = require("node:os");
+const { join } = require("node:path");
+const zlib = require("node:zlib");
+const {
+  extractTaskTitle,
+  parseWorkerEventRecord,
+} = require("./pi-mcp-policy.cjs");
+
+const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
+
+function getAgentDir() {
+  return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+}
+
+function getFleetHome(override) {
+  return override || process.env.PI_FLEET_HOME || join(homedir(), ".pi", "fleet");
+}
+
+function readJsonSafe(filePath) {
+  if (!filePath || !existsSync(filePath)) return undefined;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function readPidFile(filePath) {
+  if (!filePath || !existsSync(filePath)) return 0;
+  try {
+    const n = Number(readFileSync(filePath, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readHeadFileBounded(filePath, maxBytes) {
+  if (!filePath || !existsSync(filePath)) return "";
+  try {
+    const size = statSync(filePath).size;
+    if (size === 0) return "";
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(filePath, "r");
+    try {
+      let total = 0;
+      while (total < len) {
+        const n = readSync(fd, buf, total, len - total, total);
+        if (n <= 0) break;
+        total += n;
+      }
+      return buf.subarray(0, total).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function readTailFileBounded(filePath, maxBytes) {
+  if (!filePath || !existsSync(filePath)) return "";
+  try {
+    const size = statSync(filePath).size;
+    if (size === 0) return "";
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(filePath, "r");
+    try {
+      let total = 0;
+      while (total < len) {
+        const n = readSync(fd, buf, total, len - total, start + total);
+        if (n <= 0) break;
+        total += n;
+      }
+      return buf.subarray(0, total).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function parseEventsBufferView(view, readStart, droppedHead) {
+  let sliceStart = 0;
+  if (droppedHead) {
+    const firstNl = view.indexOf(0x0a);
+    if (firstNl === -1) return { items: [], nextOffset: readStart + view.length, streamChars: 0, streamTail: "" };
+    sliceStart = firstNl + 1;
+  }
+  const lastNl = view.lastIndexOf(0x0a);
+  if (lastNl < sliceStart) return { items: [], nextOffset: readStart + sliceStart, streamChars: 0, streamTail: "" };
+
+  const items = [];
+  let streamChars = 0;
+  let streamTail = "";
+  let pos = sliceStart;
+  while (pos <= lastNl) {
+    const nl = view.indexOf(0x0a, pos);
+    const lineEnd = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
+    const line = view.subarray(pos, lineEnd).toString("utf8");
+    const offset = readStart + pos;
+    pos = nl + 1;
+    const parsed = parseWorkerEventRecord(line);
+    if (parsed) {
+      items.push({ ...parsed, offset });
+      if (parsed.kind === "assistant") streamTail = "";
+    } else if (line.includes('"message_update"') && line.includes('"delta"')) {
+      try {
+        const ev = JSON.parse(line);
+        const ae = ev && ev.assistantMessageEvent;
+        if (ae && typeof ae.delta === "string" && ae.delta.length > 0) {
+          streamChars += ae.delta.length;
+          if (ae.type === "text_delta") {
+            streamTail = (streamTail + ae.delta).slice(-8192);
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { items, nextOffset: readStart + lastNl + 1, streamChars, streamTail };
+}
+
+function readWorkerEventsRange(eventsPath, sinceOffset) {
+  const requested = Number.isInteger(sinceOffset) && sinceOffset >= 0 ? sinceOffset : 0;
+  if (!eventsPath) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+
+  // Transparently read zstd-compressed settled logs (`events.jsonl.zst`)
+  if (!existsSync(eventsPath)) {
+    const zstPath = `${eventsPath}.zst`;
+    if (typeof zlib.zstdDecompressSync === "function" && existsSync(zstPath)) {
+      try {
+        const raw = zlib.zstdDecompressSync(readFileSync(zstPath));
+        if (raw.length <= requested) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+        const unread = raw.length - requested;
+        const readStart = unread > MAX_EVENTS_WINDOW_BYTES ? raw.length - MAX_EVENTS_WINDOW_BYTES : requested;
+        const droppedHead = readStart > requested;
+        return parseEventsBufferView(raw.subarray(readStart), readStart, droppedHead);
+      } catch {
+        return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+      }
+    }
+    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+  }
+
+  let size = 0;
+  try {
+    size = statSync(eventsPath).size;
+  } catch {
+    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+  }
+  if (size <= requested) return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+
+  const unread = size - requested;
+  let readStart = requested;
+  let droppedHead = false;
+  if (unread > MAX_EVENTS_WINDOW_BYTES) {
+    readStart = size - MAX_EVENTS_WINDOW_BYTES;
+    droppedHead = true;
+  }
+  const toRead = size - readStart;
+  const buf = Buffer.allocUnsafe(toRead);
+  let fd;
+  try {
+    fd = openSync(eventsPath, "r");
+    let total = 0;
+    while (total < toRead) {
+      const n = readSync(fd, buf, total, toRead - total, readStart + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return parseEventsBufferView(buf.subarray(0, total), readStart, droppedHead);
+  } catch {
+    return { items: [], nextOffset: requested, streamChars: 0, streamTail: "" };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function peekRunningEventsTail(eventsPath) {
+  const tail = readTailFileBounded(eventsPath, 8192);
+  if (!tail) return { lastTool: undefined, streaming: false };
+  const lines = tail.split(/\r?\n/);
+  let lastTool;
+  let streaming = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i].trim();
+    if (!raw || !raw.startsWith("{")) continue;
+    let ev;
+    try { ev = JSON.parse(raw); } catch { continue; }
+    if (!ev || typeof ev !== "object") continue;
+    if (ev.type === "message_update" && !lastTool) {
+      streaming = true;
+    } else if (ev.type === "tool_execution_start" && typeof ev.toolName === "string") {
+      const a = ev.args && typeof ev.args === "object" ? ev.args : null;
+      const hint = a && typeof a.path === "string"
+        ? a.path.split(/[\\/]/).pop()
+        : (a && typeof a.command === "string" ? a.command.trim().slice(0, 24) : "");
+      lastTool = hint ? `${ev.toolName}: ${hint}` : ev.toolName;
+      break;
+    } else if (ev.type === "tool_execution_end" && typeof ev.toolName === "string" && !lastTool) {
+      lastTool = ev.toolName;
+    }
+  }
+  return { lastTool, streaming };
+}
+
+function listDiskRuns(fleetHome, maxRuns = 24) {
+  const runsDir = join(fleetHome, "runs");
+  if (!existsSync(runsDir)) return [];
+  let runNames;
+  try {
+    runNames = readdirSync(runsDir);
+  } catch {
+    return [];
+  }
+  const withMtime = [];
+  for (const name of runNames) {
+    const full = join(runsDir, name);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) withMtime.push({ name, full, mtimeMs: st.mtimeMs });
+    } catch {
+      /* ignore */
+    }
+  }
+  withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const runs = [];
+  for (const entry of withMtime.slice(0, maxRuns)) {
+    const agentsDir = join(entry.full, "agents");
+    if (!existsSync(agentsDir)) continue;
+    let agentIds;
+    try {
+      agentIds = readdirSync(agentsDir);
+    } catch {
+      continue;
+    }
+    const agents = [];
+    for (const aid of agentIds) {
+      const aDir = join(agentsDir, aid);
+      const stateDoc = readJsonSafe(join(aDir, "state.json"));
+      const agentDoc = readJsonSafe(join(aDir, "agent.json"));
+      if (!stateDoc && !agentDoc) continue;
+      const pid = readPidFile(join(aDir, "pi.pid"));
+      const alive = (!stateDoc || stateDoc.status === "idle") && isPidAlive(pid);
+      const status = (stateDoc && stateDoc.status) || (alive ? "running" : "stopped");
+      const instHead = readHeadFileBounded(join(aDir, "instruction.md"), 4096);
+      const agentIdResolved = (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid;
+      let agentMtimeMs = entry.mtimeMs;
+      let stateMtimeMs = 0;
+      let eventsBytes = 0;
+      try { agentMtimeMs = statSync(join(aDir, "agent.json")).mtimeMs; } catch { /* ignore */ }
+      if (stateDoc) {
+        try { stateMtimeMs = statSync(join(aDir, "state.json")).mtimeMs; } catch { /* ignore */ }
+      }
+      try { eventsBytes = statSync(join(aDir, "events.jsonl")).size; } catch { /* ignore */ }
+      const livePeek = alive ? peekRunningEventsTail(join(aDir, "events.jsonl")) : { lastTool: undefined, streaming: false };
+      const rawWallMs = (stateDoc && typeof stateDoc.wall_ms === "number" && stateDoc.wall_ms > 0) ? stateDoc.wall_ms : 0;
+      const endedMs = stateDoc && status !== "idle" ? (stateMtimeMs || entry.mtimeMs) : (alive ? undefined : entry.mtimeMs);
+      const startedMs = (rawWallMs > 0 && endedMs) ? Math.max(0, endedMs - rawWallMs) : agentMtimeMs;
+      const elapsedMs = rawWallMs || (endedMs ? Math.max(0, endedMs - startedMs) : Math.max(0, Date.now() - startedMs));
+      const model = stateDoc
+        ? [stateDoc.provider ? `${stateDoc.provider}/${stateDoc.model}` : stateDoc.model, stateDoc.thinking ? `:${stateDoc.thinking}` : ""].filter(Boolean).join("")
+        : (agentDoc ? [agentDoc.provider ? `${agentDoc.provider}/${agentDoc.model}` : agentDoc.model, agentDoc.thinking ? `:${agentDoc.thinking}` : ""].filter(Boolean).join("") : "");
+      agents.push({
+        agent_id: agentIdResolved,
+        run_id: entry.name,
+        mode: (agentDoc && agentDoc.mode) || (entry.name.startsWith("rpc-") ? "rpc" : "oneshot"),
+        status,
+        role: (stateDoc && stateDoc.role) || (agentDoc && agentDoc.role),
+        model,
+        task_title: extractTaskTitle(instHead, agentIdResolved),
+        cwd: (stateDoc && stateDoc.cwd) || (agentDoc && agentDoc.cwd),
+        worktree: (stateDoc && stateDoc.worktree) || (agentDoc && agentDoc.worktree),
+        branch: (stateDoc && stateDoc.branch) || (agentDoc && agentDoc.branch),
+        allow_write: (agentDoc && agentDoc.allowWrite) || [],
+        turns: (stateDoc && stateDoc.turns) || 0,
+        tool_calls: (stateDoc && stateDoc.tool_calls) || 0,
+        stream_chars: (stateDoc && stateDoc.stream_chars) || (livePeek.streaming ? Math.max(1, Math.round(eventsBytes / 18)) : 0),
+        events_bytes: eventsBytes,
+        last_tool: livePeek.lastTool,
+        partial_result: Boolean(stateDoc && stateDoc.partial_result),
+        cost_usd: (stateDoc && stateDoc.cost_usd) || 0,
+        started_at: new Date(startedMs).toISOString(),
+        ended_at: endedMs ? new Date(endedMs).toISOString() : undefined,
+        elapsed_ms: elapsedMs,
+        updated_at: new Date(endedMs || entry.mtimeMs).toISOString(),
+        error: stateDoc && stateDoc.error,
+        events_path: join(aDir, "events.jsonl"),
+        stderr_path: join(aDir, "stderr.log"),
+        result_path: join(aDir, "result.md"),
+        instruction_path: join(aDir, "instruction.md"),
+        from_disk: true,
+      });
+    }
+    if (agents.length > 0) {
+      runs.push({
+        run_id: entry.name,
+        updated_at: new Date(entry.mtimeMs).toISOString(),
+        agents,
+      });
+    }
+  }
+  return runs;
+}
+
+function scanLatestAgentRuns(runsDir, sinceMs) {
+  const latest = new Map();
+  if (!existsSync(runsDir)) return latest;
+  let runNames;
+  try {
+    runNames = readdirSync(runsDir);
+  } catch {
+    return latest;
+  }
+  const recentRuns = [];
+  for (const name of runNames) {
+    const full = join(runsDir, name);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) recentRuns.push({ name, full, mtimeMs: st.mtimeMs });
+    } catch {
+      /* ignore */
+    }
+  }
+  recentRuns.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const run of recentRuns.slice(0, 48)) {
+    const agentsDir = join(run.full, "agents");
+    if (!existsSync(agentsDir)) continue;
+    let aids;
+    try {
+      aids = readdirSync(agentsDir);
+    } catch {
+      continue;
+    }
+    for (const aid of aids) {
+      if (latest.has(aid)) continue;
+      const aDir = join(agentsDir, aid);
+      const statePath = join(aDir, "state.json");
+      const agentPath = join(aDir, "agent.json");
+      if (!existsSync(statePath) && !existsSync(agentPath)) continue;
+      const stateDoc = readJsonSafe(statePath) || null;
+      let stateMtimeMs = 0;
+      if (stateDoc) {
+        try { stateMtimeMs = statSync(statePath).mtimeMs; } catch { /* ignore */ }
+      }
+      const pid = readPidFile(join(aDir, "pi.pid"));
+      const alive = !stateDoc && isPidAlive(pid);
+      let dirMtimeMs = run.mtimeMs;
+      try { dirMtimeMs = statSync(agentPath).mtimeMs; } catch { /* ignore */ }
+      if (stateDoc && sinceMs > 0 && stateMtimeMs < sinceMs && dirMtimeMs < sinceMs) continue;
+      latest.set(aid, {
+        agentId: aid,
+        runId: run.name,
+        agentDir: aDir,
+        stateDoc,
+        stateMtimeMs,
+        alive,
+        pid,
+      });
+    }
+  }
+  return latest;
+}
+
+function listDiskBoards(fleetHome, maxBoards = 20) {
+  const boardsDir = join(fleetHome, "boards");
+  if (!existsSync(boardsDir)) return [];
+  let names;
+  try {
+    names = readdirSync(boardsDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const full = join(boardsDir, name);
+    try {
+      const st = statSync(full);
+      if (!st.isFile()) continue;
+      out.push({
+        board_id: name.slice(0, -6),
+        bytes: st.size,
+        updated_at: new Date(st.mtimeMs).toISOString(),
+        mtime_ms: st.mtimeMs,
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+  out.sort((a, b) => b.mtime_ms - a.mtime_ms);
+  return out.slice(0, maxBoards).map(({ board_id, bytes, updated_at }) => ({ board_id, bytes, updated_at }));
+}
+
+// ── Per-workspace swarm state (~/.pi/fleet/swarms/<swarmId>/) ────────────────
+
+function getSwarmDir(fleetHome, swarmId) {
+  return join(fleetHome, "swarms", swarmId);
+}
+
+function ensureSwarmRecord(fleetHome, swarmId, cwd) {
+  if (!swarmId) return;
+  try {
+    const dir = getSwarmDir(fleetHome, swarmId);
+    mkdirSync(dir, { recursive: true });
+    const swarmPath = join(dir, "swarm.json");
+    const nowIso = new Date().toISOString();
+    const existing = readJsonSafe(swarmPath);
+    const doc = {
+      version: 1,
+      swarm_id: swarmId,
+      cwd: cwd || (existing && existing.cwd) || "",
+      created_at: (existing && existing.created_at) || nowIso,
+      updated_at: nowIso,
+    };
+    writeFileSync(swarmPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+  } catch {
+    /* best-effort persistence */
+  }
+}
+
+function readSwarmMembers(fleetHome, swarmId) {
+  if (!swarmId) return {};
+  const doc = readJsonSafe(join(getSwarmDir(fleetHome, swarmId), "members.json"));
+  return doc && typeof doc.members === "object" && doc.members !== null ? doc.members : {};
+}
+
+function upsertSwarmMember(fleetHome, swarmId, rec) {
+  if (!swarmId || !rec || !rec.id) return;
+  try {
+    const dir = getSwarmDir(fleetHome, swarmId);
+    mkdirSync(dir, { recursive: true });
+    const membersPath = join(dir, "members.json");
+    const existing = readJsonSafe(membersPath);
+    const members = existing && typeof existing.members === "object" && existing.members !== null ? { ...existing.members } : {};
+    members[rec.id] = {
+      agent_id: rec.id,
+      role: rec.role || "worker",
+      mode: rec.persistent ? "rpc" : "oneshot",
+      model: rec.resolvedModel || rec.requestedModel || "auto",
+      provider: rec.provider,
+      thinking: rec.thinking,
+      cwd: rec.cwd,
+      thread: rec.thread || rec.role || "General",
+      task_title: rec.taskTitle || rec.id,
+      status: rec.status,
+      board_id: swarmId,
+      session_file: rec.sessionFile,
+      allow_write: rec.allowWrite || [],
+      deny_commands: rec.denyCommands || [],
+      no_commit: Boolean(rec.noCommit),
+      worktree: rec.worktree,
+      worktree_root: rec.worktreeRoot,
+      parent_ref: rec.parentRef,
+      retain_worktree: Boolean(rec.retainWorktree),
+      branch: rec.branch,
+      updated_at: new Date().toISOString(),
+    };
+    writeFileSync(membersPath, `${JSON.stringify({ swarm_id: swarmId, members }, null, 2)}\n`, "utf8");
+  } catch {
+    /* best-effort persistence */
+  }
+}
+
+function readSwarmPlan(fleetHome, swarmId) {
+  if (!swarmId) return null;
+  return readJsonSafe(join(getSwarmDir(fleetHome, swarmId), "plan.json")) || null;
+}
+
+function upsertSwarmPlan(fleetHome, swarmId, patch, fallbackMeta) {
+  if (!swarmId) return;
+  try {
+    const dir = getSwarmDir(fleetHome, swarmId);
+    mkdirSync(dir, { recursive: true });
+    const pPath = join(dir, "plan.json");
+    const existing = readJsonSafe(pPath) || {};
+    const goal = {
+      title: (patch.title && patch.title.trim()) || (existing.goal && existing.goal.title) || (fallbackMeta && fallbackMeta.title) || swarmId,
+      line: (patch.goal && patch.goal.trim()) || (existing.goal && existing.goal.line) || (fallbackMeta && fallbackMeta.goal) || "",
+    };
+    const tasks = existing.tasks && typeof existing.tasks === "object" ? { ...existing.tasks } : {};
+    const threads = Array.isArray(existing.threads) ? existing.threads.map((t) => ({ ...t, tasks: Array.isArray(t.tasks) ? [...t.tasks] : [] })) : [];
+    if (patch.agentId) {
+      tasks[patch.agentId] = patch.taskTitle || tasks[patch.agentId] || patch.agentId;
+      const threadTitle = (patch.thread && String(patch.thread).trim()) || "General";
+      const threadId = threadTitle.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
+      let th = threads.find((t) => t.id === threadId || t.title === threadTitle);
+      if (!th) {
+        th = { id: threadId, title: threadTitle, tasks: [] };
+        threads.push(th);
+      }
+      if (!th.tasks.includes(patch.agentId)) th.tasks.push(patch.agentId);
+    }
+    writeFileSync(pPath, `${JSON.stringify({ goal, tasks, threads, updated_at: new Date().toISOString() }, null, 2)}\n`, "utf8");
+  } catch {
+    /* best-effort persistence */
+  }
+}
+
+module.exports = {
+  MAX_EVENTS_WINDOW_BYTES,
+  getAgentDir,
+  getFleetHome,
+  readJsonSafe,
+  isPidAlive,
+  readPidFile,
+  readHeadFileBounded,
+  readTailFileBounded,
+  parseEventsBufferView,
+  readWorkerEventsRange,
+  peekRunningEventsTail,
+  listDiskRuns,
+  scanLatestAgentRuns,
+  listDiskBoards,
+  getSwarmDir,
+  ensureSwarmRecord,
+  readSwarmMembers,
+  upsertSwarmMember,
+  readSwarmPlan,
+  upsertSwarmPlan,
+};

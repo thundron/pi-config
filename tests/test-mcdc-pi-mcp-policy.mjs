@@ -236,7 +236,7 @@ assert.equal(minimalSpawn.spec.persistSession, true);
 assert.equal(minimalSpawn.spec.persistent, false);
 assert.deepEqual(
 	p.buildSubagentCliArgsFromSpawn(minimalSpawn.spec, "/tmp/inst.md", undefined),
-	["run", "--stream-json", "--instruction-file", "/tmp/inst.md", "--model", "auto"],
+	["run", "--stream-json", "--rpc", "--instruction-file", "/tmp/inst.md", "--model", "auto"],
 );
 
 const fullSpawn = p.validatePiSpawnArgs(
@@ -271,6 +271,7 @@ const fullSpawn = p.validatePiSpawnArgs(
 );
 assert.equal(fullSpawn.ok, true);
 const fullArgv = p.buildSubagentCliArgsFromSpawn(fullSpawn.spec, "/tmp/inst.md", "/tmp/sess.jsonl");
+assert.ok(fullArgv.includes("--rpc") && fullArgv.includes("--persistent"));
 assert.ok(fullArgv.includes("--session") && fullArgv.includes("/tmp/sess.jsonl"));
 assert.ok(fullArgv.includes("--deny-cmd") && fullArgv.includes("cargo"));
 

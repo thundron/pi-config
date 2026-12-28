@@ -373,17 +373,22 @@ async function runSingleChildInvocation({
   allowWrite,
   denyCommands,
   sessionFile,
+  rpc = false,
+  persistent = false,
   onProgress,
   fleetHome,
 }) {
   mkdirSync(agentDirOut, { recursive: true });
+  const isRpc = Boolean(rpc || persistent);
+  const isPersistent = Boolean(persistent);
   const boardFile = (process.env.PI_BOARD_FILE || "").trim();
   const boardExtPath = join(dirname(guardianPath), "board.ts");
   const extraExtensions = boardFile && existsSync(boardExtPath) ? [boardExtPath] : undefined;
-  const useStdinInstruction = shouldPassInstructionViaStdin(instruction);
+  const useStdinInstruction = !isRpc && shouldPassInstructionViaStdin(instruction);
   const childArgv = buildCliSubagentChildArgv({
     instruction,
     stdinInstruction: useStdinInstruction,
+    rpc: isRpc,
     guardianPath,
     extraExtensions,
     sessionFile,
@@ -398,6 +403,8 @@ async function runSingleChildInvocation({
     `${JSON.stringify({
       id: agentId,
       runId,
+      mode: isRpc ? "rpc" : "oneshot",
+      persistent: isPersistent || undefined,
       provider: resolvedModel.provider,
       model: resolvedModel.model,
       thinking: resolvedModel.thinking,
@@ -436,7 +443,7 @@ async function runSingleChildInvocation({
 
   const child = spawn(process.execPath, [wrapperPath, ...childArgv], {
     cwd: effectiveCwd,
-    stdio: [useStdinInstruction ? "pipe" : "ignore", "pipe", "pipe"],
+    stdio: [isRpc || useStdinInstruction ? "pipe" : "ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
     windowsHide: true,
     env: {
@@ -460,9 +467,37 @@ async function runSingleChildInvocation({
     },
   });
 
-  if (useStdinInstruction && child.stdin) {
+  const writeRpcLine = (obj) => {
+    if (!isRpc || !child.stdin || child.stdin.destroyed || child.exitCode !== null) return false;
+    try {
+      child.stdin.write(`${JSON.stringify(obj)}\n`, "utf8");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let rpcClosing = false;
+  let rpcIdle = false;
+  const closeRpcGracefully = () => {
+    if (rpcClosing) return;
+    rpcClosing = true;
+    try { child.stdin?.end(); } catch { /* ignore */ }
+    if (!forceKillTimer) {
+      forceKillTimer = setTimeout(() => {
+        if (child.exitCode === null) killTree(child, "SIGTERM");
+      }, 5_000);
+      forceKillTimer.unref?.();
+    }
+  };
+
+  if (child.stdin) {
     child.stdin.on("error", () => { /* child exited before reading stdin */ });
-    child.stdin.end(instruction, "utf8");
+    if (isRpc) {
+      writeRpcLine({ id: "init-1", type: "prompt", message: instruction });
+    } else if (useStdinInstruction) {
+      child.stdin.end(instruction, "utf8");
+    }
   }
 
   if (child.pid) {
@@ -518,8 +553,10 @@ async function runSingleChildInvocation({
     }
   };
 
+  let latestAssistantText = "";
+
   const inspectLiveEventLine = (line) => {
-    if ((!hasLiveLimits && !onProgress) || !line.trim()) return;
+    if ((!isRpc && !hasLiveLimits && !onProgress) || !line.trim()) return;
     let ev;
     try {
       ev = JSON.parse(line);
@@ -527,6 +564,68 @@ async function runSingleChildInvocation({
       return;
     }
     if (!ev || typeof ev !== "object") return;
+
+    // Unified RPC protocol handling: auto-cancel unexpected interactive dialogs,
+    // relay command responses to parent, and handle turn settlement (exit-on-idle vs persistent).
+    if (isRpc) {
+      if (ev.type === "extension_ui_request") {
+        const m = ev.method;
+        if (m === "select" || m === "confirm" || m === "input" || m === "editor") {
+          writeRpcLine({ type: "extension_ui_response", id: ev.id, cancelled: true });
+        }
+        return;
+      }
+      if (ev.type === "response") {
+        if (onProgress) onProgress({ type: "rpc_response", id: agentId, response: ev });
+        return;
+      }
+      if (ev.type === "agent_settled") {
+        rpcIdle = true;
+        if (isPersistent) {
+          if (onProgress) {
+            onProgress({
+              type: "agent_settled",
+              id: agentId,
+              run_id: runId,
+              aborted: Boolean(ev.aborted),
+              turns: liveTurns,
+              tool_calls: liveToolCalls,
+              cost_usd: Number(liveCostUsd.toFixed(6)),
+              result: latestAssistantText,
+              session_file: sessionFile,
+              wall_ms: Date.now() - startedAt,
+            });
+          }
+          try {
+            writeFileSync(
+              join(agentDirOut, "state.json"),
+              `${JSON.stringify({
+                id: agentId,
+                run_id: runId,
+                status: "idle",
+                role,
+                provider: resolvedModel.provider,
+                model: resolvedModel.model,
+                thinking: resolvedModel.thinking,
+                cwd: effectiveCwd,
+                turns: liveTurns,
+                tool_calls: liveToolCalls,
+                cost_usd: Number(liveCostUsd.toFixed(6)),
+                wall_ms: Date.now() - startedAt,
+                result: latestAssistantText,
+              }, null, 2)}\n`,
+            );
+          } catch {
+            /* best-effort idle state persistence */
+          }
+        } else {
+          // Default exit-on-idle lifecycle: flush --session cleanly and exit to 0 MiB idle RAM!
+          closeRpcGracefully();
+        }
+        return;
+      }
+    }
+
     if (ev.type === "message_update" && ev.assistantMessageEvent && typeof ev.assistantMessageEvent === "object") {
       const delta = ev.assistantMessageEvent.delta;
       if (typeof delta === "string" && delta.length > 0) {
@@ -549,6 +648,13 @@ async function runSingleChildInvocation({
       const totalCost = ev.message.usage && ev.message.usage.cost && ev.message.usage.cost.total;
       if (typeof totalCost === "number" && Number.isFinite(totalCost) && totalCost >= 0) {
         liveCostUsd += totalCost;
+      }
+      if (Array.isArray(ev.message.content)) {
+        const texts = [];
+        for (const blk of ev.message.content) {
+          if (blk && blk.type === "text" && typeof blk.text === "string") texts.push(blk.text);
+        }
+        if (texts.length > 0) latestAssistantText = texts.join("\n");
       }
       if (onProgress) {
         onProgress({
@@ -633,9 +739,47 @@ async function runSingleChildInvocation({
   const signals = process.platform === "win32" ? ["SIGINT", "SIGBREAK", "SIGTERM"] : ["SIGINT", "SIGTERM"];
   for (const sig of signals) process.on(sig, onParentSignal);
 
+  // Parent stdin JSONL command bridge (enables live steer/follow_up/prompt/abort/close on ANY RPC worker)
+  let parentStdinBuf = "";
+  let onParentStdinData = null;
+  let onParentStdinEnd = null;
+  if (isRpc && process.stdin && !process.stdin.isTTY) {
+    onParentStdinData = (chunk) => {
+      parentStdinBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      let nl = parentStdinBuf.indexOf("\n");
+      while (nl !== -1) {
+        const raw = parentStdinBuf.slice(0, nl).trim();
+        parentStdinBuf = parentStdinBuf.slice(nl + 1);
+        if (raw) {
+          let cmd;
+          try { cmd = JSON.parse(raw); } catch { cmd = null; }
+          if (cmd && typeof cmd === "object" && typeof cmd.type === "string") {
+            if (cmd.type === "close") {
+              closeRpcGracefully();
+            } else if (cmd.type === "steer" || cmd.type === "follow_up" || cmd.type === "prompt" || cmd.type === "abort") {
+              if (cmd.type === "prompt") {
+                rpcIdle = false;
+                lastActivityAt = Date.now();
+              }
+              writeRpcLine(cmd);
+            }
+          }
+        }
+        nl = parentStdinBuf.indexOf("\n");
+      }
+      if (parentStdinBuf.length > MAX_STDOUT_LINE_BYTES) parentStdinBuf = "";
+    };
+    onParentStdinEnd = () => {
+      if (isPersistent) closeRpcGracefully();
+    };
+    process.stdin.on("data", onParentStdinData);
+    process.stdin.on("end", onParentStdinEnd);
+    process.stdin.resume();
+  }
+
   const checkEveryMs = Math.min(5_000, Math.max(150, Math.floor((timeoutMs || DEFAULT_IDLE_TIMEOUT_MS) / 4)));
   deadlineInterval = setInterval(() => {
-    if (deadlineTrigger || runawayTrigger || aborted) return;
+    if (deadlineTrigger || runawayTrigger || aborted || (isPersistent && rpcIdle)) return;
     const now = Date.now();
     const verdict = evaluateSubagentDeadline(now - startedAt, now - lastActivityAt, {
       timeoutMs,
@@ -696,6 +840,9 @@ async function runSingleChildInvocation({
   clearInterval(deadlineInterval);
   if (forceKillTimer) clearTimeout(forceKillTimer);
   for (const sig of signals) process.off(sig, onParentSignal);
+  if (onParentStdinData && process.stdin) process.stdin.off("data", onParentStdinData);
+  if (onParentStdinEnd && process.stdin) process.stdin.off("end", onParentStdinEnd);
+  if (isRpc && process.stdin && !process.stdin.isTTY) process.stdin.pause();
 
   if (lineBuffer.trim()) {
     try { appendFileSync(eventsPath, `${lineBuffer}\n`); } catch { /* best-effort */ }
@@ -1010,6 +1157,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     allowWrite: opts.allowWrite,
     denyCommands: opts.denyCommands,
     sessionFile: cascadePlan ? undefined : opts.sessionFile,
+    rpc: opts.rpc,
+    persistent: cascadePlan ? false : opts.persistent,
     onProgress,
     fleetHome,
   });

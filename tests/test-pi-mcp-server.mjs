@@ -46,17 +46,58 @@ try {
 	writeFileSync(join(workDir, "src", "b.txt"), "beta-other-worker\n", "utf8");
 
 	const spawnedOneShot = [];
-	const spawnedRpc = [];
 
 	const dispatcher = createMcpDispatcher({
 		fleetHome,
 		agentDir: resolve(repoRoot, "agent"),
 		spawnChildFn(cliArgs, opts) {
 			spawnedOneShot.push({ cliArgs, env: opts.env });
+			const isPersistent = cliArgs.includes("--persistent");
 			const instIdx = cliArgs.indexOf("--instruction-file");
 			const instText = instIdx >= 0 ? readFileSync(cliArgs[instIdx + 1], "utf8") : "";
 			const sessIdx = cliArgs.indexOf("--session");
 			const sessFile = sessIdx >= 0 ? cliArgs[sessIdx + 1] : "";
+			if (isPersistent) {
+				// Simulate unified pi-subagent --rpc --persistent bridge (steer -> rpc_response, agent_settled -> idle, Turn 2 prompt, close -> exit)
+				const rpcScript = `
+					let buf = "";
+					let receivedSteer = "";
+					const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+					emit({ type: "start", run_id: "cli-rpc-1", id: "rpc1", model: "openai-codex/gpt-6.2-sol:medium", events_path: "/tmp/rpc-ev.jsonl" });
+					setTimeout(() => {
+						emit({ type: "agent_settled", id: "rpc1", run_id: "cli-rpc-1", aborted: false, turns: 1, tool_calls: 1, cost_usd: 0.002, result: "TURN1:uiCancelled=true", session_file: ${JSON.stringify(sessFile)}, wall_ms: 150 });
+					}, 150);
+					process.stdin.setEncoding("utf8");
+					process.stdin.on("data", (chunk) => {
+						buf += chunk;
+						let nl = buf.indexOf("\\n");
+						while (nl !== -1) {
+							const line = buf.slice(0, nl).trim();
+							buf = buf.slice(nl + 1);
+							if (line) {
+								const cmd = JSON.parse(line);
+								if (cmd.type === "steer") {
+									receivedSteer = cmd.message;
+									emit({ type: "rpc_response", id: "rpc1", response: { id: cmd.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } } });
+								} else if (cmd.type === "prompt") {
+									emit({ type: "rpc_response", id: "rpc1", response: { id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } } });
+									emit({ type: "agent_settled", id: "rpc1", run_id: "cli-rpc-1", aborted: false, turns: 2, tool_calls: 1, cost_usd: 0.003, result: "TURN2:" + cmd.message + "|steer=" + receivedSteer, session_file: ${JSON.stringify(sessFile)}, wall_ms: 250 });
+								} else if (cmd.type === "close") {
+									process.exit(0);
+								}
+							}
+							nl = buf.indexOf("\\n");
+						}
+					});
+					process.stdin.once("end", () => process.exit(0));
+				`;
+				return spawn(process.execPath, ["-e", rpcScript], {
+					cwd: opts.cwd,
+					stdio: ["pipe", "pipe", "pipe"],
+					env: opts.env,
+					windowsHide: true,
+				});
+			}
 			const script = `
 				const mode = process.env.TEST_CHILD_MODE || "ok";
 				if (mode === "hang") {
@@ -72,60 +113,6 @@ try {
 				}
 			`;
 			return spawn(process.execPath, ["-e", script], {
-				cwd: opts.cwd,
-				stdio: ["ignore", "pipe", "pipe"],
-				env: opts.env,
-				windowsHide: true,
-			});
-		},
-		spawnRpcChildFn(rpcArgv, opts) {
-			spawnedRpc.push({ rpcArgv, env: opts.env });
-			// Fake pi --mode rpc child verifying: prompt, extension_ui_request auto-cancel, steer, agent_settled, stdin EOF exit!
-			const rpcScript = `
-				let buf = "";
-				let uiCancelled = false;
-				let receivedSteer = "";
-				let turnNo = 0;
-				const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
-				process.stdin.setEncoding("utf8");
-				process.stdin.on("data", (chunk) => {
-					buf += chunk;
-					let nl = buf.indexOf("\\n");
-					while (nl !== -1) {
-						const line = buf.slice(0, nl);
-						buf = buf.slice(nl + 1);
-						if (!line.trim()) { nl = buf.indexOf("\\n"); continue; }
-						const cmd = JSON.parse(line);
-						if (cmd.type === "prompt") {
-							turnNo += 1;
-							emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
-							if (turnNo === 1) {
-								// Emit interactive confirm dialog — parent MUST auto-cancel!
-								emit({ type: "extension_ui_request", id: "dlg-1", method: "confirm", title: "Confirm?" });
-							} else {
-								emit({ type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.001 } }, content: [{ type: "text", text: "TURN2:" + cmd.message + "|steer=" + receivedSteer }] } });
-								emit({ type: "agent_settled", aborted: false });
-							}
-						} else if (cmd.type === "extension_ui_response" && cmd.id === "dlg-1" && cmd.cancelled === true) {
-							uiCancelled = true;
-							emit({ type: "tool_execution_start", toolName: "read" });
-							emit({ type: "tool_execution_end", toolName: "read", isError: false });
-							emit({ type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.002 } }, content: [{ type: "text", text: "TURN1:uiCancelled=" + uiCancelled }] } });
-							// Stay streaming briefly so a steer can arrive, or settle after 150ms
-							setTimeout(() => emit({ type: "agent_settled", aborted: false }), 150);
-						} else if (cmd.type === "steer") {
-							receivedSteer = cmd.message;
-							emit({ id: cmd.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });
-						} else if (cmd.type === "abort") {
-							emit({ id: cmd.id, type: "response", command: "abort", success: true });
-							emit({ type: "agent_settled", aborted: true });
-						}
-						nl = buf.indexOf("\\n");
-					}
-				});
-				process.stdin.once("end", () => process.exit(0));
-			`;
-			return spawn(process.execPath, ["-e", rpcScript], {
 				cwd: opts.cwd,
 				stdio: ["pipe", "pipe", "pipe"],
 				env: opts.env,
@@ -268,7 +255,7 @@ try {
 	const ab = await callTool("pi_abort", { agent_id: "hang-w" });
 	assert.equal(ab.data.status, "aborted");
 
-	// 6. Opt-in persistent --mode rpc worker: auto-cancel UI dialog, steer, agent_settled, Turn 2 prompt, pi_close
+	// 6. Unified RPC worker (persistent: true): steer, agent_settled, Turn 2 prompt, pi_close
 	const rpcSpawn = await callTool("pi_spawn", {
 		id: "rpc1",
 		role: "worker",
@@ -280,7 +267,10 @@ try {
 	});
 	assert.equal(rpcSpawn.isError, false);
 	assert.equal(rpcSpawn.data.mode, "rpc");
-	assert.equal(JSON.parse(spawnedRpc[0].env.PI_GUARDIAN_DENY_COMMANDS)[0], "cargo");
+	assert.equal(rpcSpawn.data.persistent, true);
+	const lastRpcSpawn = spawnedOneShot[spawnedOneShot.length - 1];
+	assert.ok(lastRpcSpawn.cliArgs.includes("--rpc") && lastRpcSpawn.cliArgs.includes("--persistent"));
+	assert.ok(lastRpcSpawn.cliArgs.includes("--deny-cmd") && lastRpcSpawn.cliArgs.includes("cargo"));
 
 	// Send mid-flight steer while turn 1 is still streaming
 	const steerRes = await callTool("pi_send_input", { agent_id: "rpc1", message: "focus on edge case", behavior: "steer" });
@@ -617,6 +607,17 @@ try {
 	assert.deepEqual(wakePost.data.auto_woken, [{ agent_id: "dormant-w1", mode: "session_resume" }]);
 	assert.equal(spawnedArgsLog.length, 2);
 	assert.ok(spawnedArgsLog[1].cliArgs.includes("--session"));
+	await callSwarmTool("pi_wait", { agent_ids: ["dormant-w1"], mode: "all", timeout_ms: 5000 });
+
+	// 11d2. Smart unified pi_send_input seamlessly revives a dormant settled worker on its cached --session!
+	const smartSend = await callSwarmTool("pi_send_input", {
+		agent_id: "dormant-w1",
+		message: "add unit test for null input too",
+	});
+	assert.equal(smartSend.isError, false);
+	assert.equal(smartSend.data.command, "session_resume");
+	assert.equal(smartSend.data.resumed, true);
+	assert.equal(spawnedArgsLog.length, 3);
 	await callSwarmTool("pi_wait", { agent_ids: ["dormant-w1"], mode: "all", timeout_ms: 5000 });
 
 	// 11e. Regression: >40 historical runs must NEVER push active or newest agents out of pi_ui_snapshot.recent_agents!

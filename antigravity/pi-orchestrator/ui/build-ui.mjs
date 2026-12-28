@@ -800,13 +800,7 @@ const html = `<!doctype html>
       <div id="boardChips" class="board-chips"></div>
       <div id="boardFeed" class="board-feed"></div>
       <div class="composer">
-        <div id="composerModeGroup" class="seg-group hidden">
-          <button type="button" class="dock-btn comp-mode-btn active" data-cmode="board">Board</button>
-          <button type="button" class="dock-btn comp-mode-btn" data-cmode="rpc">RPC</button>
-        </div>
-        <button type="button" id="composerTargetBtn" class="filter-pill-btn hidden">No live RPC ▾</button>
-        <button type="button" id="composerBehaviorBtn" class="filter-pill-btn hidden">steer ▾</button>
-        <input id="composerInput" type="text" class="composer-input" placeholder="Post @worker (wakes dormant session) or @all…" />
+        <input id="composerInput" type="text" class="composer-input" placeholder="Post @worker (steers live or wakes dormant session) or @all…" />
         <button type="button" id="composerSend" class="action-btn primary">Send</button>
       </div>
     </div>
