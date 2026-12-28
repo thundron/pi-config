@@ -688,6 +688,10 @@ assert.equal(p.parseSubagentCliArgs(["watch", "--cursor"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--cursor", "../bad"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--since-ms"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--since-ms", "nope"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--coalesce-ms"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--coalesce-ms", "-1"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--session-id"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--session-id", "../bad"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--fleet-home"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--fleet-home", "   "]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--unknown"]).action, "error");
@@ -695,7 +699,8 @@ assert.deepEqual(
 	p.parseSubagentCliArgs([
 		"watch", "--ids", "w1,w2,w1", "--mode", "all", "--board", "victory",
 		"--board-offset", "64", "--self", "Side-Copilot", "--mention", "@Side-Copilot,arbiter,arbiter",
-		"--cursor", "cur-1", "--no-cursor", "--no-all", "--since-ms", "1000", "--fleet-home", "/tmp/f",
+		"--cursor", "cur-1", "--no-cursor", "--no-all", "--include-status", "--wake-on-worker-progress",
+		"--stream", "--coalesce-ms", "500", "--session-id", "sess-1", "--since-ms", "1000", "--fleet-home", "/tmp/f",
 	]),
 	{
 		action: "watch",
@@ -709,11 +714,17 @@ assert.deepEqual(
 			cursor: "cur-1",
 			noCursor: true,
 			includeAll: false,
+			includeStatus: true,
+			wakeOnWorkerProgress: true,
+			stream: true,
+			coalesceMs: 500,
+			sessionId: "sess-1",
 			sinceMs: 1000,
 			fleetHome: "/tmp/f",
 		},
 	},
 );
+assert.equal(p.parseSubagentCliArgs(["watch", "--stream", "--once"]).opts.stream, false);
 assert.equal(p.parseSubagentCliArgs(["watch", "--mode", "any"]).opts.mode, "any");
 
 // evaluateWatchCompletion

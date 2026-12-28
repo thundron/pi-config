@@ -348,13 +348,20 @@ assert.equal(p.validateBoardPostArgs({ board_id: "b1", sender: "../x", message: 
 assert.equal(p.validateBoardPostArgs({ board_id: "b1" }).ok, false);
 assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "  " }).ok, false);
 assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "x".repeat(p.MAX_BOARD_MESSAGE_BYTES + 1) }).ok, false);
+assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "hi", kind: 123 }).ok, false);
+assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "hi", kind: "bogus" }).ok, false);
+assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "hi", silent: "yes" }).ok, false);
 assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", message: "hello @w1" }), {
 	ok: true,
-	spec: { boardId: "b1", sender: "coordinator", message: "hello @w1" },
+	spec: { boardId: "b1", sender: "coordinator", message: "hello @w1", kind: "message", silent: false },
 });
-assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", sender: "w1", message: "done" }), {
+assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", sender: "w1", message: "done", kind: "status" }), {
 	ok: true,
-	spec: { boardId: "b1", sender: "w1", message: "done" },
+	spec: { boardId: "b1", sender: "w1", message: "done", kind: "status", silent: true },
+});
+assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", sender: "w1", message: "fyi", silent: true }), {
+	ok: true,
+	spec: { boardId: "b1", sender: "w1", message: "fyi", kind: "message", silent: true },
 });
 
 assert.equal(p.validateBoardReadArgs(null).ok, false);
@@ -602,9 +609,30 @@ assert.deepEqual(
 	},
 );
 
-// Unlimited concurrency override (maxConcurrent === 0) + human "user" sender auto-wake
+// Unlimited concurrency override (maxConcurrent === 0) + human "user" sender & worker owner auto-wake + silent skip
+assert.equal(p.validatePiSpawnArgs({ instruction: "ok", owner: "../bad" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "ok", owner: "Side-Shader-100" }, 0).spec.owner, "side-shader-100");
 assert.equal(p.validatePiSpawnArgs({ instruction: "ok" }, 999, 0).ok, true);
 assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "ok" }, 999, 0).ok, true);
+assert.deepEqual(
+	p.evaluateBoardAutoWake(
+		{ sender: "coordinator", kind: "message", silent: true, mentions: ["w-dormant-1"] },
+		[{ agentId: "w-dormant-1", status: "done", sessionFile: "/s5" }],
+		0,
+	),
+	{ actions: [] },
+);
+assert.deepEqual(
+	p.evaluateBoardAutoWake(
+		{ sender: "side-shader-100", kind: "message", mentions: ["w-owned", "w-other"] },
+		[
+			{ agentId: "w-owned", owner: "side-shader-100", status: "done", sessionFile: "/s5" },
+			{ agentId: "w-other", owner: "side-copilot", status: "done", sessionFile: "/s6" },
+		],
+		0,
+	),
+	{ actions: [{ type: "resume", agentId: "w-owned" }] },
+);
 assert.deepEqual(
 	p.evaluateBoardAutoWake(
 		{ sender: "user", kind: "message", mentions: ["w-dormant-1"] },

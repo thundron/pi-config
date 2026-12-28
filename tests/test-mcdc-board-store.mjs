@@ -89,20 +89,29 @@ assert.match(parsed.entries[1].id, /^off-/);
 assert.deepEqual(parsed.entries[1].mentions, ["all"]);
 assert.equal(parsed.nextOffset, 50 + rawBuf.lastIndexOf(0x0a) + 1);
 
-// Also cover LF-only line (no preceding \r) and empty line at pos===nl
-const lfBuf = Buffer.from(`\n${JSON.stringify({ ts: "t", sender: "s", message: "ok" })}\n`, "utf8");
+// Also cover LF-only line (no preceding \r), empty line at pos===nl, and kind/silent parsing
+const lfBuf = Buffer.from(
+	`\n${JSON.stringify({ ts: "t", sender: "s", kind: "status", message: "ok" })}\n` +
+	`${JSON.stringify({ ts: "t2", sender: "s", kind: "", silent: true, message: "fyi" })}\n`,
+	"utf8",
+);
 const lfParsed = mod.parseBoardBuffer(lfBuf, 0, false);
-assert.equal(lfParsed.entries.length, 1);
+assert.equal(lfParsed.entries.length, 2);
 assert.equal(lfParsed.entries[0].offset, 1);
+assert.equal(lfParsed.entries[0].kind, "status");
+assert.equal(lfParsed.entries[0].silent, true);
+assert.equal(lfParsed.entries[1].kind, undefined);
+assert.equal(lfParsed.entries[1].silent, true);
 
-// ── 6. filterBoardEntries (@all + excludeSender) & formatters ────────────────
+// ── 6. filterBoardEntries (@all + excludeSender + excludeSilent) & formatters ─
 const sample = [
 	{ id: "1", offset: 0, ts: "t1", sender: "Coord", message: "@all start", mentions: ["all"] },
-	{ id: "2", offset: 40, ts: "t2", sender: "w1", message: "status @w2", mentions: ["w2"] },
+	{ id: "2", offset: 40, ts: "t2", sender: "w1", kind: "status", silent: true, message: "status @w2", mentions: ["w2"] },
 	{ id: "3", offset: 80, ts: "t3", sender: "w2", message: "hi @w1", mentions: ["w1"] },
 ];
 assert.deepEqual(mod.filterBoardEntries([], {}), { entries: [], truncated: false });
 assert.deepEqual(mod.filterBoardEntries(sample, {}), { entries: sample, truncated: false });
+assert.deepEqual(mod.filterBoardEntries(sample, { excludeSilent: true }), { entries: [sample[0], sample[2]], truncated: false });
 assert.deepEqual(mod.filterBoardEntries(sample, { mention: "W1", excludeSender: "w1" }), {
 	entries: [sample[0], sample[2]],
 	truncated: false,

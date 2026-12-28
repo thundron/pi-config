@@ -43,8 +43,17 @@ const BoardPostParams = Type.Object({
 	message: Type.String({
 		minLength: 1,
 		maxLength: 8192,
-		description: "Concise update, question, handoff, or @mention (@coordinator, @all, @worker-id) for the shared board.",
+		description: "Concise update, question, handoff, or @mention (@owner, @all, @worker-id) for the shared board.",
 	}),
+	kind: Type.Optional(
+		Type.Union(
+			[Type.Literal("message"), Type.Literal("status"), Type.Literal("blocker"), Type.Literal("handoff")],
+			{
+				description:
+					'Message semantics: "status" for routine progress (silent — does not interrupt parked watchers), "blocker" for urgent questions/blocks that must wake your owner immediately, "handoff" for peer handoffs, or "message" (default).',
+			},
+		),
+	),
 });
 
 const BoardReadParams = Type.Object({
@@ -123,6 +132,8 @@ export default function boardExtension(pi: ExtensionAPI): void {
 
 	const agentId =
 		(process.env.PI_BOARD_AGENT_ID ?? process.env.PI_GUARDIAN_AGENT_ID ?? "worker").trim() || "worker";
+	const boardOwner =
+		(process.env.PI_BOARD_OWNER ?? "coordinator").trim().replace(/^@+/, "") || "coordinator";
 
 	// Byte-offset cursor for automatic mid-run inbox steering.
 	// Start at current EOF (unless PI_BOARD_START_OFFSET overrides) so new workers
@@ -144,10 +155,13 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			"",
 			"<shared_board>",
 			`  agent_id: ${agentId}`,
-			"  You are connected to a shared swarm board with peer workers and the coordinator.",
-			"  Use `board_read` (with `since_offset`) to inspect peer findings and `board_post` to publish",
-			"  concise milestones, blockers, or `@coordinator` / `@all` / `@agent-id` handoffs.",
-			"  New messages addressed to you or `@all` are automatically pushed between turns.",
+			`  owner: @${boardOwner}`,
+			`  You are connected to a shared swarm board with peer workers and your owner @${boardOwner}.`,
+			`  Use \`board_read\` (with \`since_offset\`) to inspect peer findings and \`board_post\` to publish updates:`,
+			`  - Always address your parent/owner as \`@${boardOwner}\` (NOT \`@coordinator\` unless your owner is \`@coordinator\`).`,
+			`  - Use \`kind: "status"\` for routine progress updates so you do not interrupt parked watchers mid-wave.`,
+			`  - Use \`kind: "blocker"\` only when you are blocked or need an immediate decision from \`@${boardOwner}\`.`,
+			"  New non-silent messages addressed to you or `@all` are automatically pushed between turns.",
 			"</shared_board>",
 		].join("\n");
 		return { systemPrompt: event.systemPrompt + note };
@@ -168,6 +182,7 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		const unread = filterBoardEntries(delta.entries, {
 			mention: agentId,
 			excludeSender: agentId,
+			excludeSilent: true,
 			limit: 16,
 		});
 		if (unread.entries.length === 0) return undefined;
@@ -178,19 +193,27 @@ export default function boardExtension(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "board_post",
 		label: "post to shared board",
-		description: "Post a concise status update, finding, blocker, or @mention (@coordinator, @all, @agent) to the shared swarm board.",
+		description: `Post an update, finding, handoff, or blocker to the shared swarm board (address your owner as @${boardOwner}; use kind="status" for routine progress, kind="blocker" for urgent interrupts).`,
 		parameters: BoardPostParams,
 		async execute(_toolCallId, params) {
-			const checked = validateBoardMessage((params as { message?: unknown }).message);
+			const rawParams = (params ?? {}) as { message?: unknown; kind?: unknown };
+			const checked = validateBoardMessage(rawParams.message);
 			if (!checked.ok) {
 				throw new Error(checked.error);
 			}
+			const kind =
+				rawParams.kind === "status" || rawParams.kind === "blocker" || rawParams.kind === "handoff"
+					? rawParams.kind
+					: "message";
+			const silent = kind === "status";
 			mkdirSync(dirname(boardFile), { recursive: true });
 			const id = `msg-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 			const record = {
 				id,
 				ts: new Date().toISOString(),
 				sender: agentId,
+				kind,
+				...(silent ? { silent: true } : {}),
 				message: checked.value,
 				mentions: extractMentions(checked.value),
 			};
@@ -198,7 +221,7 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			appendFileSync(boardFile, `${JSON.stringify(record)}\n`, "utf8");
 			const entry: BoardEntry = { ...record, offset: 0 };
 			return {
-				content: [{ type: "text", text: `Posted to board (${id}): @${agentId}: ${checked.value}` }],
+				content: [{ type: "text", text: `Posted to board (${id}, kind=${kind}): @${agentId}: ${checked.value}` }],
 				details: entry,
 			};
 		},

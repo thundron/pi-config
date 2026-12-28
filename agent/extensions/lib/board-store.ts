@@ -17,6 +17,8 @@ export interface BoardEntry {
 	offset: number;
 	ts: string;
 	sender: string;
+	kind?: string;
+	silent?: boolean;
 	message: string;
 	mentions: string[];
 }
@@ -116,6 +118,8 @@ export function parseBoardBuffer(
 			continue;
 		}
 		const id = typeof rec.id === "string" && rec.id.length > 0 ? rec.id : `off-${entryOffset}`;
+		const kind = typeof rec.kind === "string" && rec.kind.length > 0 ? rec.kind : undefined;
+		const silent = rec.silent === true || kind === "status" ? true : undefined;
 		const mentions = Array.isArray(rec.mentions)
 			? rec.mentions.filter((m): m is string => typeof m === "string").map((m) => m.toLowerCase().replace(/\.+$/, ""))
 			: extractMentions(rec.message);
@@ -124,6 +128,8 @@ export function parseBoardBuffer(
 			offset: entryOffset,
 			ts: rec.ts,
 			sender: rec.sender,
+			...(kind ? { kind } : {}),
+			...(silent ? { silent } : {}),
 			message: rec.message,
 			mentions,
 		});
@@ -134,15 +140,17 @@ export function parseBoardBuffer(
 
 export function filterBoardEntries(
 	entries: BoardEntry[],
-	opts: { limit?: number; mention?: string; excludeSender?: string },
+	opts: { limit?: number; mention?: string; excludeSender?: string; excludeSilent?: boolean },
 ): { entries: BoardEntry[]; truncated: boolean } {
 	const limit = clampBoardReadLimit(opts.limit);
 	const mention = typeof opts.mention === "string" ? opts.mention.trim().toLowerCase() : "";
 	const excludeSender = typeof opts.excludeSender === "string" ? opts.excludeSender.trim().toLowerCase() : "";
+	const excludeSilent = opts.excludeSilent === true;
 
 	const matched: BoardEntry[] = [];
 	for (const entry of entries) {
 		if (excludeSender && entry.sender.toLowerCase() === excludeSender) continue;
+		if (excludeSilent && entry.silent) continue;
 		if (mention && !entry.mentions.includes(mention) && !entry.mentions.includes("all")) continue;
 		matched.push(entry);
 	}

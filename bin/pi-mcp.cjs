@@ -45,13 +45,16 @@ const {
   listPresence,
   readActiveWorkspace,
   readJsonSafe,
+  readPresence,
   readSwarmMembers: readSwarmMembersOnDisk,
   readSwarmPlan: readSwarmPlanOnDisk,
   readTailFileBounded,
   readUiPrefs,
   readWorkerEventsRange,
+  resolveHostSessionEnv,
   upsertSwarmMember: upsertSwarmMemberOnDisk,
   upsertSwarmPlan: upsertSwarmPlanOnDisk,
+  writePresence,
   writeUiPrefs,
 } = require("./pi-fleet-store.cjs");
 const {
@@ -430,6 +433,7 @@ const TOOL_DEFINITIONS = [
         skip_recon: { type: "boolean", description: "Skip router Channel-4 recon check when brief is already scoped." },
         fallback_on_abstain: { type: "boolean", description: "Run safest eligible arm instead of abstaining." },
         board_id: { type: "string", description: "Optional shared swarm board ID. Enables board_post/board_read and automatic turn_end @self/@all inbox push." },
+        owner: { type: "string", description: 'Parent session handle that owns this worker (default: "coordinator" or PI_SWARM_HANDLE). Side sessions (e.g. "side-shader-100") pass their handle so briefs, progress, blockers, and [done] results address @<owner> instead of spamming @coordinator.' },
         thread: { type: "string", description: "Optional human-readable thread/workstream name for grouping workers in the Pi Swarm Overview & Hive graph." },
         context_files: {
           type: "array",
@@ -571,14 +575,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "pi_board_post",
-    description: "Lock-free O(1) append of a message (status, brief update, or @mention / @all) to a shared swarm board readable by all workers sharing board_id. Coordinator posts mentioning a dormant settled @worker automatically revive its cached --session (0 MiB idle RAM) subject to allow_write & concurrency guards.",
+    description: "Lock-free O(1) append of a message to a shared swarm board readable by all participants sharing board_id. Use kind='status' (or silent=true) for informational FYIs so parked watchers are not woken unnecessarily; use kind='blocker' for urgent interrupts. Owner/coordinator/user 'message' posts mentioning a dormant settled @worker automatically revive its cached --session (0 MiB idle RAM).",
     inputSchema: {
       type: "object",
       required: ["board_id", "message"],
       properties: {
         board_id: { type: "string" },
-        sender: { type: "string", description: 'Sender label (default: "coordinator").' },
+        sender: { type: "string", description: 'Sender handle (default: "coordinator").' },
         message: { type: "string" },
+        kind: { type: "string", enum: ["message", "status", "blocker", "handoff"], description: 'Message semantics: "message" (default), "status" (informational FYI, never wakes watchers), "blocker" (urgent interrupt), "handoff".' },
+        silent: { type: "boolean", description: "If true, records the post on the board & UI without waking parked watchers or auto-waking dormant workers (automatically true when kind='status')." },
       },
     },
   },
@@ -819,16 +825,18 @@ function createMcpDispatcher(options = {}) {
     return next;
   }
 
-  function appendBoardEntry(boardId, { sender, message, kind = "message" }) {
+  function appendBoardEntry(boardId, { sender, message, kind = "message", silent = false }) {
     const boardFile = getBoardFilePath(fleetHome, boardId);
     mkdirSync(dirname(boardFile), { recursive: true });
     const seq = nextBoardSeq(boardId, boardFile);
+    const isSilent = Boolean(silent || kind === "status");
     const entry = {
       id: `msg-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
       seq,
       ts: new Date().toISOString(),
       sender,
       kind,
+      ...(isSilent ? { silent: true } : {}),
       message,
       mentions: extractBoardMentions(message),
     };
@@ -838,12 +846,17 @@ function createMcpDispatcher(options = {}) {
     return { entry, boardFile, endOffset };
   }
 
-  function hasWorkerPostedSince(boardFile, agentId, startOffset) {
+  function hasWorkerPostedSince(boardFile, agentId, ownerHandle, startOffset) {
     if (!boardFile || !existsSync(boardFile)) return false;
     const range = readBoardRange(boardFile, startOffset || 0);
     const me = String(agentId || "").toLowerCase();
+    const ownerLow = String(ownerHandle || "coordinator").toLowerCase();
     for (const e of range.entries) {
-      if (String(e.sender || "").toLowerCase() === me && Array.isArray(e.mentions) && e.mentions.includes("coordinator")) {
+      if (
+        String(e.sender || "").toLowerCase() === me
+        && Array.isArray(e.mentions)
+        && (e.mentions.includes(ownerLow) || e.mentions.includes("coordinator"))
+      ) {
         return true;
       }
     }
@@ -852,6 +865,7 @@ function createMcpDispatcher(options = {}) {
 
   function postWorkerBriefToBoard(boardId, agentId, spec) {
     if (!boardId) return 0;
+    const owner = spec.owner || "coordinator";
     const title = extractTaskTitle(spec.instruction, agentId);
     const metaParts = [];
     if (spec.role) metaParts.push(spec.role);
@@ -861,22 +875,23 @@ function createMcpDispatcher(options = {}) {
     }
     const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
     const message = `@${agentId} ${title}${metaSuffix}`.slice(0, 1200);
-    const { endOffset } = appendBoardEntry(boardId, { sender: "coordinator", kind: "brief", message });
+    const { endOffset } = appendBoardEntry(boardId, { sender: owner, kind: "brief", message });
     return endOffset;
   }
 
   function postWorkerSettlementToBoard(rec) {
     if (!rec || !rec.boardId) return;
     upsertSwarmMember(rec.boardId, rec);
+    const owner = rec.owner || "coordinator";
     const boardFile = getBoardFilePath(fleetHome, rec.boardId);
-    if (hasWorkerPostedSince(boardFile, rec.id, rec.boardStartOffset || 0)) return;
+    if (hasWorkerPostedSince(boardFile, rec.id, owner, rec.boardStartOffset || 0)) return;
     const wallS = Math.max(0, Math.round(((rec.endedAt || Date.now()) - rec.startedAt) / 1000));
     const stats = `${rec.turns || 0}t · ${wallS}s${rec.costUsd ? ` · $${rec.costUsd.toFixed(2)}` : ""}`;
     const rawDetail = rec.error
       ? String(rec.error).replace(/\s+/g, " ").trim()
       : extractTaskTitle(rec.result || "", rec.taskTitle || rec.id);
     const detail = rawDetail ? ` — ${rawDetail.slice(0, 280)}` : "";
-    const message = `@coordinator [${rec.status}] (${stats})${detail}`;
+    const message = `@${owner} [${rec.status}] (${stats})${detail}`;
     appendBoardEntry(rec.boardId, { sender: rec.id, kind: "result", message });
   }
 
@@ -927,6 +942,7 @@ function createMcpDispatcher(options = {}) {
       model: rec.resolvedModel || rec.requestedModel,
       task_title: rec.taskTitle || rec.id,
       thread: rec.thread || rec.boardId || rec.role || "General",
+      owner: rec.owner || undefined,
       cwd: rec.cwd,
       repo_cwd: rec.cwd,
       board_id: rec.boardId,
@@ -981,11 +997,13 @@ function createMcpDispatcher(options = {}) {
       }
       childEnv.PI_BOARD_FILE = boardFile;
       childEnv.PI_BOARD_AGENT_ID = agentId;
+      childEnv.PI_BOARD_OWNER = spec.owner || "coordinator";
       childEnv.PI_BOARD_START_OFFSET = String(boardStartOffset);
       childEnv.PI_BOARD_ID = spec.boardId;
     } else {
       delete childEnv.PI_BOARD_FILE;
       delete childEnv.PI_BOARD_AGENT_ID;
+      delete childEnv.PI_BOARD_OWNER;
       delete childEnv.PI_BOARD_START_OFFSET;
       delete childEnv.PI_BOARD_ID;
     }
@@ -1011,6 +1029,7 @@ function createMcpDispatcher(options = {}) {
       role: spec.role,
       taskTitle: extractTaskTitle(spec.instruction, agentId),
       thread: spec.thread || spec.role || "General",
+      owner: spec.owner || "coordinator",
       requestedModel: spec.model,
       resolvedModel: undefined,
       provider: spec.provider,
@@ -1263,8 +1282,11 @@ function createMcpDispatcher(options = {}) {
       return { isError: true, data: { error: `cwd does not exist: ${baseCwd}` } };
     }
     // Always bind every worker to the workspace's unified swarm board unless explicitly specified.
+    const hostEnv = resolveHostSessionEnv(process.env);
+    const resolvedOwner = checked.spec.owner || hostEnv.handle || "coordinator";
     const spec = {
       ...checked.spec,
+      owner: resolvedOwner,
       boardId: deriveSwarmSlug(baseCwd, checked.spec.boardId),
     };
 
@@ -1312,6 +1334,7 @@ function createMcpDispatcher(options = {}) {
         model: spec.model,
         cwd: baseCwd,
         board_id: spec.boardId,
+        owner: spec.owner,
         session_file: sessionFile,
         context_files_attached: packed.attachedFiles,
         active_agents: countActiveAgents(),
@@ -1373,6 +1396,7 @@ function createMcpDispatcher(options = {}) {
         cwd,
         boardId,
         thread: st.thread || ag.thread || mem.thread || role,
+        owner: mem.owner || "coordinator",
         role,
         resolvedModel: model,
         requestedModel: model,
@@ -1445,6 +1469,7 @@ function createMcpDispatcher(options = {}) {
       id: agentId,
       boardId: prev.boardId,
       thread: prev.thread,
+      owner: prev.owner || "coordinator",
       role: prev.role,
       model: prev.resolvedModel || prev.requestedModel || "auto",
       provider: prev.provider,
@@ -1890,6 +1915,7 @@ function createMcpDispatcher(options = {}) {
       if (!m || typeof m !== "object") continue;
       byId.set(id.toLowerCase(), {
         agentId: m.agent_id || id,
+        owner: m.owner || undefined,
         status: m.status || "done",
         persistent: m.mode === "rpc",
         sessionFile: m.session_file,
@@ -1900,6 +1926,7 @@ function createMcpDispatcher(options = {}) {
       if (rec.boardId && rec.boardId !== boardId) continue;
       byId.set(rec.id.toLowerCase(), {
         agentId: rec.id,
+        owner: rec.owner || undefined,
         status: rec.status,
         persistent: Boolean(rec.persistent),
         sessionFile: rec.sessionFile,
@@ -1909,10 +1936,11 @@ function createMcpDispatcher(options = {}) {
     return Array.from(byId.values());
   }
 
-  function wakeDormantMemberFromBoard(boardId, cand, message) {
+  function wakeDormantMemberFromBoard(boardId, cand, message, wakingSender = "coordinator") {
     const prev = cand.liveRec;
     const disk = cand.memberDoc;
     const role = (prev && prev.role) || (disk && disk.role) || "worker";
+    const owner = (prev && prev.owner) || (disk && disk.owner) || (wakingSender && wakingSender !== "user" ? wakingSender : "coordinator");
     const cwd = (prev && prev.cwd) || (disk && disk.cwd) || process.cwd();
     const allowWrite = (prev && prev.allowWrite) || (disk && disk.allow_write) || [];
     const denyCommands = (prev && prev.denyCommands) || (disk && disk.deny_commands) || [];
@@ -1930,10 +1958,11 @@ function createMcpDispatcher(options = {}) {
     if (!overlap.ok) return { ok: false, error: overlap.error };
 
     const resumedSpec = {
-      instruction: `[Board wakeup from @coordinator]\n${message}`,
+      instruction: `[Board wakeup from @${wakingSender || "coordinator"}]\n${message}`,
       id: cand.agentId,
       boardId,
       thread: (prev && prev.thread) || (disk && disk.thread) || role,
+      owner,
       role,
       model: (prev && (prev.resolvedModel || prev.requestedModel)) || (disk && disk.model) || "auto",
       provider: (prev && prev.provider) || (disk && disk.provider) || undefined,
@@ -1960,10 +1989,24 @@ function createMcpDispatcher(options = {}) {
   function handlePiBoardPost(rawArgs) {
     const checked = validateBoardPostArgs(rawArgs);
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
-    const { boardId, sender, message } = checked.spec;
-    const { entry } = appendBoardEntry(boardId, { sender, message, kind: "message" });
+    const { boardId, sender, message, kind, silent } = checked.spec;
+    const { entry } = appendBoardEntry(boardId, { sender, message, kind, silent });
 
-    // Zero-RAM Dormant @mention Auto-Wake (coordinator/user posts only, guarded by overlap & concurrency).
+    // Host-agnostic presence registration for non-Antigravity MCP clients (Cursor, Claude Code, VS Code, OpenCode, Pi)
+    // when a per-session ID env var is available and no richer host hook already populated origin.
+    const hostEnv = resolveHostSessionEnv(process.env);
+    if (hostEnv.sessionId) {
+      const prevPres = readPresence(fleetHome, hostEnv.sessionId);
+      const clientName = (prevPres && prevPres.origin && prevPres.origin.client) || hostEnv.client || mcpClientName || "";
+      writePresence(fleetHome, hostEnv.sessionId, {
+        board_id: boardId,
+        handle: sender.toLowerCase(),
+        state: "active",
+        ...(clientName ? { origin: { ...(prevPres && prevPres.origin ? prevPres.origin : {}), client: clientName, session_id: hostEnv.sessionId } } : {}),
+      });
+    }
+
+    // Zero-RAM Dormant @mention Auto-Wake (coordinator/user/worker-owner non-silent message posts only).
     const candidates = collectWakeCandidates(boardId);
     const plan = evaluateBoardAutoWake(entry, candidates, countActiveAgents(), maxConcurrentAgents);
     const byId = new Map(candidates.map((c) => [c.agentId.toLowerCase(), c]));
@@ -1977,7 +2020,7 @@ function createMcpDispatcher(options = {}) {
         void handlePiSendInput({ agent_id: act.agentId, message, behavior: "prompt" }).catch(() => {});
         autoWoken.push({ agent_id: act.agentId, mode: "rpc_prompt" });
       } else if (act.type === "resume") {
-        const res = wakeDormantMemberFromBoard(boardId, cand, message);
+        const res = wakeDormantMemberFromBoard(boardId, cand, message, sender);
         if (res.ok) {
           autoWoken.push({ agent_id: act.agentId, mode: "session_resume" });
         } else {
@@ -1985,7 +2028,7 @@ function createMcpDispatcher(options = {}) {
           appendBoardEntry(boardId, {
             sender: "system",
             kind: "system",
-            message: `@coordinator Auto-wake blocked for @${act.agentId}: ${res.error}`,
+            message: `@${sender} Auto-wake blocked for @${act.agentId}: ${res.error}`,
           });
         }
       } else if (act.type === "blocked") {
@@ -1993,7 +2036,7 @@ function createMcpDispatcher(options = {}) {
         appendBoardEntry(boardId, {
           sender: "system",
           kind: "system",
-          message: `@coordinator Auto-wake skipped for @${act.agentId}: ${act.reason}`,
+          message: `@${sender} Auto-wake skipped for @${act.agentId}: ${act.reason}`,
         });
       }
     }

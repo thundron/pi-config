@@ -686,6 +686,11 @@ function parseWatchSubcommand(rest) {
     cursor: undefined,
     noCursor: false,
     includeAll: true,
+    includeStatus: false,
+    wakeOnWorkerProgress: false,
+    stream: false,
+    coalesceMs: 1500,
+    sessionId: undefined,
     sinceMs: undefined,
     fleetHome: undefined,
   };
@@ -770,6 +775,39 @@ function parseWatchSubcommand(rest) {
     }
     if (arg === "--no-all") {
       opts.includeAll = false;
+      continue;
+    }
+    if (arg === "--include-status") {
+      opts.includeStatus = true;
+      continue;
+    }
+    if (arg === "--wake-on-worker-progress") {
+      opts.wakeOnWorkerProgress = true;
+      continue;
+    }
+    if (arg === "--stream") {
+      opts.stream = true;
+      continue;
+    }
+    if (arg === "--once") {
+      opts.stream = false;
+      continue;
+    }
+    if (arg === "--coalesce-ms") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parsed = parseBoundedInt(taken.value, 0, 30_000);
+      if (parsed === undefined) return { action: "error", message: `Invalid --coalesce-ms "${taken.value}" (must be 0..30000)` };
+      opts.coalesceMs = parsed;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--session-id") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!SAFE_ID_RE.test(taken.value)) return { action: "error", message: `Invalid --session-id "${taken.value}"` };
+      opts.sessionId = taken.value;
+      i = taken.nextIndex;
       continue;
     }
     if (arg === "--since-ms") {

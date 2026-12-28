@@ -13,7 +13,8 @@ const DEFAULT_BOARD_READ_LIMIT = 40;
 const MAX_UI_BOARD_READ_LIMIT = 500;
 const DEFAULT_UI_BOARD_READ_LIMIT = 200;
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
-const VALID_BOARD_KINDS = new Set(["brief", "message", "result", "steer", "system"]);
+const VALID_BOARD_KINDS = new Set(["brief", "message", "status", "blocker", "handoff", "result", "steer", "system"]);
+const URGENT_TEXT_RE = /(?:\[(?:BLOCKED|BLOCKER|QUESTION|HELP|URGENT)\]|^\s*(?:BLOCKED|BLOCKER|QUESTION)\s*:)/i;
 const FENCED_CODE_RE = /```[\s\S]*?```/g;
 const INLINE_CODE_RE = /`[^`\n]+`/g;
 const MENTION_RE = /(?:^|[^A-Za-z0-9_@])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?![A-Za-z0-9._/-])/g;
@@ -91,6 +92,7 @@ function parseBoardBuffer(buf, startOffset, droppedPartialHead) {
     const id = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : `off-${entryOffset}`;
     const seq = Number.isInteger(parsed.seq) && parsed.seq > 0 ? parsed.seq : undefined;
     const kind = typeof parsed.kind === "string" && VALID_BOARD_KINDS.has(parsed.kind) ? parsed.kind : "message";
+    const silent = Boolean(parsed.silent || kind === "status");
     const mentions = Array.isArray(parsed.mentions)
       ? parsed.mentions.filter((m) => typeof m === "string").map(normalizeMentionToken).filter(Boolean)
       : extractBoardMentions(parsed.message);
@@ -98,6 +100,7 @@ function parseBoardBuffer(buf, startOffset, droppedPartialHead) {
       id,
       ...(seq !== undefined ? { seq } : {}),
       kind,
+      ...(silent ? { silent: true } : {}),
       offset: entryOffset,
       ts: parsed.ts,
       sender: parsed.sender,
@@ -127,17 +130,20 @@ function filterBoardEntries(entries, opts) {
     if (clean) mentionList.push(clean);
   }
   const includeAll = !(opts && opts.includeAll === false);
+  const excludeSilent = Boolean(opts && opts.excludeSilent);
   const excludeSender = opts && typeof opts.excludeSender === "string" ? opts.excludeSender.trim().toLowerCase() : "";
   const skipKindsForSenders = opts && opts.skipKindsForSenders && opts.skipKindsForSenders.senders instanceof Set
     ? opts.skipKindsForSenders
     : null;
+  const keepUrgent = !(opts && opts.keepUrgentForSkippedSenders === false);
 
   const matched = [];
   for (const entry of entries) {
     const senderLow = String(entry.sender || "").toLowerCase();
     if (excludeSender && senderLow === excludeSender) continue;
+    if (excludeSilent && (entry.silent || entry.kind === "status")) continue;
     if (skipKindsForSenders && skipKindsForSenders.senders.has(senderLow) && skipKindsForSenders.kinds.has(entry.kind)) {
-      continue;
+      if (!(keepUrgent && isUrgentBoardEntry(entry))) continue;
     }
     if (mentionList.length > 0) {
       const hitTarget = mentionList.some((m) => entry.mentions.includes(m));
@@ -149,6 +155,12 @@ function filterBoardEntries(entries, opts) {
   const truncated = matched.length > limit;
   const sliced = truncated ? matched.slice(matched.length - limit) : matched;
   return { entries: sliced, truncated };
+}
+
+function isUrgentBoardEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.kind === "blocker") return true;
+  return typeof entry.message === "string" && URGENT_TEXT_RE.test(entry.message);
 }
 
 function readBoardRange(boardFile, sinceOffset) {
@@ -204,6 +216,7 @@ module.exports = {
   VALID_BOARD_KINDS,
   getBoardFilePath,
   extractBoardMentions,
+  isUrgentBoardEntry,
   parseBoardBuffer,
   filterBoardEntries,
   readBoardRange,

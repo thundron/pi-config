@@ -1,24 +1,33 @@
 #!/usr/bin/env node
 "use strict";
 
-// Ultra-lightweight, zero-polling reactive wakeup watcher for Antigravity
-// background tasks (`run_command(..., WaitMsBeforeAsync: 500)`).
+// Host-agnostic, zero-polling Swarm Board & Worker Subscription Engine.
 //
 // Uses OS kernel fs.watch (~0% CPU, ~21 MiB private commit, zero external deps)
 // on ~/.pi/fleet/runs/ and ~/.pi/fleet/boards/<board>.jsonl via the shared
-// pi-board-core.cjs and pi-fleet-store.cjs modules. Supports:
-//  - Multi-session council handles (`--self <handle>`, `--mention <h1,h2>`, `--no-all`)
-//  - Per-conversation monotonic persisted board cursors (via ANTIGRAVITY_CONVERSATION_ID
-//    or `--cursor <name>`), eliminating dropped gap messages across re-arms
-//  - Combined worker settlement + board alert reporting in the same tick (no double turns)
-//  - Filtering redundant `brief`/`result` board chatter from already-watched `--ids`
-//  - Exit-time progress hints (`elapsed_s`, `last_tool`) for `still_running` workers
+// pi-board-core.cjs and pi-fleet-store.cjs modules.
+//
+// Two delivery transports over the exact same subscription engine:
+//  - `--once` (default): exits after emitting the first coalesced event JSON
+//    (adapter for shell-exit hosts such as Antigravity or Claude Code).
+//  - `--stream`: stays alive continuously and emits one NDJSON event per line
+//    with zero re-arms (adapter for VS Code, Cursor, Eclipse, OpenCode, Pi CLI,
+//    or any persistent frontend/daemon).
+//
+// Noise & spam elimination built into the protocol core:
+//  - Excludes `kind: "status"` and `silent: true` entries by default (`--include-status` to opt in)
+//  - In `--mode all`, suppresses watched-worker `brief`, `result`, and routine `message`
+//    progress updates while still waking immediately on `kind: "blocker"` / `[BLOCKED]`
+//  - Coalesces non-urgent board bursts (`--coalesce-ms`, default 1500 ms; 0 ms for blockers/settlements)
+//  - Generic session identity (`--session-id`, `PI_SWARM_SESSION_ID`, or host env adapters)
+//    with monotonic persisted byte cursors eliminating dropped gap messages
 
 const { existsSync, statSync, watch } = require("node:fs");
 const { join } = require("node:path");
 const {
   filterBoardEntries,
   getBoardFilePath,
+  isUrgentBoardEntry,
   readBoardRange,
 } = require("./pi-board-core.cjs");
 const {
@@ -27,6 +36,7 @@ const {
   peekRunningEventsTail,
   readBoardCursor,
   readPresence,
+  resolveHostSessionEnv,
   scanLatestAgentRuns,
   writeBoardCursorMonotonic,
   writePresence,
@@ -36,17 +46,21 @@ const {
   parseSubagentCliArgs,
 } = require("./pi-subagent-policy.cjs");
 
-const WATCHED_WORKER_SKIP_KINDS = new Set(["brief", "result"]);
+const WATCHED_ANY_SKIP_KINDS = new Set(["brief", "result"]);
+const WATCHED_ALL_SKIP_KINDS = new Set(["brief", "result", "message"]);
 
 function readNewBoardAlerts(boardFile, sinceOffset, filterOpts) {
   const range = readBoardRange(boardFile, sinceOffset);
+  const skipKinds = filterOpts.suppressWorkerProgress ? WATCHED_ALL_SKIP_KINDS : WATCHED_ANY_SKIP_KINDS;
   const filtered = filterBoardEntries(range.entries, {
     mentions: filterOpts.mentions,
     includeAll: filterOpts.includeAll,
+    excludeSilent: !filterOpts.includeStatus,
     excludeSender: filterOpts.selfHandle,
     skipKindsForSenders: filterOpts.watchedSenders && filterOpts.watchedSenders.size > 0
-      ? { senders: filterOpts.watchedSenders, kinds: WATCHED_WORKER_SKIP_KINDS }
+      ? { senders: filterOpts.watchedSenders, kinds: skipKinds }
       : null,
+    keepUrgentForSkippedSenders: true,
     limit: 32,
   });
   const alerts = filtered.entries.map((ev) => ({
@@ -130,22 +144,25 @@ function runWatchParsed(parsed) {
   const boardsDir = join(fleetHome, "boards");
   const boardFile = opts.boardId ? getBoardFilePath(fleetHome, opts.boardId) : "";
 
-  const selfHandle = (opts.self || "coordinator").toLowerCase();
+  const hostEnv = resolveHostSessionEnv(process.env);
+  const selfHandle = (opts.self || hostEnv.handle || "coordinator").toLowerCase();
   const targetMentions = Array.isArray(opts.mentions) && opts.mentions.length > 0
     ? opts.mentions
     : [selfHandle];
-  const convId = (process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
+  const sessionId = (opts.sessionId || hostEnv.sessionId || "").trim();
   const cursorKey = opts.boardId
-    ? (opts.cursor || (convId ? `${opts.boardId}--${selfHandle}--${convId}` : `${opts.boardId}--${selfHandle}`))
+    ? (opts.cursor || (sessionId ? `${opts.boardId}--${selfHandle}--${sessionId}` : `${opts.boardId}--${selfHandle}`))
     : "";
+  const streamMode = Boolean(opts.stream);
+  const coalesceMs = Number.isInteger(opts.coalesceMs) && opts.coalesceMs >= 0 ? opts.coalesceMs : 1500;
 
   // Default sinceMs looks back 15s so workers that finished between pi_spawn and watch start are caught immediately
   const sinceMs = opts.sinceMs !== undefined ? opts.sinceMs : (Date.now() - 15_000);
   let boardOffset = boardFile ? resolveInitialBoardOffset(fleetHome, boardFile, cursorKey, opts) : 0;
 
   let duplicateWatcherPid = 0;
-  if (convId && opts.boardId) {
-    const prevPres = readPresence(fleetHome, convId);
+  if (sessionId && opts.boardId) {
+    const prevPres = readPresence(fleetHome, sessionId);
     if (
       prevPres
       && Number.isInteger(prevPres.watcher_pid)
@@ -155,12 +172,16 @@ function runWatchParsed(parsed) {
     ) {
       duplicateWatcherPid = prevPres.watcher_pid;
     }
-    writePresence(fleetHome, convId, {
+    writePresence(fleetHome, sessionId, {
       board_id: opts.boardId,
       handle: selfHandle,
       state: "active",
       watcher_pid: process.pid,
       watcher_board_only: opts.ids.length === 0,
+      watcher_stream: streamMode || undefined,
+      ...(hostEnv.client && !(prevPres && prevPres.origin && prevPres.origin.client)
+        ? { origin: { ...(prevPres && prevPres.origin ? prevPres.origin : {}), client: hostEnv.client, session_id: sessionId } }
+        : {}),
     });
   }
 
@@ -170,6 +191,9 @@ function runWatchParsed(parsed) {
     const watchedDirs = new Set();
     let checkTimer = null;
     let debounceTimer = null;
+    let coalesceTimer = null;
+    let pendingAlerts = [];
+    const reportedSettledIds = new Set();
 
     // Initial scan: if --ids omitted AND --board omitted, auto-discover all currently running workers
     let targetIds = [...opts.ids];
@@ -180,6 +204,7 @@ function runWatchParsed(parsed) {
       }
     }
     const watchedSenders = new Set(targetIds.map((id) => id.toLowerCase()));
+    const suppressWorkerProgress = opts.mode === "all" && !opts.wakeOnWorkerProgress;
 
     const persistCursor = () => {
       if (!boardFile || opts.noCursor || !cursorKey) return;
@@ -188,24 +213,42 @@ function runWatchParsed(parsed) {
       writeBoardCursorMonotonic(fleetHome, cursorKey, boardOffset, fileSize);
     };
 
+    const onSignal = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      resolveExit(0);
+    };
+
     const cleanup = () => {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
       if (checkTimer) clearInterval(checkTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
+      if (coalesceTimer) clearTimeout(coalesceTimer);
       for (const w of watchers) {
         try { w.close(); } catch { /* ignore */ }
       }
       watchers.length = 0;
       persistCursor();
-      if (convId && opts.boardId) {
-        const curPres = readPresence(fleetHome, convId);
+      if (sessionId && opts.boardId) {
+        const curPres = readPresence(fleetHome, sessionId);
         if (!curPres || curPres.watcher_pid === process.pid) {
-          writePresence(fleetHome, convId, { watcher_pid: 0 });
+          writePresence(fleetHome, sessionId, { watcher_pid: 0 });
         }
       }
     };
 
-    const finishWith = (payload) => {
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+
+    const emitEvent = (payload) => {
       if (finished) return;
+      persistCursor();
+      if (streamMode) {
+        process.stdout.write(`${JSON.stringify(payload)}\n`);
+        return;
+      }
       finished = true;
       cleanup();
       process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -233,7 +276,28 @@ function runWatchParsed(parsed) {
       }
     };
 
-    const runCheck = () => {
+    const flushPendingBoardAlerts = (settledSummaries = [], stillRunning = []) => {
+      if (coalesceTimer) {
+        clearTimeout(coalesceTimer);
+        coalesceTimer = null;
+      }
+      if (pendingAlerts.length === 0) return;
+      const batch = pendingAlerts.slice(-32);
+      pendingAlerts = [];
+      emitEvent({
+        outcome: "board_message",
+        board_id: opts.boardId,
+        self: selfHandle,
+        board_next_offset: boardOffset,
+        board_messages: batch,
+        watching: targetIds,
+        ...(settledSummaries.length > 0 ? { settled: settledSummaries } : {}),
+        ...(stillRunning.length > 0 ? { still_running: stillRunning } : {}),
+        ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
+      });
+    };
+
+    const runCheck = (forceFlush = false) => {
       if (finished) return;
 
       // Lazily attach fs.watch if runsDir or boardsDir was created after startup
@@ -241,7 +305,6 @@ function runWatchParsed(parsed) {
       if (boardFile && !watchedDirs.has(boardsDir) && existsSync(boardsDir)) watchDirOnce(boardsDir);
 
       // 1. Evaluate board alerts (without returning early so simultaneous worker settlements are included!)
-      let boardAlerts = [];
       if (boardFile) {
         let fileSize = 0;
         try { fileSize = existsSync(boardFile) ? statSync(boardFile).size : 0; } catch { fileSize = 0; }
@@ -250,25 +313,33 @@ function runWatchParsed(parsed) {
           selfHandle,
           mentions: targetMentions,
           includeAll: opts.includeAll !== false,
+          includeStatus: Boolean(opts.includeStatus),
+          suppressWorkerProgress,
           watchedSenders,
         });
         boardOffset = nextOffset;
-        boardAlerts = alerts;
+        if (alerts.length > 0) {
+          pendingAlerts.push(...alerts);
+          if (pendingAlerts.length > 64) pendingAlerts = pendingAlerts.slice(-64);
+        }
       }
 
       // 2. If no target workers exist and no board is watched, exit idle immediately
       if (targetIds.length === 0 && !boardFile) {
-        finishWith({ outcome: "idle", settled: [], pending: [] });
+        emitEvent({ outcome: "idle", settled: [], pending: [] });
         return;
       }
 
       // 3. Evaluate target workers (if any)
+      const activeTargetIds = streamMode
+        ? targetIds.filter((id) => !reportedSettledIds.has(id))
+        : targetIds;
       const settledIds = [];
       const settledSummaries = [];
       const stillRunningRaw = [];
-      if (targetIds.length > 0) {
+      if (activeTargetIds.length > 0) {
         const latest = scanLatestAgentRuns(runsDir, sinceMs);
-        for (const id of targetIds) {
+        for (const id of activeTargetIds) {
           const entry = latest.get(id);
           if (!entry) {
             stillRunningRaw.push({ agent_id: id, status: "starting" });
@@ -284,36 +355,47 @@ function runWatchParsed(parsed) {
         }
       }
 
-      const verdict = evaluateWatchCompletion(targetIds, settledIds, opts.mode);
-      const workersDone = targetIds.length > 0 && verdict.done;
-      const hasAlerts = boardAlerts.length > 0;
+      const verdict = evaluateWatchCompletion(activeTargetIds, settledIds, opts.mode);
+      const workersDone = activeTargetIds.length > 0 && verdict.done;
+      const hasAlerts = pendingAlerts.length > 0;
+      const hasUrgentAlert = hasAlerts && pendingAlerts.some(isUrgentBoardEntry);
 
-      if (workersDone || hasAlerts) {
+      if (workersDone) {
+        if (coalesceTimer) {
+          clearTimeout(coalesceTimer);
+          coalesceTimer = null;
+        }
         const stillRunning = stillRunningRaw.map((item) => (
           item.agentDir ? enrichRunningEntry(item) : item
         ));
-        if (workersDone) {
-          finishWith({
-            outcome: "settled",
-            mode: opts.mode,
-            settled: settledSummaries,
-            still_running: stillRunning,
-            ...(boardFile ? { board_id: opts.boardId, board_next_offset: boardOffset } : {}),
-            ...(hasAlerts ? { board_messages: boardAlerts } : {}),
-            ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
-          });
-        } else {
-          finishWith({
-            outcome: "board_message",
-            board_id: opts.boardId,
-            self: selfHandle,
-            board_next_offset: boardOffset,
-            board_messages: boardAlerts,
-            watching: targetIds,
-            ...(settledSummaries.length > 0 ? { settled: settledSummaries } : {}),
-            ...(stillRunning.length > 0 ? { still_running: stillRunning } : {}),
-            ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
-          });
+        const batch = pendingAlerts.slice(-32);
+        pendingAlerts = [];
+        if (streamMode) {
+          for (const id of settledIds) reportedSettledIds.add(id);
+        }
+        emitEvent({
+          outcome: "settled",
+          mode: opts.mode,
+          settled: settledSummaries,
+          still_running: stillRunning,
+          ...(boardFile ? { board_id: opts.boardId, board_next_offset: boardOffset } : {}),
+          ...(batch.length > 0 ? { board_messages: batch } : {}),
+          ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
+        });
+        return;
+      }
+
+      if (hasAlerts) {
+        const stillRunning = stillRunningRaw.map((item) => (
+          item.agentDir ? enrichRunningEntry(item) : item
+        ));
+        if (forceFlush || hasUrgentAlert || coalesceMs === 0) {
+          flushPendingBoardAlerts(settledSummaries, stillRunning);
+        } else if (!coalesceTimer) {
+          coalesceTimer = setTimeout(() => {
+            coalesceTimer = null;
+            runCheck(true);
+          }, coalesceMs);
         }
       }
     };
@@ -342,7 +424,7 @@ async function main() {
   const parsed = parseSubagentCliArgs(["watch", ...process.argv.slice(2)]);
   if (parsed.action === "help") {
     process.stdout.write(
-      "Usage: node pi-watch.cjs [--ids a,b] [--mode any|all] [--board id] [--self handle] [--mention h1,h2] [--board-offset n|eof] [--cursor name] [--no-cursor] [--no-all] [--since-ms ms]\n",
+      "Usage: node pi-watch.cjs [--ids a,b] [--mode any|all] [--board id] [--self handle] [--mention h1,h2] [--board-offset n|eof] [--cursor name] [--no-cursor] [--no-all] [--include-status] [--wake-on-worker-progress] [--stream|--once] [--coalesce-ms ms] [--session-id id] [--since-ms ms]\n",
     );
     return 0;
   }

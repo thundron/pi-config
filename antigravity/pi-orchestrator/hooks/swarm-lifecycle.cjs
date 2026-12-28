@@ -165,6 +165,7 @@ async function main() {
         const filtered = boardCore.filterBoardEntries(range.entries, {
           mentions: [handle],
           includeAll: true,
+          excludeSilent: true,
           excludeSender: handle,
           limit: 16,
         });

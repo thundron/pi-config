@@ -35,6 +35,7 @@ const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const ALLOWED_NATIVE_SUBAGENT_TYPES = new Set(["browser", "image-generator"]);
 const BLOCKED_NATIVE_TOOLS = new Set(["invoke_subagent", "swarm", "run_workflow"]);
 const VALID_ROLES = new Set(["explorer", "worker", "awaiter"]);
+const VALID_POST_KINDS = new Set(["message", "status", "blocker", "handoff"]);
 const VALID_SEND_BEHAVIORS = new Set(["steer", "follow_up", "prompt"]);
 const VALID_UI_ACTIONS = new Set([
   "board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all", "set_workspace",
@@ -342,6 +343,13 @@ function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURREN
     boardId = boardCheck.value;
   }
 
+  let owner;
+  if (rawArgs.owner !== undefined) {
+    const ownerCheck = validateSafeIdentifier(rawArgs.owner, "owner");
+    if (!ownerCheck.ok) return ownerCheck;
+    owner = ownerCheck.value.toLowerCase();
+  }
+
   let role;
   if (rawArgs.role !== undefined) {
     if (typeof rawArgs.role !== "string" || !VALID_ROLES.has(rawArgs.role)) {
@@ -414,6 +422,7 @@ function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURREN
       instruction: inst.value,
       id,
       boardId,
+      owner,
       role,
       model: model.value || "auto",
       provider: provider.value,
@@ -644,12 +653,25 @@ function validateBoardPostArgs(rawArgs) {
     return { ok: false, error: `message exceeds maximum of ${MAX_BOARD_MESSAGE_BYTES} UTF-8 bytes` };
   }
 
+  let kind = "message";
+  if (rawArgs.kind !== undefined) {
+    if (typeof rawArgs.kind !== "string" || !VALID_POST_KINDS.has(rawArgs.kind)) {
+      return { ok: false, error: 'kind must be one of "message", "status", "blocker", or "handoff"' };
+    }
+    kind = rawArgs.kind;
+  }
+
+  const silent = parseOptionalBool(rawArgs.silent, "silent", false);
+  if (!silent.ok) return silent;
+
   return {
     ok: true,
     spec: {
       boardId: boardCheck.value,
       sender,
       message: textCheck.value,
+      kind,
+      silent: silent.value || kind === "status",
     },
   };
 }
@@ -732,10 +754,12 @@ function validateUiBoardTailArgs(rawArgs) {
 
 function evaluateBoardAutoWake(post, candidates, activeCount, maxConcurrent = MAX_CONCURRENT_AGENTS) {
   if (!isPlainObject(post) || typeof post.sender !== "string") return { actions: [] };
-  if (!COORDINATOR_SENDERS.has(post.sender.trim().toLowerCase())) return { actions: [] };
+  if (post.silent === true) return { actions: [] };
   if (post.kind && post.kind !== "message") return { actions: [] };
   if (!Array.isArray(post.mentions) || !Array.isArray(candidates)) return { actions: [] };
 
+  const senderLow = post.sender.trim().toLowerCase();
+  const isGlobalCoord = COORDINATOR_SENDERS.has(senderLow);
   const byId = new Map();
   for (const c of candidates) {
     if (isPlainObject(c) && typeof c.agentId === "string" && c.agentId.length > 0) {
@@ -751,6 +775,8 @@ function evaluateBoardAutoWake(post, candidates, activeCount, maxConcurrent = MA
     if (key === "all" || key === "coordinator") continue;
     const member = byId.get(key);
     if (!member) continue;
+    const isOwner = typeof member.owner === "string" && member.owner.toLowerCase() === senderLow;
+    if (!isGlobalCoord && !isOwner) continue;
     if (member.status === "running") continue;
     if (member.status === "idle" && member.persistent) {
       actions.push({ type: "send_input", agentId: member.agentId });

@@ -962,6 +962,133 @@ try {
 		await snapDisp.shutdown();
 	}
 
+	// 16. Open Swarm Protocol: owner-scoped worker routing, kind="status" silence, --mode all progress suppression, burst coalescing, and --stream zero-rearm NDJSON!
+	{
+		const { spawn } = await import("node:child_process");
+		const pFleet = join(scratch, "fleet-open-proto");
+		const pRepo = join(scratch, "proto-repo");
+		mkdirSync(pRepo, { recursive: true });
+		let capturedOwnerEnv = "";
+		const protoDisp = createMcpDispatcher({
+			fleetHome: pFleet,
+			spawnChildFn: (_cliArgs, opts) => {
+				capturedOwnerEnv = opts.env.PI_BOARD_OWNER || "";
+				const { EventEmitter } = require("node:events");
+				const { PassThrough } = require("node:stream");
+				const ch = new EventEmitter();
+				ch.stdout = new PassThrough();
+				ch.stderr = new PassThrough();
+				ch.stdin = new PassThrough();
+				ch.pid = 77777;
+				ch.exitCode = null;
+				setImmediate(() => {
+					ch.stdout.end(`${JSON.stringify({ type: "result", status: "done", id: "shader-w1", result: "shader ok" })}\n`);
+					ch.exitCode = 0;
+					ch.emit("close", 0);
+				});
+				return ch;
+			},
+		});
+		const callProto = async (name, args) => {
+			const resp = await protoDisp.handleJsonRpcMessage({
+				id: 1,
+				isNotification: false,
+				method: "tools/call",
+				params: { name, arguments: args },
+			});
+			return { isError: Boolean(resp.result.isError), data: JSON.parse(resp.result.content[0].text) };
+		};
+		// 16a) Spawning with owner="side-shader-100" routes PI_BOARD_OWNER, brief sender, and [done] settlement to @side-shader-100 (NOT @coordinator!)
+		const sp = await callProto("pi_spawn", {
+			id: "shader-w1",
+			owner: "side-shader-100",
+			role: "explorer",
+			cwd: pRepo,
+			board_id: "proto-b",
+			instruction: "Check shaders",
+		});
+		assert.equal(sp.isError, false);
+		assert.equal(sp.data.owner, "side-shader-100");
+		await new Promise((r) => setTimeout(r, 80));
+		assert.equal(capturedOwnerEnv, "side-shader-100");
+		const br = await callProto("pi_board_read", { board_id: "proto-b" });
+		assert.equal(br.data.entries.some((e) => e.kind === "brief" && e.sender === "side-shader-100"), true);
+		const resEntry = br.data.entries.find((e) => e.kind === "result" && e.sender === "shader-w1");
+		assert.ok(resEntry, "expected settlement entry");
+		assert.deepEqual(resEntry.mentions, ["side-shader-100"]);
+		assert.equal(resEntry.mentions.includes("coordinator"), false);
+
+		// 16b) kind="status" sets silent=true and does NOT auto-wake dormant workers
+		const stPost = await callProto("pi_board_post", {
+			board_id: "proto-b",
+			sender: "side-shader-100",
+			kind: "status",
+			message: "@all @shader-w1 REMOTE_9600_CLAIM informational FYI",
+		});
+		assert.equal(stPost.isError, false);
+		assert.equal(stPost.data.entry.kind, "status");
+		assert.equal(stPost.data.entry.silent, true);
+		assert.equal(stPost.data.auto_woken, undefined);
+
+		// 16c) pi-watch.cjs: suppresses kind="status" + watched-worker routine progress in --mode all, coalesces non-urgent bursts, wakes immediately on kind="blocker", and supports --stream!
+		const watchPath = resolve(repoRoot, "bin/pi-watch.cjs");
+		const bFile = join(pFleet, "boards", "proto-b.jsonl");
+		const startOff = statSync(bFile).size;
+		const appendLine = (obj) => writeFileSync(bFile, `${JSON.stringify({ id: `m-${Math.random().toString(36).slice(2, 8)}`, ts: new Date().toISOString(), ...obj })}\n`, { flag: "a" });
+
+		// Start --stream watcher (generic PI_SWARM_SESSION_ID + PI_SWARM_CLIENT="cursor", zero re-arms!)
+		const streamChild = spawn(process.execPath, [
+			watchPath, "--stream", "--ids", "w-active", "--mode", "all",
+			"--board", "proto-b", "--self", "side-shader-100",
+			"--board-offset", String(startOff), "--coalesce-ms", "180",
+			"--fleet-home", pFleet,
+		], {
+			env: { ...process.env, PI_SWARM_SESSION_ID: "cursor-sess-1", PI_SWARM_CLIENT: "cursor" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const streamEvents = [];
+		let streamBuf = "";
+		streamChild.stdout.on("data", (chunk) => {
+			streamBuf += chunk.toString("utf8");
+			let nl;
+			while ((nl = streamBuf.indexOf("\n")) !== -1) {
+				const line = streamBuf.slice(0, nl).trim();
+				streamBuf = streamBuf.slice(nl + 1);
+				if (line) streamEvents.push(JSON.parse(line));
+			}
+		});
+		await new Promise((r) => setTimeout(r, 120));
+		// 1) Status FYI and routine watched-worker progress MUST be suppressed (0 events!)
+		appendLine({ sender: "coordinator", kind: "status", silent: true, message: "@all FYI status", mentions: ["all"] });
+		appendLine({ sender: "w-active", kind: "message", message: "@side-shader-100 routine progress 50%", mentions: ["side-shader-100"] });
+		await new Promise((r) => setTimeout(r, 320));
+		assert.equal(streamEvents.length, 0, `expected status + routine worker progress suppressed, got ${JSON.stringify(streamEvents)}`);
+
+		// 2) Two non-urgent council messages 30ms apart MUST coalesce into ONE single event!
+		appendLine({ sender: "coordinator", kind: "message", message: "@side-shader-100 part 1", mentions: ["side-shader-100"] });
+		await new Promise((r) => setTimeout(r, 35));
+		appendLine({ sender: "arbiter", kind: "message", message: "@side-shader-100 part 2", mentions: ["side-shader-100"] });
+		for (let i = 0; i < 30 && streamEvents.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
+		assert.equal(streamEvents.length, 1);
+		assert.equal(streamEvents[0].board_messages.length, 2);
+
+		// 3) Same --stream process stays alive (0 re-arms!) and IMMEDIATELY emits a second event when watched worker posts kind="blocker"!
+		appendLine({ sender: "w-active", kind: "blocker", message: "@side-shader-100 need decision on ABI", mentions: ["side-shader-100"] });
+		for (let i = 0; i < 30 && streamEvents.length < 2; i++) await new Promise((r) => setTimeout(r, 40));
+		assert.equal(streamEvents.length, 2);
+		assert.equal(streamEvents[1].board_messages[0].kind, "blocker");
+		assert.equal(streamEvents[1].board_messages[0].sender, "w-active");
+
+		// Verify generic host presence recorded client="cursor"
+		const store = require("../bin/pi-fleet-store.cjs");
+		const cursorPres = store.readPresence(pFleet, "cursor-sess-1");
+		assert.equal(cursorPres?.origin?.client, "cursor");
+
+		streamChild.kill("SIGTERM");
+		await new Promise((r) => streamChild.once("exit", r));
+		await protoDisp.shutdown();
+	}
+
 	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");
 } finally {
 	try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore Windows handle release lag */ }

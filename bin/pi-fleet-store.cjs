@@ -516,6 +516,7 @@ function upsertSwarmMember(fleetHome, swarmId, rec) {
       thinking: rec.thinking,
       cwd: rec.cwd,
       thread: rec.thread || rec.role || "General",
+      owner: rec.owner || undefined,
       task_title: rec.taskTitle || rec.id,
       status: rec.status,
       board_id: swarmId,
@@ -869,6 +870,44 @@ function findDiskRunsForAgent(fleetHome, agentId, filter = {}) {
   return matches;
 }
 
+function resolveHostSessionEnv(env = process.env) {
+  const e = env && typeof env === "object" ? env : {};
+  const clean = (v) => (typeof v === "string" ? v.trim() : "");
+  const genericId = clean(e.PI_SWARM_SESSION_ID) || clean(e.SWARM_SESSION_ID) || clean(e.PI_SESSION_ID);
+  const genericClient = clean(e.PI_SWARM_CLIENT) || clean(e.SWARM_CLIENT);
+  const genericHandle = clean(e.PI_SWARM_HANDLE) || clean(e.SWARM_HANDLE) || clean(e.PI_BOARD_OWNER);
+  if (genericId) {
+    return {
+      sessionId: genericId,
+      client: genericClient || undefined,
+      handle: genericHandle ? genericHandle.replace(/^@+/, "").toLowerCase() : undefined,
+    };
+  }
+  const adapters = [
+    ["ANTIGRAVITY_CONVERSATION_ID", "antigravity"],
+    ["CLAUDE_SESSION_ID", "claude-code"],
+    ["CURSOR_SESSION_ID", "cursor"],
+    ["OPENCODE_SESSION_ID", "opencode"],
+    ["CODEX_SESSION_ID", "codex"],
+    ["VSCODE_SESSION_ID", "vscode"],
+  ];
+  for (const [key, client] of adapters) {
+    const val = clean(e[key]);
+    if (val) {
+      return {
+        sessionId: val,
+        client: genericClient || client,
+        handle: genericHandle ? genericHandle.replace(/^@+/, "").toLowerCase() : undefined,
+      };
+    }
+  }
+  return {
+    sessionId: "",
+    client: genericClient || undefined,
+    handle: genericHandle ? genericHandle.replace(/^@+/, "").toLowerCase() : undefined,
+  };
+}
+
 module.exports = {
   MAX_EVENTS_WINDOW_BYTES,
   STALE_PID_MAX_IDLE_MS,
@@ -899,6 +938,7 @@ module.exports = {
   readPresence,
   listPresence,
   writePresence,
+  resolveHostSessionEnv,
   readActiveWorkspace,
   writeActiveWorkspace,
   ensureSessionDecompressed,

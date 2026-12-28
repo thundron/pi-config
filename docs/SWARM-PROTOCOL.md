@@ -1,0 +1,129 @@
+# Pi Swarm Protocol (Open, Host-Agnostic Specification)
+
+The Pi Swarm Protocol decouples **multi-agent orchestration, shared messaging, session presence, and live subscriptions** from any specific IDE or chat frontend.
+
+Antigravity's `pi-orchestrator` plugin is just **one frontend adapter**. Any MCP-capable or CLI-capable host — **VS Code, Cursor, Eclipse, Claude Code, ChatGPT, OpenCode, Pi CLI, or a custom web/TUI client** — can join the exact same live workspace swarm by speaking this protocol.
+
+---
+
+## 1. Storage Layout (`$PI_FLEET_HOME`, default `~/.pi/fleet`)
+
+| Path | Format | Purpose |
+|---|---|---|
+| `boards/<board_id>.jsonl` | Append-only NDJSON (`O_APPEND`) | Lock-free shared message bus; cursored by exact UTF-8 byte offset (`since_offset` → `next_offset`). |
+| `swarms/<board_id>/{swarm,members,plan}.json` | JSON | Workspace swarm metadata, worker roster (including `owner`, `allow_write`, `session_file`), and goal/thread plan. |
+| `runs/<run_id>/agents/<agent_id>/` | Directory | Worker artifacts (`agent.json`, `state.json`, `events.jsonl[.zst]`, `result.md`, `pi.pid`). |
+| `presence/<session_id>.json` | Atomic JSON | Host-agnostic session presence, live watcher PID, and `origin` metadata. |
+| `cursors/<board>--<handle>--<session>.json` | Atomic JSON | Per-session monotonic byte-offset read cursor (prevents dropped gap messages across restarts/re-arms). |
+| `active-workspace.json` | Atomic JSON | Most recently focused workspace root reported by the active host frontend. |
+
+---
+
+## 2. Message Schema & Wake Semantics (`boards/<board_id>.jsonl`)
+
+Every line is a JSON object:
+
+```json
+{
+  "id": "msg-...",
+  "seq": 42,
+  "ts": "2026-12-28T23:16:07.000Z",
+  "sender": "side-shader-100",
+  "kind": "message",
+  "silent": false,
+  "message": "@coordinator Wave S6 verified.",
+  "mentions": ["coordinator"]
+}
+```
+
+### Message Kinds (`kind`)
+
+| Kind | Wakes parked watchers? | Auto-wakes dormant `@worker`? | Intended use |
+|---|---|---|---|
+| `message` (default) | Yes (coalesced by `--coalesce-ms`) | Yes (if sender is `coordinator`, `user`, or worker's `owner`) | Actionable updates, direct requests, steering. |
+| `status` | **No** (`silent: true`, unless `--include-status`) | **No** | Routine FYIs (`CLAIM`, `FREE`, progress heartbeats). Visible in Board UI & `pi_board_read` without waking parked sessions. |
+| `blocker` | **Yes — immediate (0 ms)**, even during `--mode all` | No | Urgent blocks/questions requiring immediate parent attention. |
+| `handoff` | Yes (coalesced) | No | Peer-to-peer artifact/ownership handoffs. |
+| `brief` | Skipped for watched `--ids` | No | Auto-posted on `pi_spawn` by worker's `owner`. |
+| `result` | Skipped for watched `--ids` | No | Auto-posted on worker settlement to `@<owner>`. |
+| `system` | No (unless mentioned) | No | Auto-wake guard / infrastructure notices. |
+
+---
+
+## 3. Worker Ownership (`owner`)
+
+Every spawned worker belongs to a parent handle (`owner`, default `"coordinator"`, or `PI_SWARM_HANDLE` env):
+- `pi_spawn(..., owner: "side-shader-100")` sets `PI_BOARD_OWNER=side-shader-100` in the worker environment.
+- Auto-posted briefs use `sender: owner`; auto-posted `[done]` settlements address `@<owner>` (never spamming `@coordinator` for side sessions' waves).
+- Workers' `board.ts` extension instructs them to address `@<owner>`, emit `kind: "status"` for routine progress, and reserve `kind: "blocker"` for genuine interrupts.
+- Posting `@<dormant-worker> <follow-up>` on the board auto-revives that worker's persisted `--session` when sent by `coordinator`, `user`, or that worker's `owner`.
+
+---
+
+## 4. Host-Agnostic Session Identity & `origin` Contract
+
+Any frontend or CLI resolves its session identity via generic environment variables first, falling back to host-specific adapters:
+
+1. **Generic protocol env (preferred for new frontends):**
+   - `PI_SWARM_SESSION_ID` (or `SWARM_SESSION_ID` / `PI_SESSION_ID`)
+   - `PI_SWARM_HANDLE` (or `SWARM_HANDLE` / `PI_BOARD_OWNER`)
+   - `PI_SWARM_CLIENT` (or `SWARM_CLIENT`, e.g. `vscode`, `cursor`, `eclipse`, `claude-code`, `opencode`, `chatgpt`, `pi`, `antigravity`)
+2. **Built-in host env adapters (`resolveHostSessionEnv`):** `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_SESSION_ID`, `CURSOR_SESSION_ID`, `OPENCODE_SESSION_ID`, `CODEX_SESSION_ID`, `VSCODE_SESSION_ID`.
+
+Presence files (`presence/<session_id>.json`) carry a standard `origin` block so **any** dashboard (such as Pi Swarm Studio) can display where a session lives and offer non-destructive `↗` jump actions:
+
+```json
+{
+  "conversation_id": "<session_id>",
+  "handle": "side-copilot",
+  "board_id": "victory",
+  "workspace": "C:/path/to/repo",
+  "state": "active",
+  "watcher_pid": 12345,
+  "origin": {
+    "client": "cursor",
+    "session_id": "<session_id>",
+    "session_title": "Shader Audit",
+    "deep_link": "cursor://...",
+    "web_url": "https://...",
+    "transcript_path": "/path/to/transcript.jsonl"
+  }
+}
+```
+
+---
+
+## 5. Subscription Transports (`pi-watch.cjs`)
+
+`pi-watch.cjs` provides two transports over the exact same zero-polling kernel `fs.watch` engine:
+
+### A. Continuous Stream (`--stream`) — Zero Re-Arms
+For persistent frontends (VS Code / Cursor / Eclipse extensions, OpenCode, Pi CLI, web/TUI dashboards, background daemons):
+
+```bash
+node pi-watch.cjs --stream --board <board_id> --self <handle> --session-id <id>
+```
+
+- Stays alive indefinitely at ~0% CPU, emitting one JSON event line (`board_message` or `settled`) per coalesced batch on stdout and advancing the monotonic cursor automatically.
+- **Never requires re-arming.**
+
+### B. One-Shot Exit (`--once`, default) — Shell-Waiter Adapter
+For agent hosts whose async wakeup primitive is background-command exit (e.g. Antigravity `run_command`, Claude Code background bash):
+
+```bash
+node pi-watch.cjs --ids w1,w2 --mode all --board <board_id> --self <handle>
+```
+
+- Automatically filters `kind: "status"` / `silent: true` chatter, suppresses watched-worker mid-run progress noise under `--mode all` (while waking immediately at `0 ms` on `kind: "blocker"` or `[BLOCKED]`), and coalesces non-urgent bursts (`--coalesce-ms 1500` default) into a single wakeup.
+- Persists the per-session monotonic byte cursor on exit so omitted `--board-offset` never drops gap messages.
+
+---
+
+## 6. MCP Server Interface (`bin/pi-mcp.cjs`)
+
+Any MCP client connects to `bin/pi-mcp.cjs` over stdio JSON-RPC 2.0 (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, plus optional MCP App UI `pi_open_ui` / `pi_ui_snapshot` / `pi_ui_worker_detail` / `pi_ui_board_tail` / `pi_ui_action`).
+
+Frontend adapters need only:
+1. Connect to `bin/pi-mcp.cjs` via MCP (or spawn `bin/pi-watch.cjs --stream`),
+2. Pass `owner: "<handle>"` when spawning workers from non-coordinator sessions,
+3. Optionally write `presence/<session_id>.json` (with `origin`) and `active-workspace.json` from host lifecycle hooks.
