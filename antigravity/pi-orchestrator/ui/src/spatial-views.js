@@ -170,7 +170,7 @@ export class SpatialCanvasEngine {
 		this.animStart = 0;
 
 		// Viewport transform for Orbit
-		this.vp = { tx: 0, ty: 0, scale: 1, fitted: false };
+		this.vp = { tx: 0, ty: 0, scale: 1, fitted: false, fittedCount: -1 };
 
 		// Secondary stage for Hive / Mentions (also persistent pan/zoom!)
 		this.altStage = null;
@@ -352,8 +352,8 @@ export class SpatialCanvasEngine {
 				this.vp.tx += (nw - prevW) / 2;
 				this.vp.ty += (nh - prevH) / 2;
 				this._applyTransform();
-			} else if (!this.vp.fitted && this.pods.size > 0) {
-				this.fitToContent(false);
+			} else if (!this.vp.fitted) {
+				this.fitToContent();
 			}
 		};
 
@@ -450,6 +450,7 @@ export class SpatialCanvasEngine {
 		this.vp.tx = this.vw / 2 - cx * fitScale;
 		this.vp.ty = padTop + availH / 2 - cy * fitScale;
 		this.vp.fitted = true;
+		this.vp.fittedCount = this.pods.size;
 		this._applyTransform();
 	}
 
@@ -973,8 +974,8 @@ export class SpatialCanvasEngine {
 		// Trigger smooth 420ms cubic-out glide if any worker changed state ring or joined!
 		if (needsGlide) this._startGlideAnimation();
 
-		// Fit ONCE when the very first populated roster lands (never re-centers later on polls!)
-		if (!this.vp.fitted && (!hadPodsBefore || this.pods.size > 0) && this.pods.size > 0) {
+		// Fit on initial mount (including 0-pod idle Coordinator) and once when transitioning 0 -> N pods
+		if (!this.vp.fitted || (this.vp.fittedCount === 0 && this.pods.size > 0)) {
 			this.fitToContent();
 		}
 	}
