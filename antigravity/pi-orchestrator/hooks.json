@@ -12,5 +12,33 @@
         ]
       }
     ]
+  },
+  "pi-swarm-lifecycle": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/swarm-lifecycle.cjs",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/swarm-lifecycle.cjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node hooks/swarm-lifecycle.cjs",
+        "timeout": 5
+      }
+    ]
   }
 }

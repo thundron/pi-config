@@ -663,6 +663,10 @@ assert.deepEqual(p.parseSubagentCliArgs(["doctor", "--prune", "--reset-auth", "-
 });
 assert.equal(p.parseSubagentCliArgs(["doctor", "--bogus"]).action, "error");
 
+assert.equal(p.shouldPassInstructionViaStdin("short instruction"), false);
+assert.equal(p.shouldPassInstructionViaStdin("  @arbiter Wave 1b: inspect"), true);
+assert.equal(p.shouldPassInstructionViaStdin("x".repeat(20_000)), true);
+
 assert.equal(p.parseSubagentCliArgs(["watch", "--help"]).action, "help");
 assert.equal(p.parseSubagentCliArgs(["watch", "-h"]).action, "help");
 assert.equal(p.parseSubagentCliArgs(["watch", "--ids"]).action, "error");
@@ -674,16 +678,40 @@ assert.equal(p.parseSubagentCliArgs(["watch", "--board"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--board", "../bad"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--board-offset"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--board-offset", "-1"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--board-offset", "eof"]).opts.boardOffset, "eof");
+assert.equal(p.parseSubagentCliArgs(["watch", "--self"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--self", "../bad"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--mention"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--mention", " , "]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--mention", "../bad"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--cursor"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["watch", "--cursor", "../bad"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--since-ms"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--since-ms", "nope"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--fleet-home"]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--fleet-home", "   "]).action, "error");
 assert.equal(p.parseSubagentCliArgs(["watch", "--unknown"]).action, "error");
 assert.deepEqual(
-	p.parseSubagentCliArgs(["watch", "--ids", "w1,w2,w1", "--mode", "all", "--board", "victory", "--board-offset", "64", "--since-ms", "1000", "--fleet-home", "/tmp/f"]),
+	p.parseSubagentCliArgs([
+		"watch", "--ids", "w1,w2,w1", "--mode", "all", "--board", "victory",
+		"--board-offset", "64", "--self", "Side-Copilot", "--mention", "@Side-Copilot,arbiter,arbiter",
+		"--cursor", "cur-1", "--no-cursor", "--no-all", "--since-ms", "1000", "--fleet-home", "/tmp/f",
+	]),
 	{
 		action: "watch",
-		opts: { ids: ["w1", "w2"], mode: "all", boardId: "victory", boardOffset: 64, sinceMs: 1000, fleetHome: "/tmp/f" },
+		opts: {
+			ids: ["w1", "w2"],
+			mode: "all",
+			boardId: "victory",
+			boardOffset: 64,
+			self: "side-copilot",
+			mentions: ["side-copilot", "arbiter"],
+			cursor: "cur-1",
+			noCursor: true,
+			includeAll: false,
+			sinceMs: 1000,
+			fleetHome: "/tmp/f",
+		},
 	},
 );
 assert.equal(p.parseSubagentCliArgs(["watch", "--mode", "any"]).opts.mode, "any");

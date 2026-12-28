@@ -17,7 +17,7 @@ import {
 	renderTimelineView,
 } from "./spatial-views.js";
 
-const APP_VERSION = "1.11.0";
+const APP_VERSION = "1.12.0";
 const app = new App({ name: "Pi Swarm Studio", version: APP_VERSION }, {});
 
 const state = {
@@ -747,21 +747,24 @@ function renderHeaderHud() {
 	const done = agents.filter((a) => a.status === "done").length;
 	const total = agents.length;
 	const totalCost = getAllRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
-	const maxSlots = snap.kpis?.max_concurrent || 12;
-
-	const activeLabel = `${active}/${maxSlots}`;
-	const activeColor = running ? "#4ade80" : idle ? "#60a5fa" : "#71717a";
-	const activeKey = `${activeLabel}|${activeColor}`;
+	const maxSlots = Number.isInteger(snap.kpis?.max_concurrent) ? snap.kpis.max_concurrent : 48;
+	const showCap = maxSlots > 0 && active >= Math.ceil(maxSlots * 0.75);
+	const activeLabel = showCap ? `${active}/${maxSlots}` : `${active} live`;
+	const activeColor = showCap ? "#fbbf24" : running ? "#4ade80" : idle ? "#60a5fa" : "#71717a";
+	const activeKey = `${activeLabel}|${activeColor}|${maxSlots}`;
 	if (activeKey !== state.hudActiveKey) {
 		state.hudActiveKey = activeKey;
 		const activeDial = $("dialActive");
 		if (activeDial) {
 			activeDial.textContent = "";
-			activeDial.appendChild(createProgressRingSvg(active, maxSlots, 17, activeColor));
+			activeDial.appendChild(createProgressRingSvg(active, Math.max(1, maxSlots || Math.max(active, 12)), 17, activeColor));
 			const span = document.createElement("span");
 			span.textContent = activeLabel;
 			activeDial.appendChild(span);
 			activeDial.classList.toggle("is-hot", running > 0);
+			activeDial.title = maxSlots > 0
+				? `${active} active worker(s) (safety breaker: ${maxSlots})`
+				: `${active} active worker(s) (unlimited)`;
 		}
 	}
 
@@ -2033,9 +2036,19 @@ async function submitDraft(input, makeArgs) {
 	}
 }
 
+function boardPostSenderForUi(message) {
+	// Use sender="user" on v1.12+ (or whenever @coordinator is mentioned) so human UI posts
+	// wake @coordinator watchers AND trigger dormant @worker auto-wake cleanly.
+	if (/(?:^|[^A-Za-z0-9_@])@coordinator\b/i.test(String(message || ""))) return "user";
+	const sv = String(state.snapshot?.server_version || "");
+	const parts = sv.split(".").map((n) => Number(n));
+	if (parts.length >= 2 && (parts[0] > 1 || (parts[0] === 1 && parts[1] >= 12))) return "user";
+	return "coordinator";
+}
+
 function submitBoardDraft(input) {
 	return submitDraft(input, (message) => canPostToBoard()
-		? { action: "board_post", board_id: state.selectedBoardId, sender: "coordinator", message }
+		? { action: "board_post", board_id: state.selectedBoardId, sender: boardPostSenderForUi(message), message }
 		: null);
 }
 

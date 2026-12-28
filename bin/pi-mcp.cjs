@@ -34,11 +34,15 @@ const {
   readBoardRange,
 } = require("./pi-board-core.cjs");
 const {
+  compressStaleFleetFiles,
+  ensureSessionDecompressed,
   ensureSwarmRecord: ensureSwarmRecordOnDisk,
+  findDiskRunsForAgent,
   getAgentDir,
   getFleetHome,
   listDiskBoards,
   listDiskRuns,
+  readActiveWorkspace,
   readJsonSafe,
   readSwarmMembers: readSwarmMembersOnDisk,
   readSwarmPlan: readSwarmPlanOnDisk,
@@ -90,7 +94,7 @@ const { routeTask } = require("./pi-router.cjs");
 const { formatSubagentModelsTable } = require("./pi-subagent-policy.cjs");
 
 const SERVER_NAME = "pi-orchestrator";
-const SERVER_VERSION = "1.11.0";
+const SERVER_VERSION = "1.12.0";
 const MAX_DIFF_PATCH_CHARS = 48_000;
 const MAX_IMAGE_PREVIEW_BYTES = 512 * 1024;
 const CONTEXT_CHUNK_BYTES = 64 * 1024;
@@ -519,6 +523,9 @@ const TOOL_DEFINITIONS = [
       required: ["agent_id"],
       properties: {
         agent_id: { type: "string" },
+        board_id: { type: "string", description: "Optional board_id to disambiguate disk-persisted runs after MCP restart." },
+        cwd: { type: "string", description: "Optional workspace path to disambiguate disk-persisted runs." },
+        run_id: { type: "string", description: "Optional exact run_id to inspect from disk." },
       },
     },
   },
@@ -541,6 +548,9 @@ const TOOL_DEFINITIONS = [
       properties: {
         agent_id: { type: "string" },
         max_chars: { type: "integer", minimum: 256, maximum: 262144, description: "Optional max chars to return (default 65536)." },
+        board_id: { type: "string", description: "Optional board_id to disambiguate disk-persisted runs after MCP restart." },
+        cwd: { type: "string", description: "Optional workspace path to disambiguate disk-persisted runs." },
+        run_id: { type: "string", description: "Optional exact run_id to retrieve from disk." },
       },
     },
   },
@@ -707,6 +717,11 @@ function createMcpDispatcher(options = {}) {
   const uiAppHtmlPath = options.uiAppHtmlPath || undefined;
   const spawnChildFn = options.spawnChildFn || defaultSpawnSubagentProcess;
   const sendClientRequest = typeof options.sendClientRequest === "function" ? options.sendClientRequest : null;
+  const envMaxRaw = process.env.PI_MAX_CONCURRENT_AGENTS;
+  const parsedEnvMax = envMaxRaw !== undefined && envMaxRaw.trim() !== "" ? Number(envMaxRaw) : NaN;
+  const maxConcurrentAgents = Number.isInteger(options.maxConcurrentAgents) && options.maxConcurrentAgents >= 0
+    ? options.maxConcurrentAgents
+    : (Number.isInteger(parsedEnvMax) && parsedEnvMax >= 0 ? parsedEnvMax : MAX_CONCURRENT_AGENTS);
   const agents = new Map();
   const coordinatorBoardCursors = new Map();
   const boardSeqCounters = new Map();
@@ -714,6 +729,34 @@ function createMcpDispatcher(options = {}) {
   let clientSupportsRoots = false;
   let hostWorkspaceRoots = [];
   let seqCounter = 0;
+
+  // Lazy bounded background compression of stale (>48h) mcp-sessions & dead-PID events.jsonl
+  // so startup stays <20ms while fleet disk footprint stays ~10x smaller without losing history.
+  const gcTimer = setTimeout(() => {
+    const liveSessions = new Set();
+    for (const r of agents.values()) {
+      if ((r.status === "running" || r.status === "idle") && r.sessionFile) liveSessions.add(r.sessionFile);
+    }
+    try { compressStaleFleetFiles(fleetHome, liveSessions, 10); } catch { /* best-effort */ }
+  }, 15_000);
+  gcTimer.unref?.();
+
+  function activeSlotSummary() {
+    const now = Date.now();
+    const out = [];
+    for (const rec of agents.values()) {
+      if (rec.status === "running" || rec.status === "idle") {
+        out.push({
+          agent_id: rec.id,
+          board_id: rec.boardId || undefined,
+          role: rec.role,
+          status: rec.status,
+          elapsed_s: Math.max(0, Math.round((now - rec.startedAt) / 1000)),
+        });
+      }
+    }
+    return out;
+  }
 
   function parseRootUriToPath(uri) {
     if (typeof uri !== "string" || !uri.trim()) return "";
@@ -1198,8 +1241,14 @@ function createMcpDispatcher(options = {}) {
   }
 
   function handlePiSpawn(rawArgs) {
-    const checked = validatePiSpawnArgs(rawArgs, countActiveAgents());
-    if (!checked.ok) return { isError: true, data: { error: checked.error } };
+    const checked = validatePiSpawnArgs(rawArgs, countActiveAgents(), maxConcurrentAgents);
+    if (!checked.ok) {
+      const isCap = typeof checked.error === "string" && checked.error.startsWith("Concurrency limit reached");
+      return {
+        isError: true,
+        data: { error: checked.error, ...(isCap ? { active_agents_summary: activeSlotSummary() } : {}) },
+      };
+    }
     const baseCwd = resolve(checked.spec.cwd || process.cwd());
     if (!existsSync(baseCwd)) {
       return { isError: true, data: { error: `cwd does not exist: ${baseCwd}` } };
@@ -1257,18 +1306,91 @@ function createMcpDispatcher(options = {}) {
         session_file: sessionFile,
         context_files_attached: packed.attachedFiles,
         active_agents: countActiveAgents(),
-        max_concurrent_agents: MAX_CONCURRENT_AGENTS,
+        max_concurrent_agents: maxConcurrentAgents,
+      },
+    };
+  }
+
+  function resolveDiskCandidateForResume(agentId, rawArgs) {
+    const filter = {
+      boardId: typeof rawArgs?.board_id === "string" ? rawArgs.board_id.trim() : "",
+      cwd: typeof rawArgs?.cwd === "string" ? rawArgs.cwd.trim() : "",
+      runId: typeof rawArgs?.run_id === "string" ? rawArgs.run_id.trim() : "",
+    };
+    const matches = findDiskRunsForAgent(fleetHome, agentId, filter);
+    if (matches.length === 0) return { ok: false, error: `Unknown agent_id "${agentId}"` };
+    if (!filter.boardId && !filter.cwd && !filter.runId) {
+      const distinctRepos = new Set(matches.map((m) => String(m.repoCwd || m.boardId || "").toLowerCase()).filter(Boolean));
+      if (distinctRepos.size > 1) {
+        const choices = matches.slice(0, 5).map((m) => ({
+          run_id: m.runId,
+          board_id: m.boardId,
+          repo_cwd: m.repoCwd,
+        }));
+        return {
+          ok: false,
+          error: `Ambiguous agent_id "${agentId}" exists across multiple workspaces on disk; pass board_id, cwd, or run_id to disambiguate.`,
+          candidates: choices,
+        };
+      }
+    }
+    const pick = matches[0];
+    const st = pick.stateDoc || {};
+    const ag = pick.agentDoc || {};
+    const boardId = pick.boardId || deriveSwarmSlug(pick.repoCwd || ag.cwd || "", "");
+    const members = boardId ? readSwarmMembers(boardId) : {};
+    const mem = members[pick.agentId] || Object.values(members).find((m) => m && String(m.id || "").toLowerCase() === pick.agentId.toLowerCase()) || {};
+    const sessionFile = st.session_file || mem.session_file;
+    const cwd = pick.repoCwd || mem.cwd || ag.cwd;
+    const role = st.role || ag.role || mem.role || "worker";
+    const allowWrite = Array.isArray(ag.allowWrite) ? ag.allowWrite : (Array.isArray(mem.allow_write) ? mem.allow_write : []);
+    const denyCommands = Array.isArray(ag.denyCommands) ? ag.denyCommands : (Array.isArray(mem.deny_commands) ? mem.deny_commands : []);
+    const noCommit = ag.noCommit !== undefined ? Boolean(ag.noCommit) : (mem.no_commit !== undefined ? Boolean(mem.no_commit) : true);
+    const worktreeRoot = ag.worktreeRoot || mem.worktree_root || undefined;
+    const model = st.provider ? `${st.provider}/${st.model}` : (st.model || (ag.provider ? `${ag.provider}/${ag.model}` : ag.model) || mem.model || "auto");
+    return {
+      ok: true,
+      rec: {
+        id: pick.agentId,
+        status: st.status || "stopped",
+        persistent: false,
+        sessionFile,
+        cwd,
+        boardId,
+        thread: st.thread || ag.thread || mem.thread || role,
+        role,
+        resolvedModel: model,
+        requestedModel: model,
+        provider: st.provider || ag.provider || mem.provider,
+        thinking: st.thinking || ag.thinking || mem.thinking,
+        worktreeRoot,
+        parentRef: mem.parent_ref,
+        retainWorktree: Boolean(mem.retain_worktree),
+        noCommit,
+        allowWrite,
+        denyCommands,
+        fromDisk: true,
       },
     };
   }
 
   function handlePiResume(rawArgs) {
-    const checked = validatePiResumeArgs(rawArgs, countActiveAgents());
-    if (!checked.ok) return { isError: true, data: { error: checked.error } };
+    const checked = validatePiResumeArgs(rawArgs, countActiveAgents(), maxConcurrentAgents);
+    if (!checked.ok) {
+      const isCap = typeof checked.error === "string" && checked.error.startsWith("Concurrency limit reached");
+      return {
+        isError: true,
+        data: { error: checked.error, ...(isCap ? { active_agents_summary: activeSlotSummary() } : {}) },
+      };
+    }
     const { agentId, instruction, contextFiles, timeoutMs, maxTurns, maxErrorStreak, budgetUsd } = checked.spec;
 
-    const prev = agents.get(agentId);
-    if (!prev) return { isError: true, data: { error: `Unknown agent_id "${agentId}"` } };
+    let prev = agents.get(agentId);
+    if (!prev) {
+      const disk = resolveDiskCandidateForResume(agentId, rawArgs);
+      if (!disk.ok) return { isError: true, data: { error: disk.error, ...(disk.candidates ? { candidates: disk.candidates } : {}) } };
+      prev = disk.rec;
+    }
     if (prev.status === "running") {
       return { isError: true, data: { error: `Agent "${agentId}" is still running; use pi_send_input (RPC) or wait for it to settle.` } };
     }
@@ -1277,6 +1399,13 @@ function createMcpDispatcher(options = {}) {
     }
     if (!prev.sessionFile) {
       return { isError: true, data: { error: `Agent "${agentId}" was spawned with persist_session=false and cannot be resumed.` } };
+    }
+    const hasSession = ensureSessionDecompressed(prev.sessionFile);
+    if (prev.fromDisk && !hasSession) {
+      return { isError: true, data: { error: `Agent "${agentId}" session file is missing on disk: ${prev.sessionFile}` } };
+    }
+    if (!prev.cwd || !existsSync(prev.cwd)) {
+      return { isError: true, data: { error: `Agent "${agentId}" cwd no longer exists: ${prev.cwd}` } };
     }
 
     const overlap = validateAllowWriteOverlap(
@@ -1586,13 +1715,46 @@ function createMcpDispatcher(options = {}) {
     const idCheck = validateSafeIdentifier(rawArgs && rawArgs.agent_id, "agent_id");
     if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
     const rec = agents.get(idCheck.value);
-    if (!rec) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
+    if (rec) {
+      return {
+        isError: false,
+        data: {
+          ...summarizeAgent(rec, false),
+          events_path: rec.eventsPath,
+          recent_events: rec.recentEvents,
+        },
+      };
+    }
+    // Safe disk fallback after MCP server restart (explicitly tagged from_disk: true)
+    const matches = findDiskRunsForAgent(fleetHome, idCheck.value, {
+      boardId: typeof rawArgs?.board_id === "string" ? rawArgs.board_id.trim() : "",
+      cwd: typeof rawArgs?.cwd === "string" ? rawArgs.cwd.trim() : "",
+      runId: typeof rawArgs?.run_id === "string" ? rawArgs.run_id.trim() : "",
+    });
+    if (matches.length === 0) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
+    const pick = matches[0];
+    const st = pick.stateDoc || {};
+    const ag = pick.agentDoc || {};
+    const otherWorkspaces = [...new Set(matches.slice(1).map((m) => m.repoCwd).filter((w) => w && w !== pick.repoCwd))];
     return {
       isError: false,
       data: {
-        ...summarizeAgent(rec, false),
-        events_path: rec.eventsPath,
-        recent_events: rec.recentEvents,
+        agent_id: pick.agentId,
+        run_id: pick.runId,
+        from_disk: true,
+        status: st.status || "stopped",
+        role: st.role || ag.role,
+        model: st.provider ? `${st.provider}/${st.model}` : (st.model || ag.model),
+        cwd: st.cwd || ag.cwd,
+        repo_cwd: pick.repoCwd,
+        board_id: pick.boardId,
+        turns: st.turns || 0,
+        tool_calls: st.tool_calls || 0,
+        cost_usd: st.cost_usd || 0,
+        elapsed_ms: st.wall_ms || 0,
+        error: st.error,
+        events_path: join(pick.agentDir, "events.jsonl"),
+        ...(otherWorkspaces.length > 0 ? { other_workspaces: otherWorkspaces } : {}),
       },
     };
   }
@@ -1608,7 +1770,7 @@ function createMcpDispatcher(options = {}) {
       isError: false,
       data: {
         active_agents: countActiveAgents(),
-        max_concurrent_agents: MAX_CONCURRENT_AGENTS,
+        max_concurrent_agents: maxConcurrentAgents,
         agents: list,
       },
     };
@@ -1617,23 +1779,61 @@ function createMcpDispatcher(options = {}) {
   async function handlePiResult(rawArgs) {
     const idCheck = validateSafeIdentifier(rawArgs && rawArgs.agent_id, "agent_id");
     if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
-    const rec = agents.get(idCheck.value);
-    if (!rec) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
     const maxChars =
       rawArgs && typeof rawArgs.max_chars === "number" && Number.isInteger(rawArgs.max_chars) && rawArgs.max_chars >= 256
         ? Math.min(rawArgs.max_chars, 262_144)
         : MAX_RESULT_CHARS;
-    const truncated = truncateResultText(rec.result || "", maxChars);
-    const gitSummary = await collectScopedGitSummary(rec);
+    const rec = agents.get(idCheck.value);
+    if (rec) {
+      const truncated = truncateResultText(rec.result || "", maxChars);
+      const gitSummary = await collectScopedGitSummary(rec);
+      return {
+        isError: false,
+        data: {
+          ...summarizeAgent(rec, false),
+          result: truncated.text,
+          result_truncated: truncated.truncated,
+          git: gitSummary,
+          events_path: rec.eventsPath,
+          stderr_tail: rec.stderrTail || undefined,
+        },
+      };
+    }
+    const matches = findDiskRunsForAgent(fleetHome, idCheck.value, {
+      boardId: typeof rawArgs?.board_id === "string" ? rawArgs.board_id.trim() : "",
+      cwd: typeof rawArgs?.cwd === "string" ? rawArgs.cwd.trim() : "",
+      runId: typeof rawArgs?.run_id === "string" ? rawArgs.run_id.trim() : "",
+    });
+    if (matches.length === 0) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
+    const pick = matches[0];
+    const st = pick.stateDoc || {};
+    const ag = pick.agentDoc || {};
+    const rawResult = readTailFileBounded(join(pick.agentDir, "result.md"), maxChars) || st.result || "";
+    const truncated = truncateResultText(rawResult, maxChars);
+    const stderrTail = readTailFileBounded(join(pick.agentDir, "stderr.log"), 4096);
+    const otherWorkspaces = [...new Set(matches.slice(1).map((m) => m.repoCwd).filter((w) => w && w !== pick.repoCwd))];
     return {
       isError: false,
       data: {
-        ...summarizeAgent(rec, false),
+        agent_id: pick.agentId,
+        run_id: pick.runId,
+        from_disk: true,
+        status: st.status || "stopped",
+        role: st.role || ag.role,
+        model: st.provider ? `${st.provider}/${st.model}` : (st.model || ag.model),
+        cwd: st.cwd || ag.cwd,
+        repo_cwd: pick.repoCwd,
+        board_id: pick.boardId,
+        turns: st.turns || 0,
+        tool_calls: st.tool_calls || 0,
+        cost_usd: st.cost_usd || 0,
+        elapsed_ms: st.wall_ms || 0,
+        error: st.error,
         result: truncated.text,
         result_truncated: truncated.truncated,
-        git: gitSummary,
-        events_path: rec.eventsPath,
-        stderr_tail: rec.stderrTail || undefined,
+        events_path: join(pick.agentDir, "events.jsonl"),
+        stderr_tail: stderrTail || undefined,
+        ...(otherWorkspaces.length > 0 ? { other_workspaces: otherWorkspaces } : {}),
       },
     };
   }
@@ -1703,6 +1903,7 @@ function createMcpDispatcher(options = {}) {
     const denyCommands = (prev && prev.denyCommands) || (disk && disk.deny_commands) || [];
     const worktreeRoot = (prev && prev.worktreeRoot) || (disk && disk.worktree_root) || undefined;
     const sessionFile = cand.sessionFile;
+    if (sessionFile) ensureSessionDecompressed(sessionFile);
     if (!cwd || !existsSync(cwd)) {
       return { ok: false, error: `cwd no longer exists: ${cwd}` };
     }
@@ -1747,9 +1948,9 @@ function createMcpDispatcher(options = {}) {
     const { boardId, sender, message } = checked.spec;
     const { entry } = appendBoardEntry(boardId, { sender, message, kind: "message" });
 
-    // Zero-RAM Dormant @mention Auto-Wake (coordinator posts only, guarded by overlap & concurrency).
+    // Zero-RAM Dormant @mention Auto-Wake (coordinator/user posts only, guarded by overlap & concurrency).
     const candidates = collectWakeCandidates(boardId);
-    const plan = evaluateBoardAutoWake(entry, candidates, countActiveAgents());
+    const plan = evaluateBoardAutoWake(entry, candidates, countActiveAgents(), maxConcurrentAgents);
     const byId = new Map(candidates.map((c) => [c.agentId.toLowerCase(), c]));
     const autoWoken = [];
     const autoBlocked = [];
@@ -1931,6 +2132,10 @@ function createMcpDispatcher(options = {}) {
     const activeMembers = readSwarmMembers(activeBoardId);
     const uiPrefs = readUiPrefs(fleetHome);
     const hostWorkspaces = [...hostWorkspaceRoots];
+    const activeHookWs = readActiveWorkspace(fleetHome);
+    if (activeHookWs && activeHookWs.workspace && !hostWorkspaces.includes(activeHookWs.workspace)) {
+      hostWorkspaces.push(activeHookWs.workspace);
+    }
     if (hostWorkspaces.length === 0) {
       // Only include process.cwd() as a host hint when it matches an existing known workspace/board.
       const procCwd = resolve(process.cwd()).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -1963,7 +2168,7 @@ function createMcpDispatcher(options = {}) {
         idle: idleCount,
         settled: settledCount,
         errors: errorCount,
-        max_concurrent: MAX_CONCURRENT_AGENTS,
+        max_concurrent: maxConcurrentAgents,
         total_cost_usd: Number(totalCostUsd.toFixed(6)),
         total_turns: totalTurns,
         total_tool_calls: totalToolCalls,
@@ -2296,11 +2501,15 @@ function createMcpDispatcher(options = {}) {
   }
 
   async function shutdown() {
+    clearTimeout(gcTimer);
     const kills = [];
+    const abortedRecs = [];
     for (const rec of agents.values()) {
       if (rec.status === "running" || rec.status === "idle") {
         rec.status = "aborted";
         rec.error = "MCP server shutting down";
+        rec.endedAt = Date.now();
+        abortedRecs.push(rec);
         kills.push(killProcessTreeAsync(rec.child));
       }
       if (rec.instFile) {
@@ -2311,7 +2520,42 @@ function createMcpDispatcher(options = {}) {
         }
       }
     }
+    // 1. Terminate paid child streams FIRST so we never hang before kill.
     await Promise.all(kills);
+    // 2. Fast (<1ms) state.json write for aborted workers so no orphaned_no_state runs linger.
+    for (const rec of abortedRecs) {
+      try {
+        if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
+        if (rec.eventsPath) {
+          const aDir = dirname(rec.eventsPath);
+          const statePath = join(aDir, "state.json");
+          if (existsSync(aDir) && !existsSync(statePath)) {
+            writeFileSync(
+              statePath,
+              `${JSON.stringify({
+                status: "aborted",
+                id: rec.id,
+                run_id: rec.runId,
+                role: rec.role,
+                cwd: rec.cwd,
+                repo_cwd: rec.cwd,
+                board_id: rec.boardId,
+                thread: rec.thread,
+                session_file: rec.sessionFile,
+                wall_ms: Math.max(0, (rec.endedAt || Date.now()) - rec.startedAt),
+                turns: rec.turns || 0,
+                tool_calls: rec.toolCalls || 0,
+                cost_usd: Number((rec.costUsd || 0).toFixed(6)),
+                error: rec.error,
+              }, null, 2)}\n`,
+              "utf8",
+            );
+          }
+        }
+      } catch {
+        /* best-effort fast shutdown persistence */
+      }
+    }
   }
 
   return { handleJsonRpcMessage, shutdown, agents };

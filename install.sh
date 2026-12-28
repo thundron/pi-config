@@ -262,6 +262,7 @@ if [ -d "$HOME/.gemini/config" ]; then
   link "$agy_dir/hooks.json"                               "antigravity/pi-orchestrator/hooks.json"
   link "$agy_dir/server.cjs"                               "antigravity/pi-orchestrator/server.cjs"
   link "$agy_dir/hooks/enforce-pi-subagent.cjs"            "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs"
+  link "$agy_dir/hooks/swarm-lifecycle.cjs"                "antigravity/pi-orchestrator/hooks/swarm-lifecycle.cjs"
   link "$agy_dir/rules/AGENTS.md"                          "antigravity/pi-orchestrator/rules/AGENTS.md"
   link "$agy_dir/skills/pi-swarm/SKILL.md"                 "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md"
   link "$agy_dir/assets/logo.svg"                          "antigravity/pi-orchestrator/assets/logo.svg"

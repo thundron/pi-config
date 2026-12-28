@@ -217,6 +217,7 @@ if (Test-Path -LiteralPath $AgyConfigDir) {
         @("$AgyPluginDir\hooks.json", "antigravity/pi-orchestrator/hooks.json"),
         @("$AgyPluginDir\server.cjs", "antigravity/pi-orchestrator/server.cjs"),
         @("$AgyPluginDir\hooks\enforce-pi-subagent.cjs", "antigravity/pi-orchestrator/hooks/enforce-pi-subagent.cjs"),
+        @("$AgyPluginDir\hooks\swarm-lifecycle.cjs", "antigravity/pi-orchestrator/hooks/swarm-lifecycle.cjs"),
         @("$AgyPluginDir\rules\AGENTS.md", "antigravity/pi-orchestrator/rules/AGENTS.md"),
         @("$AgyPluginDir\skills\pi-swarm\SKILL.md", "antigravity/pi-orchestrator/skills/pi-swarm/SKILL.md"),
         @("$AgyPluginDir\assets\logo.svg", "antigravity/pi-orchestrator/assets/logo.svg"),

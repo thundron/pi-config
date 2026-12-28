@@ -681,6 +681,11 @@ function parseWatchSubcommand(rest) {
     mode: "any",
     boardId: undefined,
     boardOffset: undefined,
+    self: undefined,
+    mentions: [],
+    cursor: undefined,
+    noCursor: false,
+    includeAll: true,
     sinceMs: undefined,
     fleetHome: undefined,
   };
@@ -720,10 +725,51 @@ function parseWatchSubcommand(rest) {
     if (arg === "--board-offset") {
       const taken = takeFlagValue(rest, i, arg);
       if (taken.error) return { action: "error", message: taken.error };
-      const parsed = parseBoundedInt(taken.value, 0, Number.MAX_SAFE_INTEGER);
-      if (parsed === undefined) return { action: "error", message: `Invalid --board-offset "${taken.value}"` };
-      opts.boardOffset = parsed;
+      if (taken.value.toLowerCase() === "eof") {
+        opts.boardOffset = "eof";
+      } else {
+        const parsed = parseBoundedInt(taken.value, 0, Number.MAX_SAFE_INTEGER);
+        if (parsed === undefined) return { action: "error", message: `Invalid --board-offset "${taken.value}"` };
+        opts.boardOffset = parsed;
+      }
       i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--self") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!SAFE_ID_RE.test(taken.value)) return { action: "error", message: `Invalid --self "${taken.value}"` };
+      opts.self = taken.value.toLowerCase();
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--mention") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      const parts = taken.value.split(",").map((s) => s.trim().replace(/^@/, "")).filter(Boolean);
+      for (const h of parts) {
+        if (!SAFE_ID_RE.test(h)) return { action: "error", message: `Invalid handle "${h}" in --mention` };
+        const low = h.toLowerCase();
+        if (!opts.mentions.includes(low)) opts.mentions.push(low);
+      }
+      if (parts.length === 0) return { action: "error", message: 'Invalid --mention "" (expected comma-separated handles)' };
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--cursor") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!SAFE_ID_RE.test(taken.value)) return { action: "error", message: `Invalid --cursor "${taken.value}"` };
+      opts.cursor = taken.value;
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--no-cursor") {
+      opts.noCursor = true;
+      continue;
+    }
+    if (arg === "--no-all") {
+      opts.includeAll = false;
       continue;
     }
     if (arg === "--since-ms") {
@@ -820,7 +866,7 @@ const MAX_ARGV_INSTRUCTION_BYTES = 16_384;
 const MAX_PARTIAL_STREAM_CHARS = 131_072;
 
 function shouldPassInstructionViaStdin(instruction) {
-  return Buffer.byteLength(instruction, "utf8") > MAX_ARGV_INSTRUCTION_BYTES;
+  return Buffer.byteLength(instruction, "utf8") > MAX_ARGV_INSTRUCTION_BYTES || /^\s*@/.test(instruction);
 }
 
 function buildCliSubagentChildArgv(input) {

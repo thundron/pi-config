@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -704,6 +704,183 @@ try {
 		assert.equal(openRes.result.structuredContent.focus_cwd, rootA);
 		rootsIn.end();
 		await srvDone;
+	}
+
+	// 13. Council multi-session pi-watch (--self, per-conversation monotonic cursor, skipping watched-worker kind=result)
+	{
+		const { spawnSync } = await import("node:child_process");
+		const wFleet = join(scratch, "fleet-council");
+		const bDir = join(wFleet, "boards");
+		mkdirSync(bDir, { recursive: true });
+		const bFile = join(bDir, "council.jsonl");
+		const appendPost = (obj) => {
+			writeFileSync(bFile, `${JSON.stringify({ ts: new Date().toISOString(), ...obj })}\n`, { flag: "a" });
+		};
+		// Seed initial post before watcher runs
+		appendPost({ id: "m0", seq: 1, kind: "message", sender: "coordinator", message: "@all initial", mentions: ["all"] });
+		// First watch initializes per-conversation cursor to EOF; post a message for side-copilot while another targets coordinator
+		const convA = "conv-side-copilot-test";
+		const convB = "conv-other-session-test";
+		// Pre-seed cursor for convA at EOF, then append 3 posts:
+		// 1) other session's @coordinator chatter (must be ignored by --self side-copilot)
+		// 2) side-copilot's own @all broadcast (must be ignored by excludeSender)
+		// 3) real @side-copilot alert from arbiter (MUST wake!)
+		const off0 = statSync(bFile).size;
+		appendPost({ id: "m1", seq: 2, kind: "message", sender: "pi-other", message: "@coordinator noisy", mentions: ["coordinator"] });
+		appendPost({ id: "m2", seq: 3, kind: "message", sender: "side-copilot", message: "@all self echo", mentions: ["all"] });
+		appendPost({ id: "m3", seq: 4, kind: "message", sender: "arbiter", message: "@side-copilot. urgent fix", mentions: ["side-copilot."] });
+		const watchPath = resolve(repoRoot, "bin/pi-watch.cjs");
+		const r1 = spawnSync(process.execPath, [watchPath, "--board", "council", "--self", "side-copilot", "--board-offset", String(off0), "--fleet-home", wFleet], {
+			encoding: "utf8",
+			env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: convA },
+			timeout: 5000,
+		});
+		assert.equal(r1.status, 0, r1.stderr);
+		const out1 = JSON.parse(r1.stdout);
+		assert.equal(out1.outcome, "board_message");
+		assert.equal(out1.board_messages.length, 1);
+		assert.equal(out1.board_messages[0].sender, "arbiter");
+
+		// Now append a post DURING the gap before re-arming WITHOUT --board-offset:
+		// persisted per-conversation cursor must catch it with zero gap loss!
+		appendPost({ id: "m4", seq: 5, kind: "message", sender: "coordinator", message: "@all gap-safe broadcast", mentions: ["all"] });
+		const r2 = spawnSync(process.execPath, [watchPath, "--board", "council", "--self", "side-copilot", "--fleet-home", wFleet], {
+			encoding: "utf8",
+			env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: convA },
+			timeout: 5000,
+		});
+		assert.equal(r2.status, 0, r2.stderr);
+		const out2 = JSON.parse(r2.stdout);
+		assert.equal(out2.outcome, "board_message");
+		assert.equal(out2.board_messages[0].id, "m4");
+
+		// Separate conversation convB has its OWN cursor (unaffected by convA)
+		const r3 = spawnSync(process.execPath, [watchPath, "--board", "council", "--self", "side-copilot", "--board-offset", String(off0), "--fleet-home", wFleet], {
+			encoding: "utf8",
+			env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: convB },
+			timeout: 5000,
+		});
+		assert.equal(r3.status, 0);
+		const out3 = JSON.parse(r3.stdout);
+		assert.equal(out3.board_messages.length, 2); // catches both m3 and m4!
+	}
+
+	// 14. Post-restart disk fallback for pi_status / pi_result / pi_resume (including .jsonl.zst decompression & multi-repo disambiguation)
+	{
+		const zlib = await import("node:zlib");
+		const dFleet = join(scratch, "fleet-disk-fallback");
+		const repo1 = join(scratch, "disk-repo-1");
+		const repo2 = join(scratch, "disk-repo-2");
+		mkdirSync(repo1, { recursive: true });
+		mkdirSync(repo2, { recursive: true });
+		const sess1 = join(dFleet, "mcp-sessions", "shared-w-1.jsonl");
+		mkdirSync(dirname(sess1), { recursive: true });
+		if (typeof zlib.zstdCompressSync === "function") {
+			writeFileSync(`${sess1}.zst`, zlib.zstdCompressSync(Buffer.from('{"type":"session"}\n', "utf8")));
+		} else {
+			writeFileSync(sess1, '{"type":"session"}\n', "utf8");
+		}
+		const run1Dir = join(dFleet, "runs", "cli-disk-r1", "agents", "shared-w");
+		const run2Dir = join(dFleet, "runs", "cli-disk-r2", "agents", "shared-w");
+		mkdirSync(run1Dir, { recursive: true });
+		mkdirSync(run2Dir, { recursive: true });
+		writeFileSync(join(run1Dir, "agent.json"), JSON.stringify({ id: "shared-w", role: "worker", cwd: repo1, repo_cwd: repo1, board_id: "repo1", allowWrite: ["src/a.js"], noCommit: true }));
+		writeFileSync(join(run1Dir, "state.json"), JSON.stringify({ id: "shared-w", run_id: "cli-disk-r1", status: "done", role: "worker", cwd: repo1, repo_cwd: repo1, board_id: "repo1", session_file: sess1, result: "repo1 output" }));
+		writeFileSync(join(run2Dir, "agent.json"), JSON.stringify({ id: "shared-w", role: "worker", cwd: repo2, repo_cwd: repo2, board_id: "repo2", allowWrite: ["src/b.js"], noCommit: true }));
+		writeFileSync(join(run2Dir, "state.json"), JSON.stringify({ id: "shared-w", run_id: "cli-disk-r2", status: "done", role: "worker", cwd: repo2, repo_cwd: repo2, board_id: "repo2", session_file: sess1, result: "repo2 output" }));
+
+		const freshDisp = createMcpDispatcher({
+			fleetHome: dFleet,
+			spawnChildFn: (cliArgs) => {
+				const { EventEmitter } = require("node:events");
+				const { PassThrough } = require("node:stream");
+				const ch = new EventEmitter();
+				ch.stdout = new PassThrough();
+				ch.stderr = new PassThrough();
+				ch.stdin = new PassThrough();
+				ch.pid = 99999;
+				ch.exitCode = null;
+				setImmediate(() => {
+					ch.stdout.end(`${JSON.stringify({ type: "result", status: "done", id: "shared-w", result: "resumed ok" })}\n`);
+					ch.exitCode = 0;
+					ch.emit("close", 0);
+				});
+				return ch;
+			},
+		});
+		const callFresh = async (name, args) => {
+			const resp = await freshDisp.handleJsonRpcMessage({
+				id: 1,
+				isNotification: false,
+				method: "tools/call",
+				params: { name, arguments: args },
+			});
+			return { isError: Boolean(resp.result.isError), data: JSON.parse(resp.result.content[0].text) };
+		};
+		const stR = await callFresh("pi_status", { agent_id: "shared-w", board_id: "repo1" });
+		assert.equal(stR.isError, false);
+		assert.equal(stR.data.from_disk, true);
+		assert.equal(stR.data.board_id, "repo1");
+		const resR = await callFresh("pi_result", { agent_id: "shared-w", board_id: "repo1" });
+		assert.equal(resR.isError, false);
+		assert.equal(resR.data.result, "repo1 output");
+		// Ambiguous pi_resume across 2 repos without board_id MUST be refused
+		const ambig = await callFresh("pi_resume", { agent_id: "shared-w", instruction: "follow up" });
+		assert.equal(ambig.isError, true);
+		assert.match(ambig.data.error, /Ambiguous agent_id/);
+		// Disambiguated pi_resume transparently decompresses .jsonl.zst and succeeds!
+		const okRes = await callFresh("pi_resume", { agent_id: "shared-w", board_id: "repo1", instruction: "follow up" });
+		assert.equal(okRes.isError, false);
+		assert.equal(okRes.data.resumed, true);
+		assert.equal(existsSync(sess1), true);
+		await freshDisp.shutdown();
+	}
+
+	// 15. Antigravity swarm-lifecycle.cjs hook: active workspace, Stop finished/nudge, and PreInvocation auto re-registration
+	{
+		const { spawnSync } = await import("node:child_process");
+		const hFleet = join(scratch, "fleet-hook");
+		const hBoards = join(hFleet, "boards");
+		mkdirSync(hBoards, { recursive: true });
+		const hBoardFile = join(hBoards, "victory.jsonl");
+		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h0", ts: new Date().toISOString(), sender: "coordinator", message: "@all start", mentions: ["all"] })}\n`);
+		const hookPath = resolve(repoRoot, "antigravity/pi-orchestrator/hooks/swarm-lifecycle.cjs");
+		const runHook = (obj) => {
+			const r = spawnSync(process.execPath, [hookPath], {
+				input: JSON.stringify(obj),
+				encoding: "utf8",
+				env: { ...process.env, PI_FLEET_HOME: hFleet, PI_BIN_DIR: resolve(repoRoot, "bin") },
+			});
+			assert.equal(r.status, 0, r.stderr);
+			return JSON.parse(r.stdout.trim());
+		};
+		const cid = "conv-hook-lifecycle-1";
+		const ws = join(scratch, "Victory");
+		// 1) PostToolUse on pi_board_post registers presence on board "victory" as "side-copilot"
+		assert.deepEqual(runHook({
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			workspacePaths: [ws],
+			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_post", Arguments: { board_id: "victory", sender: "side-copilot", message: "hello" } } },
+		}), {});
+		// 2) Stop with fullyIdle=false and NO live watcher nudges ONCE with decision="continue"
+		const nudge = runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: false });
+		assert.equal(nudge.decision, "continue");
+		assert.match(nudge.reason, /pi-watch\.cjs.*--board victory --self side-copilot/);
+		// 3) Stop with continuationActive=true does NOT loop
+		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: true }), { decision: "allow" });
+		// 4) Stop with fullyIdle=true marks session finished
+		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: true, terminationReason: "NO_TOOL_CALL", continuationActive: false }), { decision: "allow" });
+		// Seed cursor at initial EOF, then append an unread @side-copilot message while finished
+		const store = require("../bin/pi-fleet-store.cjs");
+		store.writeBoardCursorMonotonic(hFleet, `victory--side-copilot--${cid}`, statSync(hBoardFile).size, statSync(hBoardFile).size);
+		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h1", ts: new Date().toISOString(), sender: "arbiter", message: "@side-copilot new task waiting", mentions: ["side-copilot"] })}\n`, { flag: "a" });
+		// 5) User manually re-assigns the finished conversation -> PreInvocation(0) re-registers active + surfaces unread count + records active-workspace.json!
+		const reReg = runHook({ hookEventName: "PreInvocation", invocationNum: 0, conversationId: cid, workspacePaths: [ws], lastUserInput: "Now investigate shader bug Z" });
+		assert.ok(Array.isArray(reReg.injectSteps) && reReg.injectSteps.length === 1);
+		assert.match(reReg.injectSteps[0].systemMessage.systemMessage, /Re-registered as active on board "victory".*1 unread/);
+		assert.equal(store.readActiveWorkspace(hFleet).workspace, ws);
+		assert.equal(store.readPresence(hFleet, cid).state, "active");
 	}
 
 	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");

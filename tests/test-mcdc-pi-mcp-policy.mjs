@@ -371,7 +371,10 @@ assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1", since_offset: 32, lim
 	spec: { boardId: "b1", sinceOffset: 32, limit: 10, mention: "w1" },
 });
 
-assert.deepEqual(p.extractBoardMentions("hi @W1 and @ALL and @w1 email@foo.com"), ["w1", "all"]);
+assert.deepEqual(
+	p.extractBoardMentions("hi @W1. and @ALL, `@ignored` ```@code``` @0xbbc @123 @scope/pkg @@dup @v1.2-fix email@foo.com"),
+	["w1", "all", "v1.2-fix"],
+);
 
 assert.deepEqual(p.parseBoardBuffer(Buffer.alloc(0), "bad", false), { entries: [], nextOffset: 0 });
 assert.deepEqual(p.parseBoardBuffer(Buffer.alloc(0), -1, false), { entries: [], nextOffset: 0 });
@@ -597,6 +600,19 @@ assert.deepEqual(
 			{ type: "blocked", agentId: "w-dormant-2", reason: "concurrency_limit" },
 		],
 	},
+);
+
+// Unlimited concurrency override (maxConcurrent === 0) + human "user" sender auto-wake
+assert.equal(p.validatePiSpawnArgs({ instruction: "ok" }, 999, 0).ok, true);
+assert.equal(p.validatePiResumeArgs({ agent_id: "w1", instruction: "ok" }, 999, 0).ok, true);
+assert.deepEqual(
+	p.evaluateBoardAutoWake(
+		{ sender: "user", kind: "message", mentions: ["w-dormant-1"] },
+		[{ agentId: "w-dormant-1", status: "done", sessionFile: "/s5" }],
+		999,
+		0,
+	),
+	{ actions: [{ type: "resume", agentId: "w-dormant-1" }] },
 );
 
 console.log("✓ pi-mcp-policy MC/DC vectors passed");

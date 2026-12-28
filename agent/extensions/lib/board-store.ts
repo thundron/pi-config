@@ -7,7 +7,10 @@ export const MAX_BOARD_MESSAGE_BYTES = 8_192;
 export const MAX_BOARD_READ_LIMIT = 100;
 export const DEFAULT_BOARD_READ_LIMIT = 40;
 export const VALID_BOARD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const MENTION_RE = /(?:^|[^A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g;
+const FENCED_CODE_RE = /```[\s\S]*?```/g;
+const INLINE_CODE_RE = /`[^`\n]+`/g;
+const MENTION_RE = /(?:^|[^A-Za-z0-9_@])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?![A-Za-z0-9._/-])/g;
+const IGNORED_MENTION_RE = /^(?:0x[0-9a-f]+|\d+)$/i;
 
 export interface BoardEntry {
 	id: string;
@@ -30,15 +33,16 @@ export function mergeBoardTools(roleTools: string[] | undefined, boardEnabled: b
 export function extractMentions(text: string): string[] {
 	const seen = new Set<string>();
 	const out: string[] = [];
+	const clean = text.replace(FENCED_CODE_RE, " ").replace(INLINE_CODE_RE, " ");
 	MENTION_RE.lastIndex = 0;
-	let match = MENTION_RE.exec(text);
+	let match = MENTION_RE.exec(clean);
 	while (match !== null) {
-		const name = match[1].toLowerCase();
-		if (!seen.has(name)) {
+		const name = match[1].toLowerCase().replace(/\.+$/, "");
+		if (!IGNORED_MENTION_RE.test(name) && !seen.has(name)) {
 			seen.add(name);
 			out.push(name);
 		}
-		match = MENTION_RE.exec(text);
+		match = MENTION_RE.exec(clean);
 	}
 	return out;
 }
@@ -113,7 +117,7 @@ export function parseBoardBuffer(
 		}
 		const id = typeof rec.id === "string" && rec.id.length > 0 ? rec.id : `off-${entryOffset}`;
 		const mentions = Array.isArray(rec.mentions)
-			? rec.mentions.filter((m): m is string => typeof m === "string").map((m) => m.toLowerCase())
+			? rec.mentions.filter((m): m is string => typeof m === "string").map((m) => m.toLowerCase().replace(/\.+$/, ""))
 			: extractMentions(rec.message);
 		entries.push({
 			id,

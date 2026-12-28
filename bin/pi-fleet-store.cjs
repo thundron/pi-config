@@ -13,7 +13,9 @@ const {
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } = require("node:fs");
 const { homedir } = require("node:os");
@@ -25,6 +27,9 @@ const {
 } = require("./pi-mcp-policy.cjs");
 
 const MAX_EVENTS_WINDOW_BYTES = 256 * 1024;
+const STALE_PID_MAX_IDLE_MS = 30 * 60_000;
+const STALE_SESSION_COMPRESS_AGE_MS = 48 * 3600_000;
+const STALE_EVENTS_COMPRESS_AGE_MS = 3600_000;
 
 function getAgentDir() {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -41,6 +46,17 @@ function readJsonSafe(filePath) {
   } catch {
     return undefined;
   }
+}
+
+function isWorkerDirRecentlyActive(aDir, fallbackMtimeMs) {
+  let latestMs = fallbackMtimeMs || 0;
+  for (const name of ["events.jsonl", "agent.json", "pi.pid"]) {
+    try {
+      const m = statSync(join(aDir, name)).mtimeMs;
+      if (m > latestMs) latestMs = m;
+    } catch { /* ignore */ }
+  }
+  return Date.now() - latestMs <= STALE_PID_MAX_IDLE_MS;
 }
 
 function isPidAlive(pid) {
@@ -281,7 +297,8 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
       const agentDoc = readJsonSafe(join(aDir, "agent.json"));
       if (!stateDoc && !agentDoc) continue;
       const pid = readPidFile(join(aDir, "pi.pid"));
-      const alive = (!stateDoc || stateDoc.status === "idle") && isPidAlive(pid);
+      const alive = (!stateDoc || stateDoc.status === "idle") && isPidAlive(pid)
+        && (stateDoc?.status === "idle" || isWorkerDirRecentlyActive(aDir, entry.mtimeMs));
       const status = (stateDoc && stateDoc.status) || (alive ? "running" : "stopped");
       const instHead = readHeadFileBounded(join(aDir, "instruction.md"), 4096);
       const agentIdResolved = (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || aid;
@@ -391,7 +408,7 @@ function scanLatestAgentRuns(runsDir, sinceMs) {
         try { stateMtimeMs = statSync(statePath).mtimeMs; } catch { /* ignore */ }
       }
       const pid = readPidFile(join(aDir, "pi.pid"));
-      const alive = !stateDoc && isPidAlive(pid);
+      const alive = !stateDoc && isPidAlive(pid) && isWorkerDirRecentlyActive(aDir, run.mtimeMs);
       let dirMtimeMs = run.mtimeMs;
       try { dirMtimeMs = statSync(agentPath).mtimeMs; } catch { /* ignore */ }
       if (stateDoc && sinceMs > 0 && stateMtimeMs < sinceMs && dirMtimeMs < sinceMs) continue;
@@ -580,8 +597,248 @@ function writeUiPrefs(fleetHome, patch) {
   }
 }
 
+function writeJsonAtomic(filePath, obj) {
+  try {
+    mkdirSync(join(filePath, ".."), { recursive: true });
+    const data = `${JSON.stringify(obj, null, 2)}\n`;
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now().toString(36)}`;
+    try {
+      writeFileSync(tmp, data, "utf8");
+      renameSync(tmp, filePath);
+    } catch {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+      writeFileSync(filePath, data, "utf8");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFileKey(raw) {
+  return String(raw || "default").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 120) || "default";
+}
+
+function getCursorFilePath(fleetHome, cursorKey) {
+  return join(fleetHome, "cursors", `${sanitizeFileKey(cursorKey)}.json`);
+}
+
+function readBoardCursor(fleetHome, cursorKey) {
+  const doc = readJsonSafe(getCursorFilePath(fleetHome, cursorKey));
+  if (!doc || typeof doc !== "object") return null;
+  const offset = Number.isInteger(doc.offset) && doc.offset >= 0 ? doc.offset : null;
+  if (offset === null) return null;
+  return {
+    offset,
+    pid: Number.isInteger(doc.pid) ? doc.pid : 0,
+    updated_at: typeof doc.updated_at === "string" ? doc.updated_at : "",
+  };
+}
+
+function writeBoardCursorMonotonic(fleetHome, cursorKey, nextOffset, fileSize) {
+  const clampedNext = Number.isInteger(nextOffset) && nextOffset >= 0 ? nextOffset : 0;
+  const cur = readBoardCursor(fleetHome, cursorKey);
+  let finalOffset = clampedNext;
+  if (cur && Number.isInteger(fileSize) && fileSize >= cur.offset) {
+    finalOffset = Math.max(cur.offset, clampedNext);
+  }
+  const doc = {
+    version: 1,
+    cursor: cursorKey,
+    offset: finalOffset,
+    pid: process.pid,
+    updated_at: new Date().toISOString(),
+  };
+  writeJsonAtomic(getCursorFilePath(fleetHome, cursorKey), doc);
+  return doc;
+}
+
+function getPresenceFilePath(fleetHome, convId) {
+  return join(fleetHome, "presence", `${sanitizeFileKey(convId)}.json`);
+}
+
+function readPresence(fleetHome, convId) {
+  if (!convId) return null;
+  return readJsonSafe(getPresenceFilePath(fleetHome, convId)) || null;
+}
+
+function writePresence(fleetHome, convId, patch) {
+  if (!convId) return null;
+  const existing = readPresence(fleetHome, convId) || { version: 1, conversation_id: String(convId) };
+  const next = {
+    ...existing,
+    ...(patch && typeof patch === "object" ? patch : {}),
+    conversation_id: String(convId),
+    updated_at: new Date().toISOString(),
+    updated_ms: Date.now(),
+  };
+  writeJsonAtomic(getPresenceFilePath(fleetHome, convId), next);
+  return next;
+}
+
+function readActiveWorkspace(fleetHome) {
+  const doc = readJsonSafe(join(fleetHome, "active-workspace.json"));
+  if (!doc || typeof doc !== "object" || typeof doc.workspace !== "string") return null;
+  return doc;
+}
+
+function writeActiveWorkspace(fleetHome, workspace, convId) {
+  if (!workspace || typeof workspace !== "string" || !workspace.trim()) return null;
+  const doc = {
+    version: 1,
+    workspace: workspace.trim(),
+    conversation_id: convId ? String(convId) : undefined,
+    updated_at: new Date().toISOString(),
+  };
+  writeJsonAtomic(join(fleetHome, "active-workspace.json"), doc);
+  return doc;
+}
+
+function ensureSessionDecompressed(sessionFile) {
+  if (!sessionFile || typeof sessionFile !== "string") return false;
+  if (existsSync(sessionFile)) return true;
+  const zstPath = `${sessionFile}.zst`;
+  if (!existsSync(zstPath) || typeof zlib.zstdDecompressSync !== "function") return false;
+  try {
+    const raw = zlib.zstdDecompressSync(readFileSync(zstPath));
+    const tmp = `${sessionFile}.tmp.${process.pid}`;
+    writeFileSync(tmp, raw);
+    renameSync(tmp, sessionFile);
+    try { unlinkSync(zstPath); } catch { /* ignore */ }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function compressFileWithZstd(filePath) {
+  if (typeof zlib.zstdCompressSync !== "function" || !existsSync(filePath)) return false;
+  const zstPath = `${filePath}.zst`;
+  const tmpPath = `${zstPath}.tmp.${process.pid}`;
+  try {
+    const raw = readFileSync(filePath);
+    if (raw.length < 4096) return false;
+    const compressed = zlib.zstdCompressSync(raw);
+    writeFileSync(tmpPath, compressed);
+    renameSync(tmpPath, zstPath);
+    if (existsSync(zstPath) && statSync(zstPath).size > 0) {
+      try { unlinkSync(filePath); } catch { /* open handle on Windows: keep original */ }
+      return true;
+    }
+    return false;
+  } catch {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    return false;
+  }
+}
+
+function compressStaleFleetFiles(fleetHome, liveSessionPaths = new Set(), maxFiles = 10) {
+  if (typeof zlib.zstdCompressSync !== "function") return 0;
+  let compressedCount = 0;
+  const now = Date.now();
+  const liveLower = new Set(Array.from(liveSessionPaths).filter(Boolean).map((p) => String(p).toLowerCase()));
+
+  // 1. Compress old settled mcp-sessions/*.jsonl (> 48h old, never live)
+  const sessDir = join(fleetHome, "mcp-sessions");
+  if (existsSync(sessDir) && compressedCount < maxFiles) {
+    let names = [];
+    try { names = readdirSync(sessDir); } catch { names = []; }
+    for (const name of names) {
+      if (compressedCount >= maxFiles) break;
+      if (!name.endsWith(".jsonl")) continue;
+      const full = join(sessDir, name);
+      if (liveLower.has(full.toLowerCase())) continue;
+      try {
+        const st = statSync(full);
+        if (now - st.mtimeMs < STALE_SESSION_COMPRESS_AGE_MS) continue;
+        if (compressFileWithZstd(full)) compressedCount += 1;
+      } catch { /* ignore */ }
+    }
+  }
+
+  // 2. Compress orphaned dead-PID events.jsonl (> 1h old)
+  const runsDir = join(fleetHome, "runs");
+  if (existsSync(runsDir) && compressedCount < maxFiles) {
+    let runs = [];
+    try { runs = readdirSync(runsDir); } catch { runs = []; }
+    for (const r of runs) {
+      if (compressedCount >= maxFiles) break;
+      const aRoot = join(runsDir, r, "agents");
+      if (!existsSync(aRoot)) continue;
+      let aids = [];
+      try { aids = readdirSync(aRoot); } catch { continue; }
+      for (const aid of aids) {
+        if (compressedCount >= maxFiles) break;
+        const aDir = join(aRoot, aid);
+        const evPath = join(aDir, "events.jsonl");
+        if (!existsSync(evPath)) continue;
+        try {
+          const st = statSync(evPath);
+          if (now - st.mtimeMs < STALE_EVENTS_COMPRESS_AGE_MS) continue;
+          const pid = readPidFile(join(aDir, "pi.pid"));
+          if (isPidAlive(pid) && isWorkerDirRecentlyActive(aDir, st.mtimeMs)) continue;
+          if (compressFileWithZstd(evPath)) compressedCount += 1;
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  return compressedCount;
+}
+
+function findDiskRunsForAgent(fleetHome, agentId, filter = {}) {
+  const runsDir = join(fleetHome, "runs");
+  if (!existsSync(runsDir)) return [];
+  let runNames;
+  try { runNames = readdirSync(runsDir); } catch { return []; }
+  const withMtime = [];
+  for (const name of runNames) {
+    const full = join(runsDir, name);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) withMtime.push({ name, full, mtimeMs: st.mtimeMs });
+    } catch { /* ignore */ }
+  }
+  withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const targetLow = String(agentId || "").toLowerCase();
+  const normPath = (p) => String(p || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const wantBoard = filter.boardId ? String(filter.boardId).trim().toLowerCase() : "";
+  const wantCwd = filter.cwd ? normPath(filter.cwd) : "";
+  const wantRunId = filter.runId ? String(filter.runId).trim() : "";
+
+  const matches = [];
+  for (const run of withMtime) {
+    if (wantRunId && run.name !== wantRunId) continue;
+    const aDir = join(run.full, "agents", agentId);
+    if (!existsSync(aDir)) continue;
+    const stateDoc = readJsonSafe(join(aDir, "state.json")) || null;
+    const agentDoc = readJsonSafe(join(aDir, "agent.json")) || null;
+    if (!stateDoc && !agentDoc) continue;
+    const resolvedId = (stateDoc && stateDoc.id) || (agentDoc && agentDoc.id) || agentId;
+    if (resolvedId.toLowerCase() !== targetLow) continue;
+    const boardId = (stateDoc && (stateDoc.board_id || stateDoc.boardId))
+      || (agentDoc && (agentDoc.board_id || agentDoc.boardId)) || "";
+    const repoCwd = (stateDoc && (stateDoc.repo_cwd || stateDoc.repoCwd || stateDoc.cwd))
+      || (agentDoc && (agentDoc.repo_cwd || agentDoc.repoCwd || agentDoc.cwd)) || "";
+    if (wantBoard && boardId.toLowerCase() !== wantBoard) continue;
+    if (wantCwd && normPath(repoCwd) !== wantCwd) continue;
+    matches.push({
+      runId: run.name,
+      agentId: resolvedId,
+      agentDir: aDir,
+      stateDoc,
+      agentDoc,
+      boardId: boardId || undefined,
+      repoCwd: repoCwd || undefined,
+      mtimeMs: run.mtimeMs,
+    });
+    if (matches.length >= 10) break;
+  }
+  return matches;
+}
+
 module.exports = {
   MAX_EVENTS_WINDOW_BYTES,
+  STALE_PID_MAX_IDLE_MS,
   getAgentDir,
   getFleetHome,
   readJsonSafe,
@@ -594,6 +851,7 @@ module.exports = {
   peekRunningEventsTail,
   listDiskRuns,
   scanLatestAgentRuns,
+  findDiskRunsForAgent,
   listDiskBoards,
   getSwarmDir,
   ensureSwarmRecord,
@@ -603,4 +861,12 @@ module.exports = {
   upsertSwarmPlan,
   readUiPrefs,
   writeUiPrefs,
+  readBoardCursor,
+  writeBoardCursorMonotonic,
+  readPresence,
+  writePresence,
+  readActiveWorkspace,
+  writeActiveWorkspace,
+  ensureSessionDecompressed,
+  compressStaleFleetFiles,
 };

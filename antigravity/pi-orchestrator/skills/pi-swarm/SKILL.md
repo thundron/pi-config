@@ -35,16 +35,20 @@ Issue all independent `pi_spawn` calls in parallel in the same turn (do **not** 
 - **Warm start:** pass `context_files: [{ "path": "src/parser.ts", "start_line": 1, "end_line": 180 }]` (chunk-read, binary-safe) so workers start warm.
 - **Persistent live RPC track (optional):** pass `persistent: true` when you expect multi-turn back-and-forth or mid-generation steering via `pi_send_input` (`steer` / `follow_up` / `prompt`). Always finish with `pi_close` when done.
 
-## 4. Non-Blocking Reactive Collection & Steering (Zero Chat Blocking)
+## 4. Non-Blocking Reactive Collection & Multi-Session Council Watching
 
-- **Default reactive wakeup (keeps regular chat 100% unblocked!):** After fanning out `pi_spawn`, launch ONE tiny zero-CPU kernel `fs.watch` background task via `run_command(..., WaitMsBeforeAsync: 500)`:
+- **Worker waves (keeps regular chat 100% unblocked):** After fanning out `pi_spawn`, launch ONE tiny zero-CPU kernel `fs.watch` background task via `run_command(..., WaitMsBeforeAsync: 500)`:
   ```powershell
-  node "$env:USERPROFILE\.local\bin\pi-watch.cjs" --ids worker-a,worker-b --mode any --board victory
+  node "$env:USERPROFILE\.local\bin\pi-watch.cjs" --ids worker-a,worker-b --mode any --board victory --self coordinator
   ```
-  Then **end your turn cleanly** (call no more tools). The user can chat normally while workers run for as long as needed, and Antigravity automatically wakes you with a `<SYSTEM_MESSAGE>` containing the JSON summary the millisecond any target finishes or posts `@coordinator` / `@all`. Follow up with `pi_result` for full output + scoped git diff.
+  - Side / council sessions pass their own handle (`--self side-copilot`, `--self arbiter`, etc., plus optional `--mention h1,h2`).
+  - `pi-watch.cjs` automatically persists a per-conversation monotonic byte cursor (`ANTIGRAVITY_CONVERSATION_ID`), ignores redundant `brief`/`result` posts from watched `--ids`, reports simultaneous worker settlements and board alerts together, and enriches `still_running` with `elapsed_s` + `last_tool`.
+  - Pass `--board-offset <next_offset>` after a manual `pi_board_read` to advance the cursor cleanly, or `--board-offset eof` to skip to tail.
+- **Long non-Pi shell / GPU / SSH runs in an active council:** Keep a zero-CPU board-only watcher (`node "$env:USERPROFILE\.local\bin\pi-watch.cjs" --board victory --self <handle>`) armed alongside long background builds so `@<handle>` / `@all` alerts wake you immediately.
+- **Clean sign-off:** Cancel any standing board-only watcher via `manage_task(kill)` when your task is fully done so finished sessions never wake on future `@all` broadcasts. Re-assigning the conversation later automatically re-registers it via `swarm-lifecycle.cjs`.
 - Reserve synchronous `pi_wait` strictly for brief waits (`<= 10 s`); never loop `pi_wait(timeout_ms: 120000)` in a way that locks out the user's conversation.
 - To steer a running worker without RPC, post `@<worker_id> ...` (or `@all ...`) with `pi_board_post`; `board.ts` automatically pushes unread mentions between turns via `turn_end` steering without busting prompt caches.
-- To steer a persistent RPC worker mid-flight (or start a new turn while `idle`), call `pi_send_input`.
+- To steer ANY worker mid-flight (or revive a dormant worker on its cached `--session`), call `pi_send_input`.
 
 ## 5. Review, Resume, Verify, Commit
 

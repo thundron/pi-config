@@ -25,9 +25,14 @@ assert.deepEqual(mod.mergeBoardTools([], true), []);
 assert.deepEqual(mod.mergeBoardTools(["read", "grep"], true), ["read", "grep", "board_post", "board_read"]);
 assert.deepEqual(mod.mergeBoardTools(["read", "board_post", "board_read"], true), ["read", "board_post", "board_read"]);
 
-// ── 2. extractMentions (lowercase normalization + dedup) ─────────────────────
+// ── 2. extractMentions (code stripping, trailing-dot normalization, hex/num filter, dedup) ──
 assert.deepEqual(mod.extractMentions("no mentions here"), []);
-assert.deepEqual(mod.extractMentions("@Alpha sync @ALL and @alpha"), ["alpha", "all"]);
+assert.deepEqual(
+	mod.extractMentions("@Alpha. sync @ALL and @alpha `@quoted` ```\n@fenced\n``` @0xbbc @42 @scope/pkg @@dup @v1.2-fix"),
+	["alpha", "all", "v1.2-fix"],
+);
+// Force trailing-dot-only token edge case (`@.` doesn't match MENTION_RE; test pure-digit & empty-after-strip indirectly via regex)
+assert.deepEqual(mod.extractMentions("check @pi-50.. and @0x10 and @99"), ["pi-50"]);
 
 // ── 3. validateBoardMessage ──────────────────────────────────────────────────
 assert.equal(mod.validateBoardMessage(123).ok, false);

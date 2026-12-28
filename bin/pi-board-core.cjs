@@ -14,7 +14,10 @@ const MAX_UI_BOARD_READ_LIMIT = 500;
 const DEFAULT_UI_BOARD_READ_LIMIT = 200;
 const MAX_BOARD_WINDOW_BYTES = 512 * 1024;
 const VALID_BOARD_KINDS = new Set(["brief", "message", "result", "steer", "system"]);
-const MENTION_RE = /(?:^|[^A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g;
+const FENCED_CODE_RE = /```[\s\S]*?```/g;
+const INLINE_CODE_RE = /`[^`\n]+`/g;
+const MENTION_RE = /(?:^|[^A-Za-z0-9_@])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?![A-Za-z0-9._/-])/g;
+const IGNORED_MENTION_RE = /^(?:0x[0-9a-f]+|\d+)$/i;
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -24,18 +27,23 @@ function getBoardFilePath(fleetHome, boardId) {
   return join(fleetHome, "boards", `${boardId}.jsonl`);
 }
 
+function normalizeMentionToken(raw) {
+  return String(raw || "").trim().toLowerCase().replace(/\.+$/, "");
+}
+
 function extractBoardMentions(text) {
   const seen = new Set();
   const out = [];
+  const cleanText = String(text || "").replace(FENCED_CODE_RE, " ").replace(INLINE_CODE_RE, " ");
   MENTION_RE.lastIndex = 0;
-  let match = MENTION_RE.exec(text);
+  let match = MENTION_RE.exec(cleanText);
   while (match !== null) {
-    const name = match[1].toLowerCase();
-    if (!seen.has(name)) {
+    const name = normalizeMentionToken(match[1]);
+    if (!IGNORED_MENTION_RE.test(name) && !seen.has(name)) {
       seen.add(name);
       out.push(name);
     }
-    match = MENTION_RE.exec(text);
+    match = MENTION_RE.exec(cleanText);
   }
   return out;
 }
@@ -84,7 +92,7 @@ function parseBoardBuffer(buf, startOffset, droppedPartialHead) {
     const seq = Number.isInteger(parsed.seq) && parsed.seq > 0 ? parsed.seq : undefined;
     const kind = typeof parsed.kind === "string" && VALID_BOARD_KINDS.has(parsed.kind) ? parsed.kind : "message";
     const mentions = Array.isArray(parsed.mentions)
-      ? parsed.mentions.filter((m) => typeof m === "string").map((m) => m.toLowerCase())
+      ? parsed.mentions.filter((m) => typeof m === "string").map(normalizeMentionToken).filter(Boolean)
       : extractBoardMentions(parsed.message);
     entries.push({
       id,
@@ -108,13 +116,34 @@ function filterBoardEntries(entries, opts) {
   const limit = opts && Number.isInteger(opts.limit) && opts.limit >= 1
     ? Math.min(opts.limit, cap)
     : DEFAULT_BOARD_READ_LIMIT;
-  const mention = opts && typeof opts.mention === "string" ? opts.mention.trim().toLowerCase() : "";
+  const mentionList = [];
+  if (opts && Array.isArray(opts.mentions)) {
+    for (const m of opts.mentions) {
+      const clean = normalizeMentionToken(m);
+      if (clean && !mentionList.includes(clean)) mentionList.push(clean);
+    }
+  } else if (opts && typeof opts.mention === "string") {
+    const clean = normalizeMentionToken(opts.mention);
+    if (clean) mentionList.push(clean);
+  }
+  const includeAll = !(opts && opts.includeAll === false);
   const excludeSender = opts && typeof opts.excludeSender === "string" ? opts.excludeSender.trim().toLowerCase() : "";
+  const skipKindsForSenders = opts && opts.skipKindsForSenders && opts.skipKindsForSenders.senders instanceof Set
+    ? opts.skipKindsForSenders
+    : null;
 
   const matched = [];
   for (const entry of entries) {
-    if (excludeSender && String(entry.sender || "").toLowerCase() === excludeSender) continue;
-    if (mention && !entry.mentions.includes(mention) && !entry.mentions.includes("all")) continue;
+    const senderLow = String(entry.sender || "").toLowerCase();
+    if (excludeSender && senderLow === excludeSender) continue;
+    if (skipKindsForSenders && skipKindsForSenders.senders.has(senderLow) && skipKindsForSenders.kinds.has(entry.kind)) {
+      continue;
+    }
+    if (mentionList.length > 0) {
+      const hitTarget = mentionList.some((m) => entry.mentions.includes(m));
+      const hitAll = includeAll && entry.mentions.includes("all");
+      if (!hitTarget && !hitAll) continue;
+    }
     matched.push(entry);
   }
   const truncated = matched.length > limit;

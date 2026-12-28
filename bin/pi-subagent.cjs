@@ -422,7 +422,10 @@ async function runSingleChildInvocation({
       branch: worktree ? worktree.branch : undefined,
       timeoutMs,
       maxTurns,
+      noCommit: Boolean(noCommit) || undefined,
+      worktreeRoot: worktree ? dirname(worktree.wtPath) : undefined,
       allowWrite: Array.isArray(allowWrite) && allowWrite.length > 0 ? allowWrite : undefined,
+      denyCommands: Array.isArray(denyCommands) && denyCommands.length > 0 ? denyCommands : undefined,
     }, null, 2)}\n`,
   );
 
@@ -1487,6 +1490,99 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         wall_ms: execRes.wallMs,
       });
     }
+  }
+
+  // Guarded 1-shot retry on transient network/WebSocket drops (e.g. WebSocket closed 1006).
+  // Preserves worktree edits (NO git reset!) and resumes the exact same --session file so
+  // completed tool edits remain in transcript history and are never duplicated.
+  const TRANSIENT_SOCKET_ERR_RE = /WebSocket\s+(?:closed\s+1006|error)|ECONNRESET|ETIMEDOUT|socket hang up/i;
+  const hasValidSessionTail = (fp) => {
+    if (!fp || !existsSync(fp)) return false;
+    try {
+      const raw = readFileSync(fp, "utf8").trim();
+      if (!raw) return true;
+      const lastLine = raw.slice(raw.lastIndexOf("\n") + 1).trim();
+      JSON.parse(lastLine);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const canRetrySocket =
+    !opts.persistent
+    && classified.status === "error"
+    && TRANSIENT_SOCKET_ERR_RE.test(String(execRes.error || ""))
+    && (opts.budgetUsd === undefined || totalCostUsd < opts.budgetUsd)
+    && (opts.timeoutMs === undefined || totalWallMs < opts.timeoutMs * 0.85)
+    && (hasValidSessionTail(opts.sessionFile) || execRes.summary.toolCalls === 0);
+
+  if (canRetrySocket) {
+    const resumeExisting = hasValidSessionTail(opts.sessionFile) && execRes.summary.turns > 0;
+    onProgress({
+      type: "stage",
+      id: agentId,
+      message: `transient socket drop (${String(execRes.error || "").slice(0, 80)}); retrying once${resumeExisting ? " via warm session" : ""}`,
+    });
+    await new Promise((r) => setTimeout(r, 3_000));
+    const retryDir = join(runDir, "agents", `${agentId}-ws-retry`);
+    const remainingBudgetUsd =
+      opts.budgetUsd !== undefined ? Math.max(0.0001, opts.budgetUsd - totalCostUsd) : undefined;
+    const remainingTimeoutMs =
+      opts.timeoutMs !== undefined ? Math.max(10_000, opts.timeoutMs - totalWallMs) : undefined;
+    execRes = await runSingleChildInvocation({
+      instruction: resumeExisting
+        ? "Continue from where the connection dropped. Do not redo already completed file edits."
+        : instruction,
+      guardianPath,
+      resolvedModel: activeModel,
+      role: opts.role,
+      effectiveCwd,
+      repoCwd: baseCwd,
+      worktree,
+      runId,
+      agentId: `${agentId}-ws-retry`,
+      runDir,
+      agentDirOut: retryDir,
+      timeoutMs: remainingTimeoutMs,
+      budgetUsd: remainingBudgetUsd,
+      maxTurns: opts.maxTurns,
+      maxErrorStreak: opts.maxErrorStreak,
+      noCommit: opts.noCommit,
+      allowWrite: opts.allowWrite,
+      denyCommands: opts.denyCommands,
+      sessionFile: opts.sessionFile,
+      rpc: opts.rpc,
+      persistent: false,
+      onProgress,
+      fleetHome,
+    });
+    verifyRes = null;
+    if (opts.verifyCmd && execRes.status === "done") {
+      verifyRes = await runVerifyCommand(opts.verifyCmd, effectiveCwd, remainingTimeoutMs || 120_000);
+      onProgress({
+        type: "verify",
+        id: `${agentId}-ws-retry`,
+        ok: verifyRes.ok,
+        exit_code: verifyRes.exitCode,
+        wall_ms: verifyRes.wallMs,
+      });
+    }
+    classified = classifyOutcomeWithVerify(execRes.status, verifyRes, Boolean(opts.verifyCmd));
+    if (classified.status === "verify_failed" && !execRes.error) {
+      execRes.error = `verify command failed (exit ${verifyRes.exitCode}): ${verifyRes.outputTail}`;
+    }
+    totalCostUsd += execRes.summary.costUsd;
+    totalWallMs += execRes.wallMs;
+    totalTurns += execRes.summary.turns;
+    totalToolCalls += execRes.summary.toolCalls;
+    stageTrace.push({
+      stage: "ws_retry",
+      arm: `${activeModel.provider || "default"}/${activeModel.model}:${activeModel.thinking || "off"}`,
+      status: classified.status,
+      outcome: classified.outcomeKind,
+      cost_usd: Number(execRes.summary.costUsd.toFixed(6)),
+      wall_ms: execRes.wallMs,
+    });
   }
 
   const worktreeCleanup = await cleanupEphemeralWorktree(worktree, opts.retainWorktree);

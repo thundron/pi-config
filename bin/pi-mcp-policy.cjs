@@ -43,7 +43,8 @@ const UI_RESOURCE_URI = "ui://pi-orchestrator/app.html";
 const UI_RESOURCE_MIME = "text/html;profile=mcp-app";
 const IMAGE_PATH_RE = /(?:[A-Za-z]:[\\/][^\s"'`<>|]+|\/[^\s"'`<>|]+)\.(?:png|jpe?g|webp)\b/gi;
 
-const MAX_CONCURRENT_AGENTS = 12;
+const MAX_CONCURRENT_AGENTS = 48;
+const COORDINATOR_SENDERS = new Set(["coordinator", "user"]);
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
 const MIN_WAIT_TIMEOUT_MS = 100;
 const MAX_WAIT_TIMEOUT_MS = 120_000;
@@ -311,14 +312,14 @@ function validateAllowWriteOverlap(candidate, activeWorkers, deps) {
   return { ok: true };
 }
 
-function validatePiSpawnArgs(rawArgs, activeCount) {
+function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURRENT_AGENTS) {
   if (!isPlainObject(rawArgs)) {
     return { ok: false, error: "arguments must be a JSON object" };
   }
-  if (activeCount >= MAX_CONCURRENT_AGENTS) {
+  if (maxConcurrent > 0 && activeCount >= maxConcurrent) {
     return {
       ok: false,
-      error: `Concurrency limit reached (${activeCount}/${MAX_CONCURRENT_AGENTS} active agents). Wait for or abort an agent before spawning another.`,
+      error: `Concurrency limit reached (${activeCount}/${maxConcurrent} active agents). Wait for or abort an agent before spawning another.`,
     };
   }
 
@@ -439,14 +440,14 @@ function validatePiSpawnArgs(rawArgs, activeCount) {
   };
 }
 
-function validatePiResumeArgs(rawArgs, activeCount) {
+function validatePiResumeArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURRENT_AGENTS) {
   if (!isPlainObject(rawArgs)) {
     return { ok: false, error: "arguments must be a JSON object" };
   }
-  if (activeCount >= MAX_CONCURRENT_AGENTS) {
+  if (maxConcurrent > 0 && activeCount >= maxConcurrent) {
     return {
       ok: false,
-      error: `Concurrency limit reached (${activeCount}/${MAX_CONCURRENT_AGENTS} active agents).`,
+      error: `Concurrency limit reached (${activeCount}/${maxConcurrent} active agents).`,
     };
   }
   const idCheck = validateSafeIdentifier(rawArgs.agent_id, "agent_id");
@@ -729,9 +730,9 @@ function validateUiBoardTailArgs(rawArgs) {
   };
 }
 
-function evaluateBoardAutoWake(post, candidates, activeCount) {
+function evaluateBoardAutoWake(post, candidates, activeCount, maxConcurrent = MAX_CONCURRENT_AGENTS) {
   if (!isPlainObject(post) || typeof post.sender !== "string") return { actions: [] };
-  if (post.sender.trim().toLowerCase() !== "coordinator") return { actions: [] };
+  if (!COORDINATOR_SENDERS.has(post.sender.trim().toLowerCase())) return { actions: [] };
   if (post.kind && post.kind !== "message") return { actions: [] };
   if (!Array.isArray(post.mentions) || !Array.isArray(candidates)) return { actions: [] };
 
@@ -757,7 +758,7 @@ function evaluateBoardAutoWake(post, candidates, activeCount) {
     }
     if (!AUTO_WAKE_ELIGIBLE_STATUSES.has(member.status)) continue;
     if (typeof member.sessionFile !== "string" || !member.sessionFile.trim()) continue;
-    if (activeCount + plannedResumes >= MAX_CONCURRENT_AGENTS) {
+    if (maxConcurrent > 0 && activeCount + plannedResumes >= maxConcurrent) {
       actions.push({ type: "blocked", agentId: member.agentId, reason: "concurrency_limit" });
       continue;
     }
