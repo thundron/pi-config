@@ -3,7 +3,7 @@
 //    - Nodes & edges are created ONCE and mutated strictly by delta (ZERO full redraws!)
 //    - Pointer capture NEVER drops mid-drag, even as live telemetry & board arcs arrive
 //    - Connected radial tethers AND curved @mention bezier arcs bend live at 60fps while dragging
-//    - ResizeObserver keeps exact pixel-accurate viewBox & preserves world center (zero boot jump!)
+//    - Independent cameras fit measured world bounds around live overlays
 // 2. Perfetto-inspired Live Swimlane & Concurrency Waterfall (preserves scroll + hover playhead)
 // 3. Deduplicated Squarified Codebase Territory & Spend/Duration Treemap
 // Pure DOM + SVG (zero innerHTML on untrusted text, 100% CSP-clean).
@@ -76,12 +76,54 @@ export function shortStatusLabel(a) {
 	return a.status || "settled";
 }
 
+function isError(status) {
+	return status === "error" || status === "auth_error" || status === "verify_failed";
+}
+
+function isAttention(status) {
+	return isError(status) || status === "timeout" || status === "stalled";
+}
+
+function isActive(status) {
+	return status === "running" || status === "idle";
+}
+
+function workspaceKey(a) {
+	if (a.workspaceKey) return String(a.workspaceKey);
+	const path = String(a.repo_cwd || a.cwd || a.worktree || "").replace(/\\/g, "/").replace(/\/+$/, "");
+	return (/^[a-z]:\//i.test(path) || path.startsWith("//") ? path.toLowerCase() : path)
+		|| String(a.board_id || "").toLowerCase();
+}
+
+function threadKey(a) {
+	return JSON.stringify([a.board_id?.toLowerCase() || workspaceKey(a), a.thread || null, a.thread ? null : a.board_id || a.role || "Swarm"]);
+}
+
+function agentRecencyMs(a) {
+	return Date.parse(a.updated_at || a.ended_at || a.started_at || "") || 0;
+}
+
+export function activeAttentionThreads(agents) {
+	// Never let an unthreaded live worker keep every old failure on its board visible.
+	return new Set(agents.filter((a) => a.thread && isActive(a.status)).map(threadKey));
+}
+
+export function isRecentAttention(a, activeThreadSet = new Set(), nowMs = Date.now()) {
+	return isAttention(a.status) && (nowMs - agentRecencyMs(a) <= 30 * 60_000 || activeThreadSet.has(threadKey(a)));
+}
+
+export function countOlderAttention(agents = []) {
+	const activeThreadSet = activeAttentionThreads(agents);
+	const nowMs = Date.now();
+	return agents.filter((a) => isAttention(a.status) && !isRecentAttention(a, activeThreadSet, nowMs)).length;
+}
+
 function statusStroke(status) {
 	if (status === "running") return "#34d399";
 	if (status === "idle") return "#38bdf8";
 	if (status === "done") return "#4ade80";
 	if (status === "timeout" || status === "stalled") return "#fbbf24";
-	if (status === "error" || status === "auth_error" || status === "verify_failed") return "#f87171";
+	if (isError(status)) return "#f87171";
 	return "#52525b";
 }
 
@@ -89,7 +131,7 @@ function statusTextColor(status) {
 	if (status === "running") return "#6ee7b7";
 	if (status === "idle") return "#7dd3fc";
 	if (status === "timeout" || status === "stalled") return "#fcd34d";
-	if (status === "error" || status === "auth_error" || status === "verify_failed") return "#fca5a5";
+	if (isError(status)) return "#fca5a5";
 	return "#8b8b96";
 }
 
@@ -116,28 +158,118 @@ function setTextIfDiff(el, text) {
 	if (el.textContent !== s) el.textContent = s;
 }
 
+const POD_W = 192;
+const POD_H = 74;
+const POD_SEPARATION_X = 216;
+const POD_SEPARATION_Y = 98;
+const COORD_R = 54;
+const HEX_NORMALS = Array.from({ length: 6 }, (_, i) => {
+	const angle = Math.PI / 6 + (Math.PI / 3) * i;
+	return [Math.cos(angle), Math.sin(angle)];
+});
+
+function rayExitDistance(id, ux, uy) {
+	const clearance = 8;
+	if (id === "coordinator") {
+		const facing = Math.max(...HEX_NORMALS.map(([nx, ny]) => ux * nx + uy * ny));
+		return (COORD_R * Math.sqrt(3) / 2 + clearance) / facing;
+	}
+	return Math.min((POD_W / 2 + clearance) / Math.abs(ux), (POD_H / 2 + clearance) / Math.abs(uy));
+}
+
 function computeBezierArc(pA, pB, fromId, toId) {
 	const dx = pB.x - pA.x;
 	const dy = pB.y - pA.y;
-	const dist = Math.hypot(dx, dy) || 1;
-	const nx = -dy / dist;
-	const ny = dx / dist;
+	const dist = Math.hypot(dx, dy);
+	if (dist === 0) return "";
+	const ux = dx / dist;
+	const uy = dy / dist;
 	const bend = Math.min(50, Math.max(20, dist * 0.14));
-	const startPad = fromId === "coordinator" ? 56 : 66;
-	const endPad = toId === "coordinator" ? 58 : 78;
-	const sx = pA.x + (dx / dist) * startPad;
-	const sy = pA.y + (dy / dist) * startPad;
-	const ex = pB.x - (dx / dist) * endPad;
-	const ey = pB.y - (dy / dist) * endPad;
-	const cx = (sx + ex) / 2 + nx * bend;
-	const cy = (sy + ey) / 2 + ny * bend;
+	const startPad = rayExitDistance(fromId, ux, uy);
+	const endPad = rayExitDistance(toId, -ux, -uy);
+	if (dist <= startPad + endPad) return "";
+	const sx = pA.x + ux * startPad;
+	const sy = pA.y + uy * startPad;
+	const ex = pB.x - ux * endPad;
+	const ey = pB.y - uy * endPad;
+	const cx = (sx + ex) / 2 - uy * bend;
+	const cy = (sy + ey) / 2 + ux * bend;
 	return `M ${sx.toFixed(1)},${sy.toFixed(1)} Q ${cx.toFixed(1)},${cy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`;
 }
 
-// ── 1. RETAINED-MODE SPATIAL CANVAS ENGINE ───────────────────────────────────
+function ringDirections(count, phase) {
+	return Array.from({ length: count }, (_, i) => {
+		const angle = -Math.PI / 2 + phase + (2 * Math.PI * i) / count;
+		return { x: 1.24 * Math.cos(angle), y: 0.86 * Math.sin(angle) };
+	});
+}
 
-const POD_W = 192;
-const POD_H = 74;
+function minRingRadius(directions, base) {
+	let radius = base;
+	for (let i = 0; i < directions.length; i++) {
+		for (let j = 0; j < i; j++) {
+			const dx = Math.abs(directions[i].x - directions[j].x);
+			const dy = Math.abs(directions[i].y - directions[j].y);
+			radius = Math.max(radius, Math.min(POD_SEPARATION_X / dx, POD_SEPARATION_Y / dy));
+		}
+	}
+	return Math.ceil(radius);
+}
+
+// Open interval of t values for which |origin + t * direction| < clearance.
+function collisionInterval(origin, direction, clearance) {
+	if (Math.abs(direction) < 1e-12) return Math.abs(origin) < clearance ? [-Infinity, Infinity] : [Infinity, -Infinity];
+	const a = (-clearance - origin) / direction;
+	const b = (clearance - origin) / direction;
+	return [Math.min(a, b), Math.max(a, b)];
+}
+
+function collisionWindow(x, y, dx, dy) {
+	const [xLo, xHi] = collisionInterval(x, dx, POD_SEPARATION_X);
+	const [yLo, yHi] = collisionInterval(y, dy, POD_SEPARATION_Y);
+	return [Math.max(xLo, yLo), Math.min(xHi, yHi)];
+}
+
+function separateOuterRing(radius, directions, innerPoints) {
+	const intervals = [];
+	for (const d of directions) {
+		for (const p of innerPoints) {
+			const [lo, hi] = collisionWindow(-p.x, -p.y, d.x, d.y);
+			if (lo < hi && hi > radius) intervals.push([lo, hi]);
+		}
+	}
+	intervals.sort((a, b) => a[0] - b[0]);
+	for (const [lo, hi] of intervals) {
+		if (lo >= radius) break;
+		if (radius < hi) radius = Math.ceil(hi);
+	}
+	return radius;
+}
+
+function truncateSvgLabel(el, text, charBudget, pixelBudget) {
+	const chars = Array.from(text);
+	let length = chars.length;
+	if (length > charBudget) length = charBudget - 1;
+	while (length >= 0) {
+		setTextIfDiff(el, length < chars.length ? `${chars.slice(0, length).join("")}…` : text);
+		if ((el.getComputedTextLength?.() || 0) <= pixelBudget) break;
+		length--;
+	}
+}
+
+const OVERLAY_SELECTOR = ".canvas-bottom-bar, .comms-ticker, .canvas-goal-caption, .replay-step-card, #canvasLegend";
+const FIT_MARGIN = 12;
+
+function rectBounds(x, y, width, height) {
+	return { minX: x, minY: y, maxX: x + width, maxY: y + height };
+}
+
+function viewBoxBounds(svg) {
+	const [x, y, w, h] = (svg?.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+	return w > 0 && h > 0 ? rectBounds(x, y, w, h) : null;
+}
+
+// ── 1. RETAINED-MODE SPATIAL CANVAS ENGINE ───────────────────────────────────
 
 export class SpatialCanvasEngine {
 	constructor(mountEl, callbacks) {
@@ -169,14 +301,24 @@ export class SpatialCanvasEngine {
 		this.animRaf = 0;
 		this.animStart = 0;
 
-		// Viewport transform for Orbit
-		this.vp = { tx: 0, ty: 0, scale: 1, fitted: false, fittedCount: -1 };
+		this.cameras = {
+			orbit: { tx: 0, ty: 0, scale: 1, fitted: false, userMoved: false, fittedCount: -1 },
+			hive: { tx: 0, ty: 0, scale: 1, fitted: false, userMoved: false },
+			mentions: { tx: 0, ty: 0, scale: 1, fitted: false, userMoved: false },
+		};
+		this.insetTop = 0;
+		this.insetBottom = 0;
+		this.overlayRoot = mountEl.closest(".canvas-pane") || mountEl.parentElement || mountEl;
+		this.motionPreference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+		this.motionPreference?.addEventListener?.("change", () => {
+			if (this.lastData) this.sync(this.lastData);
+		});
+		this.stepExpiryTimer = null;
 
-		// Secondary stage for Hive / Mentions (also persistent pan/zoom!)
+		// Secondary stage for Hive / Mentions (rendered into a common world surface)
 		this.altStage = null;
 		this.altInner = null;
 		this.altSvg = null;
-		this.altVp = { tx: 0, ty: 0, scale: 1 };
 		this.lastAltKey = "";
 		this.lastData = null;
 
@@ -223,7 +365,7 @@ export class SpatialCanvasEngine {
 		const nodeLayer = svgEl("g", { class: "node-layer" });
 
 		// Persistent Coordinator hex core
-		const coordHexR = 54;
+		const coordHexR = COORD_R;
 		const coordG = svgEl("g", { class: "orbit-coord-node" });
 		coordG.appendChild(svgEl("path", { d: hexPath(0, 0, coordHexR + 7), fill: "none", stroke: "rgba(251, 191, 36, 0.15)", "stroke-width": 1 }));
 		const coordFill = svgEl("path", { d: hexPath(0, 0, coordHexR), fill: "#131317", stroke: "rgba(255,255,255,0.16)", "stroke-width": 1.6 });
@@ -232,7 +374,7 @@ export class SpatialCanvasEngine {
 		embedPixelSpriteInSvg(coordG, "coordinator", -15, -24, 30);
 		const cLbl = svgEl("text", { x: 0, y: 20, "text-anchor": "middle", fill: "#f4f4f5", "font-size": 11, "font-weight": 700 });
 		cLbl.textContent = "Coordinator";
-		const cSub = svgEl("text", { x: 0, y: 33, "text-anchor": "middle", fill: "#71717a", "font-size": 9.5, "font-family": "var(--mono)" });
+		const cSub = svgEl("text", { x: 0, y: 33, "text-anchor": "middle", fill: "#9494a3", "font-size": 9.5, "font-family": "var(--mono)" });
 		coordG.append(cLbl, cSub);
 		nodeLayer.appendChild(coordG);
 
@@ -250,46 +392,7 @@ export class SpatialCanvasEngine {
 		this.nodeLayer = nodeLayer;
 		this.coordNode = { g: coordG, fill: coordFill, prog: coordProg, sub: cSub, perim: coordHexR * 6 };
 
-		// Pan & Cursor-Centered Zoom (attached ONCE for lifetime of studio!)
-		let pan = null;
-		stage.addEventListener("pointerdown", (ev) => {
-			if (ev.button !== 0) return;
-			if (ev.target.closest?.(".worker-pod")) return;
-			stage.setPointerCapture?.(ev.pointerId);
-			stage.classList.add("panning");
-			pan = { x: ev.clientX, y: ev.clientY, tx: this.vp.tx, ty: this.vp.ty };
-		});
-		stage.addEventListener("pointermove", (ev) => {
-			if (!pan) return;
-			this.vp.tx = pan.tx + (ev.clientX - pan.x);
-			this.vp.ty = pan.ty + (ev.clientY - pan.y);
-			this._applyTransform();
-		});
-		const endPan = (ev) => {
-			if (!pan) return;
-			pan = null;
-			stage.releasePointerCapture?.(ev.pointerId);
-			stage.classList.remove("panning");
-		};
-		stage.addEventListener("pointerup", endPan);
-		stage.addEventListener("pointercancel", endPan);
-		stage.addEventListener(
-			"wheel",
-			(ev) => {
-				ev.preventDefault();
-				const r = svg.getBoundingClientRect();
-				const mx = ev.clientX - r.left;
-				const my = ev.clientY - r.top;
-				const factor = ev.deltaY < 0 ? 1.12 : 0.89;
-				const nextScale = Math.max(0.4, Math.min(2.4, this.vp.scale * factor));
-				const ratio = nextScale / this.vp.scale;
-				this.vp.tx = mx - (mx - this.vp.tx) * ratio;
-				this.vp.ty = my - (my - this.vp.ty) * ratio;
-				this.vp.scale = nextScale;
-				this._applyTransform();
-			},
-			{ passive: false },
-		);
+		this._attachCameraControls(stage, ".worker-pod");
 	}
 
 	_initAltDom() {
@@ -297,165 +400,220 @@ export class SpatialCanvasEngine {
 		stage.className = "spatial-stage hidden";
 		const inner = document.createElement("div");
 		inner.className = "spatial-embedded-wrap";
+		Object.assign(inner.style, { display: "block", transformOrigin: "0 0" });
 		stage.appendChild(inner);
 		this.mountEl.appendChild(stage);
 		this.altStage = stage;
 		this.altInner = inner;
+		this._attachCameraControls(stage, ".graph-node-hit");
+	}
 
+	_attachCameraControls(stage, nodeSelector) {
 		let pan = null;
 		stage.addEventListener("pointerdown", (ev) => {
-			if (ev.button !== 0) return;
-			if (ev.target.closest?.(".graph-node-hit")) return;
+			if (ev.button !== 0 || pan || ev.target.closest?.(nodeSelector)) return;
+			const cam = this.cameras[this.layout];
 			stage.setPointerCapture?.(ev.pointerId);
 			stage.classList.add("panning");
-			pan = { x: ev.clientX, y: ev.clientY, tx: this.altVp.tx, ty: this.altVp.ty };
+			pan = { id: ev.pointerId, cam, x: ev.clientX, y: ev.clientY, tx: cam.tx, ty: cam.ty };
 		});
 		stage.addEventListener("pointermove", (ev) => {
-			if (!pan) return;
-			this.altVp.tx = pan.tx + (ev.clientX - pan.x);
-			this.altVp.ty = pan.ty + (ev.clientY - pan.y);
-			this._applyAltTransform();
+			if (!pan || ev.pointerId !== pan.id || pan.cam !== this.cameras[this.layout]) return;
+			const dx = ev.clientX - pan.x;
+			const dy = ev.clientY - pan.y;
+			if (!dx && !dy && !pan.cam.userMoved) return;
+			pan.cam.userMoved = true;
+			pan.cam.tx = pan.tx + dx;
+			pan.cam.ty = pan.ty + dy;
+			this._applyTransform();
 		});
 		const endPan = (ev) => {
-			if (!pan) return;
+			if (!pan || ev.pointerId !== pan.id) return;
 			pan = null;
-			stage.releasePointerCapture?.(ev.pointerId);
 			stage.classList.remove("panning");
 		};
 		stage.addEventListener("pointerup", endPan);
 		stage.addEventListener("pointercancel", endPan);
-		stage.addEventListener(
-			"wheel",
-			(ev) => {
-				ev.preventDefault();
-				const factor = ev.deltaY < 0 ? 1.1 : 0.9;
-				this.altVp.scale = Math.max(0.5, Math.min(2.2, this.altVp.scale * factor));
-				this._applyAltTransform();
-			},
-			{ passive: false },
-		);
+		stage.addEventListener("lostpointercapture", endPan);
+		stage.addEventListener("wheel", (ev) => {
+			ev.preventDefault();
+			if (!ev.deltaY) return;
+			const r = stage.getBoundingClientRect();
+			this._zoomAt(ev.deltaY < 0 ? 1.12 : 1 / 1.12, ev.clientX - r.left, ev.clientY - r.top);
+		}, { passive: false });
+	}
+
+	_measureViewport() {
+		const r = this.mountEl.getBoundingClientRect();
+		let top = 0;
+		let bottom = 0;
+		for (const overlay of this.overlayRoot.querySelectorAll(OVERLAY_SELECTOR)) {
+			const box = overlay.getBoundingClientRect();
+			if (!box.height || box.bottom <= r.top || box.top >= r.bottom || box.right <= r.left || box.left >= r.right) continue;
+			if (overlay.classList.contains("canvas-bottom-bar")) bottom = Math.max(bottom, r.bottom - box.top);
+			else top = Math.max(top, box.bottom - r.top);
+		}
+		const changed = r.width !== this.vw || r.height !== this.vh || top !== this.insetTop || bottom !== this.insetBottom;
+		this.vw = r.width;
+		this.vh = r.height;
+		this.insetTop = top;
+		this.insetBottom = bottom;
+		if (r.width > 0 && r.height > 0) setAttrIfDiff(this.orbitSvg, "viewBox", `0 0 ${r.width} ${r.height}`);
+		return changed;
 	}
 
 	_attachResizeObserver() {
-		const updateSize = (w, h) => {
-			const nw = Math.round(w);
-			const nh = Math.round(h);
-			if (nw < 80 || nh < 80) return;
-			const prevW = this.vw;
-			const prevH = this.vh;
-			this.vw = nw;
-			this.vh = nh;
-			setAttrIfDiff(this.orbitSvg, "viewBox", `0 0 ${nw} ${nh}`);
-
-			if (this.vp.fitted && prevW > 0 && prevH > 0) {
-				// Preserve exact world center when user resizes pane — NEVER jump or wipe pan/zoom!
-				this.vp.tx += (nw - prevW) / 2;
-				this.vp.ty += (nh - prevH) / 2;
-				this._applyTransform();
-			} else if (!this.vp.fitted) {
-				this.fitToContent();
-			}
+		const resize = () => {
+			const changed = this._measureViewport();
+			const cam = this.cameras[this.layout];
+			if (!cam.userMoved && (changed || !cam.fitted)) this._fitCamera();
 		};
-
 		if (typeof ResizeObserver !== "undefined") {
-			this.ro = new ResizeObserver((entries) => {
-				for (const e of entries) {
-					updateSize(e.contentRect.width, e.contentRect.height);
-				}
-			});
+			this.ro = new ResizeObserver(resize);
 			this.ro.observe(this.mountEl);
+			for (const overlay of this.overlayRoot.querySelectorAll(OVERLAY_SELECTOR)) this.ro.observe(overlay);
+		} else {
+			window.addEventListener("resize", resize);
 		}
-		const r = this.mountEl.getBoundingClientRect();
-		if (r.width >= 80 && r.height >= 80) updateSize(r.width, r.height);
+		resize();
 	}
 
 	_applyTransform() {
-		setAttrIfDiff(
-			this.worldG,
-			"transform",
-			`translate(${this.vp.tx.toFixed(1)},${this.vp.ty.toFixed(1)}) scale(${this.vp.scale.toFixed(3)})`,
-		);
-		this.callbacks.onZoomChange?.(this.getScale());
-	}
-
-	_applyAltTransform() {
-		this.altInner.style.transform = `translate(${this.altVp.tx}px, ${this.altVp.ty}px) scale(${this.altVp.scale})`;
-		this.callbacks.onZoomChange?.(this.getScale());
+		const { tx, ty, scale } = this.cameras[this.layout];
+		if (this.layout === "orbit") {
+			setAttrIfDiff(this.worldG, "transform", `translate(${tx},${ty}) scale(${scale})`);
+		} else {
+			this.altInner.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+		}
+		this.callbacks.onZoomChange?.(scale);
 	}
 
 	getScale() {
-		return this.layout === "orbit" ? this.vp.scale : this.altVp.scale;
+		return this.cameras[this.layout].scale;
 	}
 
 	getActiveSvg() {
 		return this.layout === "orbit" ? this.orbitSvg : this.altSvg;
 	}
 
+	_zoomAt(factor, px, py) {
+		const cam = this.cameras[this.layout];
+		// Both toolbar and wheel zoom must respect fits smaller than the normal floor.
+		const nextScale = Math.max(Math.min(0.2, cam.fitScale || 0.2), Math.min(2.5, cam.scale * factor));
+		const ratio = nextScale / cam.scale;
+		cam.tx = px - (px - cam.tx) * ratio;
+		cam.ty = py - (py - cam.ty) * ratio;
+		cam.scale = nextScale;
+		cam.userMoved = true;
+		this._applyTransform();
+	}
+
 	zoomBy(factor) {
-		if (this.layout === "orbit") {
-			const cx = (this.vw || 800) / 2;
-			const cy = (this.vh || 500) / 2;
-			const nextScale = Math.max(0.4, Math.min(2.4, this.vp.scale * factor));
-			const ratio = nextScale / this.vp.scale;
-			this.vp.tx = cx - (cx - this.vp.tx) * ratio;
-			this.vp.ty = cy - (cy - this.vp.ty) * ratio;
-			this.vp.scale = nextScale;
-			this._applyTransform();
-		} else {
-			this.altVp.scale = Math.max(0.5, Math.min(2.2, this.altVp.scale * factor));
-			this._applyAltTransform();
-		}
+		this._measureViewport();
+		this._zoomAt(factor, this.vw / 2, (this.insetTop + this.vh - this.insetBottom) / 2);
 	}
 
 	fitToContent() {
-		if (this.layout !== "orbit") {
-			this.altVp = { tx: 0, ty: 0, scale: 1 };
-			this._applyAltTransform();
-			return;
-		}
-		if (this.vw < 80 || this.vh < 80) {
-			const r = this.mountEl.getBoundingClientRect();
-			if (r.width >= 80 && r.height >= 80) {
-				this.vw = Math.round(r.width);
-				this.vh = Math.round(r.height);
-				setAttrIfDiff(this.orbitSvg, "viewBox", `0 0 ${this.vw} ${this.vh}`);
-			} else {
-				return; // ResizeObserver will fit immediately once pane finishes mounting!
-			}
-		}
+		const cam = this.cameras[this.layout];
+		cam.userMoved = false;
+		cam.fitted = false;
+		this._measureViewport();
+		this._fitCamera();
+	}
 
-		let minX = -70;
-		let maxX = 70;
-		let minY = -70;
-		let maxY = 70;
+	_orbitBounds() {
+		const bounds = rectBounds(-98, -98, 196, 196); // Includes the Coordinator halo.
+		const include = (x, y, w, h) => {
+			bounds.minX = Math.min(bounds.minX, x);
+			bounds.minY = Math.min(bounds.minY, y);
+			bounds.maxX = Math.max(bounds.maxX, x + w);
+			bounds.maxY = Math.max(bounds.maxY, y + h);
+		};
 		for (const p of this.pods.values()) {
-			const px = p.targetX ?? p.x;
-			const py = p.targetY ?? p.y;
-			minX = Math.min(minX, px - POD_W / 2 - 16);
-			maxX = Math.max(maxX, px + POD_W / 2 + 16);
-			minY = Math.min(minY, py - POD_H / 2 - 16);
-			maxY = Math.max(maxY, py + POD_H / 2 + 16);
+			include(p.targetX - POD_W / 2 - 6, p.targetY - POD_H / 2 - 6, POD_W + 12, POD_H + 12);
 		}
-		const contentW = Math.max(240, maxX - minX);
-		const contentH = Math.max(200, maxY - minY);
-		const padTop = 58;
-		const padBottom = 82;
-		const padSide = 32;
-		const availW = Math.max(180, this.vw - padSide * 2);
-		const availH = Math.max(160, this.vh - padTop - padBottom);
-		const fitScale = Math.min(1.06, Math.max(0.44, Math.min(availW / contentW, availH / contentH)));
-		const cx = (minX + maxX) / 2;
-		const cy = (minY + maxY) / 2;
-		this.vp.scale = fitScale;
-		this.vp.tx = this.vw / 2 - cx * fitScale;
-		this.vp.ty = padTop + availH / 2 - cy * fitScale;
-		this.vp.fitted = true;
-		this.vp.fittedCount = this.pods.size;
+		for (const [ring, label] of [[this.innerRingEl, this.innerRingLbl], [this.outerRingEl, this.outerRingLbl]]) {
+			if (ring.classList.contains("hidden")) continue;
+			const rx = Number(ring.getAttribute("rx")) + 1;
+			const ry = Number(ring.getAttribute("ry")) + 1;
+			include(-rx, -ry, 2 * rx, 2 * ry);
+			const w = label.getComputedTextLength?.() || label.textContent.length * 7;
+			include(-w / 2, Number(label.getAttribute("y")) - 10, w, 13);
+		}
+		return bounds;
+	}
+
+	_altBounds() {
+		const b = this.altSvg?.__worldBounds;
+		if (b) {
+			const minX = b.minX ?? b.x;
+			const minY = b.minY ?? b.y;
+			const maxX = b.maxX ?? minX + b.width;
+			const maxY = b.maxY ?? minY + b.height;
+			if (Number.isFinite(minX) && Number.isFinite(minY) && maxX > minX && maxY > minY) return { minX, minY, maxX, maxY };
+		}
+		return viewBoxBounds(this.altSvg);
+	}
+
+	_sizeAltSurface() {
+		const b = viewBoxBounds(this.altSvg) || this._altBounds();
+		if (!b) return;
+		// Set a 1:1 world-unit surface before applying the camera. The CSS 780px cap and
+		// implicit flex centering would otherwise make the camera's scale and origin wrong.
+		Object.assign(this.altSvg.style, {
+			position: "absolute", left: `${b.minX}px`, top: `${b.minY}px`,
+			width: `${b.maxX - b.minX}px`, height: `${b.maxY - b.minY}px`, maxWidth: "none",
+		});
+	}
+
+	_fitCamera() {
+		const cam = this.cameras[this.layout];
+		const availW = this.vw - FIT_MARGIN * 2;
+		const availH = this.vh - this.insetTop - this.insetBottom - FIT_MARGIN * 2;
+		if (availW <= 0 || availH <= 0) return;
+		const b = this.layout === "orbit" ? this._orbitBounds() : this._altBounds();
+		if (!b) return;
+		const scale = Math.min(1.06, availW / (b.maxX - b.minX), availH / (b.maxY - b.minY));
+		cam.fitScale = scale;
+		cam.scale = scale;
+		cam.tx = this.vw / 2 - ((b.minX + b.maxX) / 2) * scale;
+		cam.ty = FIT_MARGIN + this.insetTop + availH / 2 - ((b.minY + b.maxY) / 2) * scale;
+		cam.fitted = true;
+		if (this.layout === "orbit") cam.fittedCount = this.pods.size;
 		this._applyTransform();
+	}
+
+	_snapPodsToTargets() {
+		if (this.animRaf) cancelAnimationFrame(this.animRaf);
+		this.animRaf = 0;
+		for (const entry of this.pods.values()) {
+			entry.x = entry.fromX = entry.targetX;
+			entry.y = entry.fromY = entry.targetY;
+			this._applyPodPosition(entry);
+		}
+		this._updateAllEdgeGeometry();
 	}
 
 	_startGlideAnimation() {
 		if (this.animRaf) cancelAnimationFrame(this.animRaf);
+		const entries = [...this.pods.values()];
+		// Every entry shares this new animation clock, including unchanged targets.
+		for (const entry of entries) {
+			entry.fromX = entry.x;
+			entry.fromY = entry.y;
+		}
+		if (this.motionPreference?.matches) return this._snapPodsToTargets();
+		// All pods share the same easing, so test separation along the full interpolation.
+		for (let i = 0; i < entries.length; i++) {
+			for (let j = 0; j < i; j++) {
+				const a = entries[i];
+				const b = entries[j];
+				const x = a.fromX - b.fromX;
+				const y = a.fromY - b.fromY;
+				const [lo, hi] = collisionWindow(x, y, a.targetX - b.targetX - x, a.targetY - b.targetY - y);
+				if (Math.max(0, lo) < Math.min(1, hi)) return this._snapPodsToTargets();
+			}
+		}
 		const DURATION = 420;
 		this.animStart = performance.now();
 		const tick = (now) => {
@@ -491,25 +649,6 @@ export class SpatialCanvasEngine {
 		return p ? { x: p.x, y: p.y } : null;
 	}
 
-	_updateEdgesForPod(lowId) {
-		const p = this.pods.get(lowId);
-		if (!p) return;
-		const tether = this.tethers.get(lowId);
-		if (tether) {
-			setAttrIfDiff(tether, "x2", p.x.toFixed(1));
-			setAttrIfDiff(tether, "y2", p.y.toFixed(1));
-		}
-		for (const arc of this.commArcs.values()) {
-			if (arc.from !== lowId && arc.to !== lowId) continue;
-			const pA = this._getNodePoint(arc.from);
-			const pB = this._getNodePoint(arc.to);
-			if (!pA || !pB) continue;
-			const dStr = computeBezierArc(pA, pB, arc.from, arc.to);
-			setAttrIfDiff(arc.path, "d", dStr);
-			if (arc.anim) setAttrIfDiff(arc.anim, "path", dStr);
-		}
-	}
-
 	_updateAllEdgeGeometry() {
 		for (const [lowId, p] of this.pods.entries()) {
 			const tether = this.tethers.get(lowId);
@@ -524,8 +663,17 @@ export class SpatialCanvasEngine {
 			if (!pA || !pB) continue;
 			const dStr = computeBezierArc(pA, pB, arc.from, arc.to);
 			setAttrIfDiff(arc.path, "d", dStr);
-			if (arc.anim) setAttrIfDiff(arc.anim, "path", dStr);
+			if (arc.anim) {
+				setAttrIfDiff(arc.packet, "visibility", dStr ? null : "hidden");
+				if (dStr) setAttrIfDiff(arc.anim, "path", dStr);
+			}
 		}
+	}
+
+	_clearHover() {
+		this.hoveredId = null;
+		this._applyHoverHighlight();
+		this.callbacks.onHoverAgent?.(null, null);
 	}
 
 	_applyHoverHighlight() {
@@ -557,8 +705,7 @@ export class SpatialCanvasEngine {
 
 		const stDot = svgEl("circle", { cx: 41, cy: 43, r: 4.5, fill: "#52525b", stroke: "#121216", "stroke-width": 2 });
 		const nameEl = svgEl("text", { x: 54, y: 25, fill: "#f4f4f5", "font-size": 12.5, "font-weight": 700 });
-		const nameStr = a.agent_id.length > 15 ? `${a.agent_id.slice(0, 14)}…` : a.agent_id;
-		nameEl.textContent = nameStr;
+		g.setAttribute("aria-label", a.agent_id);
 
 		const statEl = svgEl("text", { x: 54, y: 41, fill: "#8b8b96", "font-size": 10.5, "font-family": "var(--mono)" });
 
@@ -577,8 +724,8 @@ export class SpatialCanvasEngine {
 			svgEl("path", { d: `M ${POD_W - 19} 19 L ${POD_W - 17} 21.2 L ${POD_W - 13} 16.8`, fill: "none", stroke: "#4ade80", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" }),
 		);
 
-		const footLeft = svgEl("text", { x: 12, y: POD_H - 11, fill: "#686873", "font-size": 9.5, "font-family": "var(--mono)" });
-		const footRight = svgEl("text", { x: POD_W - 12, y: POD_H - 11, "text-anchor": "end", fill: "#686873", "font-size": 9.5, "font-family": "var(--mono)" });
+		const footLeft = svgEl("text", { x: 12, y: POD_H - 11, fill: "#9494a3", "font-size": 9.5, "font-family": "var(--mono)" });
+		const footRight = svgEl("text", { x: POD_W - 12, y: POD_H - 11, "text-anchor": "end", fill: "#9494a3", "font-size": 9.5, "font-family": "var(--mono)" });
 		const energyBar = svgEl("rect", { x: 12, y: POD_H - 3.5, width: POD_W - 24, height: 2, rx: 1, fill: "#52525b", opacity: "0.45" });
 
 		g.append(stDot, nameEl, statEl, eq, doneSeal, footLeft, footRight, energyBar);
@@ -608,6 +755,10 @@ export class SpatialCanvasEngine {
 			this.callbacks.onHoverAgent?.(entry.agent, { x: ev.clientX, y: ev.clientY });
 		});
 		g.addEventListener("pointermove", (ev) => {
+			if (this.hoveredId !== lowId) {
+				this.hoveredId = lowId;
+				this._applyHoverHighlight();
+			}
 			this.callbacks.onHoverAgent?.(entry.agent, { x: ev.clientX, y: ev.clientY });
 		});
 		g.addEventListener("pointerleave", () => {
@@ -622,21 +773,28 @@ export class SpatialCanvasEngine {
 		return entry;
 	}
 
-	_updatePodVisuals(entry, a, isSel, hasActivePeers) {
+	_updatePodVisuals(entry, a, isSel) {
 		entry.agent = a;
 		const isRun = a.status === "running";
 		const isIdle = a.status === "idle";
 		const isDone = a.status === "done";
-		const isRetired = !isRun && !isIdle;
+		const isRetired = isDone || a.status === "stopped" || a.status === "aborted";
+		const isAttn = isAttention(a.status);
 		const stColor = statusStroke(a.status);
 		const e = entry.els;
+		const showMotion = isRun && !this.motionPreference?.matches;
+		const nameKey = `${showMotion}|${isDone}|${a.agent_id}`;
+		if (entry.nameKey !== nameKey) {
+			entry.nameKey = nameKey;
+			truncateSvgLabel(e.nameEl, a.agent_id, showMotion ? 14 : 16, showMotion || isDone ? 108 : 126);
+		}
 
 		entry.g.classList.toggle("is-running", isRun);
 		entry.g.classList.toggle("is-retired", isRetired);
 		entry.g.classList.toggle("is-selected", isSel);
 
-		e.pulse.classList.toggle("hidden", !isRun);
-		e.eq.classList.toggle("hidden", !isRun);
+		e.pulse.classList.toggle("hidden", !showMotion);
+		e.eq.classList.toggle("hidden", !showMotion);
 		e.doneSeal.classList.toggle("hidden", !isDone);
 		e.stDot.classList.toggle("hidden", isDone);
 
@@ -645,7 +803,7 @@ export class SpatialCanvasEngine {
 		setAttrIfDiff(e.bg, "stroke-width", isSel ? 1.8 : 1.1);
 		setAttrIfDiff(e.topRail, "opacity", isRun || isIdle ? "0.8" : "0.24");
 		setAttrIfDiff(e.stDot, "fill", stColor);
-		setAttrIfDiff(e.nameEl, "fill", isRun || isIdle ? "#f4f4f5" : "#a1a1aa");
+		setAttrIfDiff(e.nameEl, "fill", isRun || isIdle || isAttn ? "#f4f4f5" : "#a1a1aa");
 
 		const sl = shortStatusLabel(a);
 		setTextIfDiff(e.statEl, sl.length > 20 ? `${sl.slice(0, 19)}…` : sl);
@@ -653,89 +811,147 @@ export class SpatialCanvasEngine {
 
 		const filesN = Array.isArray(a.allow_write) ? a.allow_write.length : 0;
 		const rawFoot = filesN > 0 ? `${filesN}f · ${shortModel(a.model)}` : shortModel(a.model);
-		setTextIfDiff(e.footLeft, rawFoot.length > 20 ? `${rawFoot.slice(0, 19)}…` : rawFoot);
-		setTextIfDiff(e.footRight, fmtDur(a.elapsed_ms));
+		const duration = fmtDur(a.elapsed_ms);
+		if (entry.footKey !== `${rawFoot}|${duration}`) {
+			entry.footKey = `${rawFoot}|${duration}`;
+			setTextIfDiff(e.footRight, duration);
+			const durationW = e.footRight.getComputedTextLength?.() || duration.length * 6;
+			truncateSvgLabel(e.footLeft, rawFoot, 20, POD_W - 32 - durationW);
+		}
 
 		setAttrIfDiff(e.energyBar, "fill", stColor);
 		setAttrIfDiff(e.energyBar, "opacity", isRun ? "0.78" : (isDone ? "0.42" : "0.52"));
-		e.energyBar.classList.toggle("pod-energy-bar", isRun);
+		e.energyBar.classList.toggle("pod-energy-bar", showMotion);
 	}
 
 	sync(opts) {
 		this.lastData = opts;
 		const {
-			agents,
+			agents = [],
 			boardParticipants,
 			activeStep,
-			stepsUpToCursor,
+			stepsUpToCursor = [],
 			layout,
-			hideInactive,
+			hideInactive = true,
 			expandAll,
 			replayMode,
+			replayPlaying,
 			selectedId,
 		} = opts;
 
 		const prevLayout = this.layout;
-		this.layout = layout || "orbit";
-
+		this.layout = Object.hasOwn(this.cameras, layout) ? layout : "orbit";
+		const layoutChanged = prevLayout !== this.layout;
+		if (layoutChanged) {
+			this._clearHover();
+			if (prevLayout === "orbit") {
+				if (this.animRaf) this._snapPodsToTargets();
+				for (const arc of this.commArcs.values()) {
+					arc.packet?.remove();
+					arc.packet = arc.anim = null;
+				}
+			} else if (this.layout === "orbit") {
+				this.altInner.textContent = "";
+				this.altSvg = null;
+			}
+		}
 		this.orbitStage.classList.toggle("hidden", this.layout !== "orbit");
 		this.altStage.classList.toggle("hidden", this.layout === "orbit");
+		const viewportChanged = this._measureViewport();
+		const cam = this.cameras[this.layout];
 
+		const nowMs = Date.now();
+		const runningList = agents.filter((a) => a.status === "running");
+		const stepAgeMs = activeStep?.ts ? nowMs - Date.parse(activeStep.ts) : Infinity;
+		const freshLiveStep = runningList.length > 0 && stepAgeMs >= 0 && stepAgeMs < 20_000;
+		const prefersReducedMotion = Boolean(this.motionPreference?.matches);
+		const shouldHighlightStep = Boolean(activeStep && (replayMode || freshLiveStep));
+		// Paused replay and reduced-motion users still see the selected edge, without a moving packet.
+		const shouldAnimateStep = Boolean(shouldHighlightStep && !prefersReducedMotion && (!replayMode || replayPlaying));
+		if (this.stepExpiryTimer !== null) clearTimeout(this.stepExpiryTimer);
+		this.stepExpiryTimer = !replayMode && freshLiveStep
+			? setTimeout(() => this.sync(this.lastData), 20_000 - stepAgeMs)
+			: null;
+
+		const activeThreadSet = activeAttentionThreads(agents);
+		const liveAttention = (a) => isRecentAttention(a, activeThreadSet, nowMs);
 		if (this.layout !== "orbit") {
+			const visible = hideInactive ? agents.filter((a) => isActive(a.status) || liveAttention(a)) : agents;
 			const altKey = JSON.stringify({
 				layout: this.layout,
 				hideInactive,
 				expandAll,
-				stepId: activeStep?.id || "",
-				stepCount: (stepsUpToCursor || []).length,
-				roster: agents.map((a) => [a.agent_id, a.status, a.thread || a.board_id || a.role]),
+				replayMode,
+				shouldAnimateStep,
+				shouldHighlightStep,
+				activeStep: activeStep && [activeStep.id, activeStep.ts, activeStep.sender, activeStep.mentions, activeStep.message],
+				steps: stepsUpToCursor.map((st) => [st.id, st.sender, st.mentions]),
+				roster: agents.map((a) => [a.agent_id, a.run_id, a.status, a.thread, threadKey(a), a.role]),
+				visible: visible.map((a) => a.agent_id),
 			});
-			if (altKey !== this.lastAltKey || prevLayout !== this.layout) {
+			const rebuild = altKey !== this.lastAltKey || layoutChanged;
+			if (rebuild) {
 				this.lastAltKey = altKey;
-				const doneIds = new Set(agents.filter((a) => a.status === "done").map((a) => a.agent_id.toLowerCase()));
+				if (!layoutChanged) this.callbacks.onHoverAgent?.(null, null);
+				const common = {
+					activeStep,
+					hideInactive,
+					replayMode,
+					// These renderers use their legacy flag for static blue highlighting, not SMIL.
+					shouldAnimateStep: shouldHighlightStep,
+					onSelectMember: (id) => this.callbacks.onSelectAgent?.(id),
+					onHoverAgent: (idOrAgent, pos) => this.callbacks.onHoverAgent?.(idOrAgent, pos),
+				};
 				if (this.layout === "hive") {
 					const groupMap = new Map();
 					for (const a of agents) {
-						const k = a.thread || a.board_id || a.role || "Swarm";
-						if (!groupMap.has(k)) groupMap.set(k, { name: k, members: [] });
-						groupMap.get(k).members.push(a.agent_id);
+						const k = threadKey(a);
+						if (!groupMap.has(k)) groupMap.set(k, {
+							name: a.thread || a.board_id || a.role || "Swarm", members: [], allMembers: [],
+							totalCount: 0, doneCount: 0, activeCount: 0,
+						});
+						const thread = groupMap.get(k);
+						thread.allMembers.push(a.agent_id);
+						thread.totalCount++;
+						if (a.status === "done") thread.doneCount++;
+						if (isActive(a.status)) thread.activeCount++;
 					}
+					for (const a of visible) groupMap.get(threadKey(a)).members.push(a.agent_id);
+					const doneIds = new Set(agents.filter((a) => a.status === "done").map((a) => a.agent_id.toLowerCase()));
 					this.altSvg = renderHiveSvg(this.altInner, {
-						threads: Array.from(groupMap.values()),
-						activeStep,
+						...common,
+						threads: Array.from(groupMap.values()).filter((thread) => thread.members.length > 0),
+						onExpandThread: (thread, anchor) => this.callbacks.onExpandThread?.(thread, anchor),
+						agentsById: new Map(agents.map((a) => [a.agent_id.toLowerCase(), a])),
 						doneIds,
 						totalTasks: agents.length,
 						doneTasks: doneIds.size,
-						onSelectMember: (id) => this.callbacks.onSelectAgent?.(id),
 					});
 				} else {
 					const nodes = [
-						{ id: "coordinator", active: true },
-						...agents.map((a) => ({ id: a.agent_id, active: a.status === "running" || a.status === "idle" })),
+						{ id: "coordinator", status: "coordinator", active: true, role: "coordinator" },
+						...visible.map((a) => ({ id: a.agent_id, status: a.status, active: isActive(a.status), role: a.role, agent: a })),
 					];
 					this.altSvg = renderMentionsSvg(this.altInner, {
+						...common,
 						nodes,
 						stepsUpToCursor,
-						activeStep,
-						hideInactive,
 						expandAll,
-						onSelectMember: (id) => this.callbacks.onSelectAgent?.(id),
 					});
 				}
-				this._applyAltTransform();
+				this._sizeAltSurface();
 			}
+			if (!cam.userMoved && (rebuild || viewportChanged || !cam.fitted)) this._fitCamera();
+			else if (rebuild) this._applyTransform();
 			return;
 		}
 
-		// ── RETAINED-MODE STATE-DRIVEN AUTO-LAYOUT FOR ORBIT ──
-		// Inner orbit = Active (running/idle) + Attention (timeout/error/stalled/auth_error, spotlighted at top!)
-		// Outer orbit = Completed (done/stopped/aborted), softly dimmed
-		const isAttention = (st) => st === "error" || st === "timeout" || st === "stalled" || st === "auth_error" || st === "verify_failed";
-		const activeList = agents.filter((a) => a.status === "running" || a.status === "idle");
-		const attentionList = hideInactive ? [] : agents.filter((a) => isAttention(a.status)).slice(0, 3);
+		// Inner orbit: active workers and errors. Outer orbit: settled history.
+		const activeList = agents.filter((a) => isActive(a.status));
+		const attentionList = agents.filter((a) => hideInactive ? liveAttention(a) : isAttention(a.status));
 		const innerOrbitList = [...attentionList, ...activeList];
 
-		const completedPool = agents.filter((a) => a.status !== "running" && a.status !== "idle" && !isAttention(a.status));
+		const completedPool = agents.filter((a) => !isActive(a.status) && !isAttention(a.status));
 		const boardSet = boardParticipants || new Set();
 		completedPool.sort((a, b) => {
 			const ab = boardSet.has(a.agent_id.toLowerCase()) ? 1 : 0;
@@ -747,15 +963,16 @@ export class SpatialCanvasEngine {
 		const visibleWorkers = [...innerOrbitList, ...outerOrbitList];
 		const visibleSet = new Set(visibleWorkers.map((a) => a.agent_id.toLowerCase()));
 
-		// Collision-free polar radii
-		const minRadiusForCount = (n, baseMin) => {
-			if (n <= 1) return baseMin;
-			return Math.max(baseMin, Math.ceil((n * (POD_W * 0.96 + 34)) / (2 * Math.PI)));
-		};
-		const innerR = innerOrbitList.length > 0 ? minRadiusForCount(innerOrbitList.length, 188) : 0;
-		const outerR = outerOrbitList.length > 0
-			? Math.max(innerOrbitList.length > 0 ? innerR + 156 : 196, minRadiusForCount(outerOrbitList.length, 224))
+		const innerPhase = !attentionList.length && innerOrbitList.length === 4 ? Math.PI / 4 : 0;
+		const innerDirs = ringDirections(innerOrbitList.length, innerPhase);
+		const outerDirs = ringDirections(outerOrbitList.length, innerDirs.length ? Math.PI / Math.max(4, outerOrbitList.length) : 0);
+		const innerR = innerDirs.length ? minRingRadius(innerDirs, 188) : 0;
+		const innerPoints = innerDirs.map((d) => ({ x: d.x * innerR, y: d.y * innerR }));
+		const outerR = outerDirs.length
+			? separateOuterRing(minRingRadius(outerDirs, Math.max(224, innerR + 156)), outerDirs, innerPoints)
 			: 0;
+		const outerPoints = outerDirs.map((d) => ({ x: d.x * outerR, y: d.y * outerR }));
+		const labelBaseline = (points, ringBottom) => Math.max(ringBottom + 15, ...points.map((p) => p.y + POD_H / 2 + 20));
 
 		// Update radar rings & etched semantic labels strictly in place
 		this.innerRingEl.classList.toggle("hidden", innerR <= 0);
@@ -765,8 +982,9 @@ export class SpatialCanvasEngine {
 			const ry = (innerR * 0.86).toFixed(1);
 			setAttrIfDiff(this.innerRingEl, "rx", rx);
 			setAttrIfDiff(this.innerRingEl, "ry", ry);
-			setAttrIfDiff(this.innerRingLbl, "y", (Number(ry) + 14).toFixed(1));
-			setTextIfDiff(this.innerRingLbl, activeList.length > 0 ? "ACTIVE" : "NEEDS ATTENTION");
+			setAttrIfDiff(this.innerRingLbl, "y", labelBaseline(innerPoints, Number(ry)).toFixed(1));
+			setTextIfDiff(this.innerRingLbl, attentionList.length
+				? (activeList.length ? "ACTIVE & ATTENTION" : "NEEDS ATTENTION") : "ACTIVE");
 		}
 		this.outerRingEl.classList.toggle("hidden", outerR <= 0);
 		this.outerRingLbl.classList.toggle("hidden", outerR <= 0);
@@ -775,48 +993,32 @@ export class SpatialCanvasEngine {
 			const ry = (outerR * 0.86).toFixed(1);
 			setAttrIfDiff(this.outerRingEl, "rx", rx);
 			setAttrIfDiff(this.outerRingEl, "ry", ry);
-			setAttrIfDiff(this.outerRingLbl, "y", (Number(ry) + 15).toFixed(1));
+			setAttrIfDiff(this.outerRingLbl, "y", labelBaseline(outerPoints, Number(ry)).toFixed(1));
 		}
 
 		// Update Coordinator hex core in place
 		const totalTasks = agents.length;
 		const doneTasks = agents.filter((a) => a.status === "done").length;
-		const isSwarmActive = activeList.length > 0;
+		const isSwarmActive = runningList.length > 0;
 		setAttrIfDiff(this.coordNode.fill, "stroke", isSwarmActive ? "rgba(251, 191, 36, 0.58)" : "rgba(255,255,255,0.16)");
 		setAttrIfDiff(this.coordNode.prog, "stroke", isSwarmActive ? "#4ade80" : "rgba(161, 161, 170, 0.35)");
 		const frac = totalTasks > 0 ? Math.min(1, doneTasks / totalTasks) : 0;
 		setAttrIfDiff(this.coordNode.prog, "stroke-dasharray", `${(this.coordNode.perim * frac).toFixed(1)} ${this.coordNode.perim.toFixed(1)}`);
 		setTextIfDiff(
 			this.coordNode.sub,
-			isSwarmActive
-				? `${activeList.length} live · ${doneTasks}/${totalTasks}`
-				: (totalTasks > 0 ? `Idle · ${doneTasks}/${totalTasks}` : "Idle"),
+			isSwarmActive ? `${runningList.length} live` : (totalTasks > 0 ? `Idle · ${doneTasks}/${totalTasks}` : "Idle"),
 		);
 
 		// Compute target semantic polar positions for visible workers
 		const targetPos = new Map();
-		const placeRing = (list, radius, phase) => {
-			const n = list.length;
-			for (let i = 0; i < n; i++) {
-				const a = list[i];
-				const ang = -Math.PI / 2 + phase + (2 * Math.PI * i) / n;
-				targetPos.set(a.agent_id.toLowerCase(), {
-					x: Math.cos(ang) * radius * 1.24,
-					y: Math.sin(ang) * radius * 0.86,
-				});
-			}
-		};
-		if (innerOrbitList.length > 0) {
-			const phase = attentionList.length > 0 ? 0 : (innerOrbitList.length === 4 ? Math.PI / 4 : 0);
-			placeRing(innerOrbitList, innerR, phase);
-			placeRing(outerOrbitList, outerR, Math.PI / Math.max(4, outerOrbitList.length));
-		} else {
-			placeRing(outerOrbitList, outerR, 0);
-		}
+		innerOrbitList.forEach((a, i) => targetPos.set(a.agent_id.toLowerCase(), innerPoints[i]));
+		outerOrbitList.forEach((a, i) => targetPos.set(a.agent_id.toLowerCase(), outerPoints[i]));
 
 		// 1. Remove pods & tethers that left the visible set
+		let podsRemoved = false;
 		for (const [lowId, entry] of this.pods.entries()) {
 			if (!visibleSet.has(lowId)) {
+				podsRemoved = true;
 				entry.g.remove();
 				this.pods.delete(lowId);
 				const t = this.tethers.get(lowId);
@@ -827,15 +1029,18 @@ export class SpatialCanvasEngine {
 			}
 		}
 
+		if (podsRemoved && this.hoveredId) this._clearHover();
 		// 2. Upsert pods & tethers — smoothly glide any pod whose semantic target moved!
 		const hadPodsBefore = this.pods.size > 0;
 		let needsGlide = false;
+		let podsAdded = false;
 		for (const a of visibleWorkers) {
 			const lowId = a.agent_id.toLowerCase();
 			let entry = this.pods.get(lowId);
 			if (!entry) {
 				entry = this._createPod(a);
 				this.pods.set(lowId, entry);
+				podsAdded = true;
 			}
 
 			const tp = targetPos.get(lowId) || { x: 0, y: 0 };
@@ -850,16 +1055,14 @@ export class SpatialCanvasEngine {
 				entry.targetY = tp.y;
 				this._applyPodPosition(entry);
 				if (hadPodsBefore) needsGlide = true;
-			} else if (Math.hypot(tp.x - entry.targetX, tp.y - entry.targetY) > 1) {
-				entry.fromX = entry.x;
-				entry.fromY = entry.y;
+			} else if (tp.x !== entry.targetX || tp.y !== entry.targetY) {
 				entry.targetX = tp.x;
 				entry.targetY = tp.y;
 				needsGlide = true;
 			}
 
 			const isSel = Boolean(selectedId && selectedId.toLowerCase() === lowId);
-			this._updatePodVisuals(entry, a, isSel, innerOrbitList.length > 0 && !isAttention(a.status));
+			this._updatePodVisuals(entry, a, isSel);
 
 			// Upsert radial tether
 			let tether = this.tethers.get(lowId);
@@ -872,7 +1075,9 @@ export class SpatialCanvasEngine {
 			const isAttn = isAttention(a.status);
 			setAttrIfDiff(tether, "x2", entry.x.toFixed(1));
 			setAttrIfDiff(tether, "y2", entry.y.toFixed(1));
-			setAttrIfDiff(tether, "stroke", isRun ? "rgba(52, 211, 153, 0.26)" : (isAttn ? "rgba(251, 191, 36, 0.34)" : "rgba(255,255,255,0.05)"));
+			const tetherColor = isError(a.status) ? "rgba(248,113,113,0.45)"
+				: isAttn ? "rgba(251,191,36,0.45)" : isRun ? "rgba(52,211,153,0.26)" : "rgba(255,255,255,0.05)";
+			setAttrIfDiff(tether, "stroke", tetherColor);
 			setAttrIfDiff(tether, "stroke-width", isRun || isAttn ? 1.4 : 1);
 			setAttrIfDiff(tether, "stroke-dasharray", isRun || isAttn ? null : "3 6");
 		}
@@ -906,10 +1111,7 @@ export class SpatialCanvasEngine {
 		}
 
 		const activeKeys = new Set();
-		// Animate glowing packets ONLY during explicit Time-Travel Replay or genuinely fresh (<20s) live traffic!
-		const stepAgeMs = activeStep && activeStep.ts ? Math.max(0, Date.now() - (Date.parse(activeStep.ts) || 0)) : Infinity;
-		const shouldAnimateStep = Boolean(activeStep && (replayMode || (activeList.length > 0 && stepAgeMs < 20_000)));
-		if (shouldAnimateStep) {
+		if (shouldHighlightStep) {
 			const from = String(activeStep.sender || "coordinator").toLowerCase();
 			for (const m of activeStep.mentions || []) {
 				const ml = String(m).toLowerCase();
@@ -938,9 +1140,10 @@ export class SpatialCanvasEngine {
 		for (const [k, e] of edgeCounts.entries()) {
 			const pA = this._getNodePoint(e.from);
 			const pB = this._getNodePoint(e.to);
-			if (!pA || !pB) continue;
+			if (!pA || !pB || e.from === e.to) continue;
 			const isHi = activeKeys.has(k);
 			const dStr = computeBezierArc(pA, pB, e.from, e.to);
+			const animate = isHi && shouldAnimateStep;
 
 			let arc = this.commArcs.get(k);
 			if (!arc) {
@@ -955,36 +1158,55 @@ export class SpatialCanvasEngine {
 			setAttrIfDiff(arc.path, "stroke-dasharray", e.viaAll ? "4 4" : null);
 			setAttrIfDiff(arc.path, "marker-end", isHi ? "url(#orbit-arrow-blue)" : "url(#orbit-arrow-dim)");
 
-			if (isHi && !arc.packet) {
-				const pulse = svgEl("circle", { r: 3.5, fill: "#93c5fd" });
-				const anim = svgEl("animateMotion", { dur: "1.6s", repeatCount: "indefinite", path: dStr });
+			if (animate && !arc.packet) {
+				const pulse = svgEl("circle", { r: 3.5, fill: "#93c5fd", "pointer-events": "none", visibility: dStr ? undefined : "hidden" });
+				const anim = svgEl("animateMotion", { dur: "1.6s", repeatCount: "indefinite", path: dStr || "M 0,0 L 0,0" });
 				pulse.appendChild(anim);
 				this.commLayer.appendChild(pulse);
 				arc.packet = pulse;
 				arc.anim = anim;
-			} else if (isHi && arc.anim) {
-				setAttrIfDiff(arc.anim, "path", dStr);
-			} else if (!isHi && arc.packet) {
+			} else if (animate && arc.anim) {
+				setAttrIfDiff(arc.packet, "visibility", dStr ? null : "hidden");
+				if (dStr) setAttrIfDiff(arc.anim, "path", dStr);
+			} else if (arc.packet) {
 				arc.packet.remove();
 				arc.packet = null;
 				arc.anim = null;
 			}
 		}
 
-		// Trigger smooth 420ms cubic-out glide if any worker changed state ring or joined!
+		this._applyHoverHighlight();
 		if (needsGlide) this._startGlideAnimation();
+		else if (prefersReducedMotion && this.animRaf) this._snapPodsToTargets();
 
-		// Fit on initial mount (including 0-pod idle Coordinator) and once when transitioning 0 -> N pods
-		if (!this.vp.fitted || (this.vp.fittedCount === 0 && this.pods.size > 0)) {
-			this.fitToContent();
+		if (!cam.userMoved && (layoutChanged || viewportChanged || !cam.fitted || cam.fittedCount !== this.pods.size || podsAdded || podsRemoved || needsGlide)) {
+			this._fitCamera();
+		} else if (layoutChanged) {
+			this._applyTransform();
 		}
 	}
 }
 
 // ── 2. PERFETTO-INSPIRED LIVE SWIMLANE & CONCURRENCY TIMELINE ────────────────
 
+const TIMELINE_STATUS = {
+	running: { label: "Running", color: "#4ade80" },
+	idle: { label: "Idle", color: "#60a5fa" },
+	done: { label: "Done", color: "#9494a3" },
+	timeout: { label: "Timeout / stalled", color: "#fbbf24" },
+	error: { label: "Error", color: "#f87171" },
+	other: { label: "Other", color: "#9494a3" },
+};
+const BOARD_EVENT_COLOR = "#a5b4fc";
+
+function timelineStatus(status) {
+	if (isError(status)) return "error";
+	if (isAttention(status)) return "timeout";
+	return status === "running" || status === "idle" || status === "done" ? status : "other";
+}
+
 export function renderTimelineView(mountEl, opts) {
-	const { allRuns, boardEntries, timeRange = "wave", zoom = 1, onSelectAgent, onHoverAgent } = opts;
+	const { allRuns, boardEntries, boardId, timeRange = "wave", zoom = 1, workspaceKeyForAgent = workspaceKey, onSelectAgent, onHoverAgent } = opts;
 
 	// Preserve scroll position cleanly across live updates!
 	const prevTrackWrap = mountEl.querySelector(".tl-track-wrap");
@@ -994,31 +1216,41 @@ export function renderTimelineView(mountEl, opts) {
 	mountEl.textContent = "";
 
 	const now = Date.now();
+	const lastHour = timeRange === "1h" || timeRange === "hour";
 	const rawSpans = [];
 	for (const a of allRuns || []) {
-		const startMs = a.started_at ? Date.parse(a.started_at) : (a.updated_at ? Date.parse(a.updated_at) - (a.elapsed_ms || 30_000) : now - 60_000);
-		const endMs = a.ended_at ? Date.parse(a.ended_at) : (a.status === "running" || a.status === "idle" ? now : startMs + Math.max(2000, a.elapsed_ms || 5000));
-		if (Number.isNaN(startMs) || Number.isNaN(endMs)) continue;
-		rawSpans.push({ agent: a, id: a.agent_id, startMs, endMs: Math.max(startMs + 1000, endMs) });
+		const elapsedMs = a.elapsed_ms == null ? NaN : Number(a.elapsed_ms);
+		const reportedEnd = Date.parse(a.ended_at || "");
+		const lastUpdate = Date.parse(a.updated_at || "");
+		const reportedStart = Date.parse(a.started_at || "");
+		const knownEnd = Number.isFinite(reportedEnd) ? reportedEnd : isActive(a.status) ? now : lastUpdate;
+		const startMs = Number.isFinite(reportedStart) ? reportedStart
+			: (Number.isFinite(knownEnd) ? knownEnd : now) - (Number.isFinite(elapsedMs) ? elapsedMs : 30_000);
+		const endMs = Number.isFinite(reportedEnd) || isActive(a.status) ? knownEnd
+			: Number.isFinite(elapsedMs) ? startMs + elapsedMs
+				: Number.isFinite(lastUpdate) ? lastUpdate : startMs + 5000;
+		if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) continue;
+		const id = a.agent_id;
+		const workspace = workspaceKeyForAgent(a) || workspaceKey(a);
+		rawSpans.push({ agent: a, id, laneKey: `${workspace}::${id.toLowerCase()}`, startMs, endMs });
 	}
 
-	if (rawSpans.length === 0) {
+	const globalMax = rawSpans.reduce((max, s) => Math.max(max, s.endMs), -Infinity);
+	const cutoffMs = lastHour ? now - 3_600_000 : timeRange === "wave" ? globalMax - 20 * 60_000 : -Infinity;
+	const spans = rawSpans.filter((s) => s.endMs >= cutoffMs && (!lastHour || s.startMs <= now));
+	if (spans.length === 0) {
 		const empty = document.createElement("div");
 		empty.className = "empty-lens";
-		empty.textContent = "No worker execution spans yet — spawn a Pi wave to watch live parallel swimlanes.";
+		empty.textContent = lastHour ? "No runs in the last hour — switch to All Runs"
+			: "No worker execution spans yet — spawn a Pi wave to watch live parallel swimlanes.";
 		mountEl.appendChild(empty);
 		return;
 	}
 
-	const globalMax = Math.max(...rawSpans.map((s) => s.endMs));
-	const cutoffMs = timeRange === "wave" ? globalMax - 20 * 60_000 : (timeRange === "1h" ? globalMax - 60 * 60_000 : 0);
-	const spans = cutoffMs > 0 ? rawSpans.filter((s) => s.endMs >= cutoffMs) : rawSpans;
-	const effectiveSpans = spans.length > 0 ? spans : rawSpans;
-
 	const laneMap = new Map();
-	for (const sp of effectiveSpans) {
-		if (!laneMap.has(sp.id)) laneMap.set(sp.id, { id: sp.id, latest: sp.agent, spans: [], maxEnd: 0, totalCost: 0, totalMs: 0 });
-		const ln = laneMap.get(sp.id);
+	for (const sp of spans) {
+		if (!laneMap.has(sp.laneKey)) laneMap.set(sp.laneKey, { id: sp.id, latest: sp.agent, spans: [], maxEnd: -Infinity, totalCost: 0, totalMs: 0 });
+		const ln = laneMap.get(sp.laneKey);
 		ln.spans.push(sp);
 		ln.maxEnd = Math.max(ln.maxEnd, sp.endMs);
 		ln.totalCost += Number(sp.agent.cost_usd) || 0;
@@ -1027,35 +1259,30 @@ export function renderTimelineView(mountEl, opts) {
 	}
 	const lanes = Array.from(laneMap.values())
 		.sort((a, b) => {
-			const aRun = a.latest.status === "running" || a.latest.status === "idle" ? 1 : 0;
-			const bRun = b.latest.status === "running" || b.latest.status === "idle" ? 1 : 0;
+			const aRun = a.latest.status === "running" ? 2 : a.latest.status === "idle" ? 1 : 0;
+			const bRun = b.latest.status === "running" ? 2 : b.latest.status === "idle" ? 1 : 0;
 			if (aRun !== bRun) return bRun - aRun;
 			return b.maxEnd - a.maxEnd;
 		})
 		.slice(0, 20);
 
-	let minTs = Infinity;
-	let maxTs = -Infinity;
-	let hasLive = false;
-	for (const ln of lanes) {
-		for (const sp of ln.spans) {
-			if (sp.startMs < minTs) minTs = sp.startMs;
-			if (sp.endMs > maxTs) maxTs = sp.endMs;
-			if (sp.agent.status === "running" || sp.agent.status === "idle") hasLive = true;
-		}
-	}
-	if (hasLive && now > maxTs) maxTs = now;
-	const padMs = Math.max(5_000, (maxTs - minTs) * 0.04);
-	const winStart = minTs - padMs;
+	const runningNow = new Set(spans.filter((sp) => sp.agent.status === "running" && !sp.agent.ended_at).map((sp) => sp.laneKey)).size;
+	const minTs = spans.reduce((min, sp) => Math.min(min, sp.startMs), Infinity);
+	const maxTs = spans.reduce((max, sp) => Math.max(max, sp.endMs), runningNow ? now : -Infinity);
+	const rangeStart = lastHour ? cutoffMs : -Infinity;
+	const padMs = Math.max(5_000, (maxTs - Math.max(minTs, rangeStart)) * 0.04);
+	const winStart = Math.max(rangeStart, minTs - padMs);
 	const winEnd = maxTs + padMs;
-	const winSpan = Math.max(10_000, winEnd - winStart);
+	const winSpan = winEnd - winStart;
 
 	const wrap = document.createElement("div");
 	wrap.className = "tl-shell";
 	mountEl.appendChild(wrap);
 
-	const GUTTER = 198;
-	const baseW = Math.max(520, Math.round((mountEl.getBoundingClientRect().width || 920) - GUTTER - 6));
+	const mountWidth = mountEl.clientWidth || mountEl.getBoundingClientRect().width;
+	const compact = mountWidth < 520;
+	const GUTTER = compact ? 118 : 198;
+	const baseW = Math.max(520, Math.floor(Math.min(1180, mountWidth) - GUTTER - 6));
 	const CHART_W = Math.round(baseW * Math.max(1, zoom));
 	const toX = (ms) => ((ms - winStart) / winSpan) * CHART_W;
 
@@ -1063,28 +1290,47 @@ export function renderTimelineView(mountEl, opts) {
 	topStrip.className = "tl-top-strip";
 	const topMeta = document.createElement("div");
 	topMeta.className = "tl-gutter tl-top-meta";
+	topMeta.style.width = `${GUTTER}px`;
+	if (compact) topMeta.style.paddingInline = "8px";
+
+	const statusCounts = { running: 0, idle: 0, done: 0, timeout: 0, error: 0, other: 0 };
+	const changes = new Map();
+	for (const sp of spans) {
+		statusCounts[timelineStatus(sp.agent.status)]++;
+		const start = Math.max(winStart, sp.startMs);
+		const end = Math.min(lastHour ? now : winEnd, sp.endMs);
+		if (start >= end) continue;
+		changes.set(start, (changes.get(start) || 0) + 1);
+		changes.set(end, (changes.get(end) || 0) - 1);
+	}
+	// Sweep exact half-open execution intervals regardless of their terminal status, including offscreen lanes.
+	const conc = [{ t: winStart, c: 0 }];
+	let peakConc = 0;
+	let parallel = 0;
+	for (const [t, delta] of [...changes].sort(([a], [b]) => a - b)) {
+		if (!delta) continue;
+		conc.push({ t, c: parallel });
+		parallel += delta;
+		peakConc = Math.max(peakConc, parallel);
+		conc.push({ t, c: parallel });
+	}
+	conc.push({ t: winEnd, c: parallel });
 
 	const buckets = 96;
-	const conc = [];
 	const cumCost = [];
-	let peakConc = 1;
-	let maxCost = 0.001;
+	let maxCost = 0;
 	for (let i = 0; i <= buckets; i++) {
 		const t = winStart + (winSpan * i) / buckets;
-		let c = 0;
 		let costSoFar = 0;
-		for (const sp of effectiveSpans) {
-			if (sp.startMs <= t && sp.endMs >= t) c += 1;
+		for (const sp of spans) {
 			if (sp.endMs <= t) costSoFar += Number(sp.agent.cost_usd) || 0;
 			else if (sp.startMs < t) {
 				const frac = (t - sp.startMs) / Math.max(1, sp.endMs - sp.startMs);
 				costSoFar += (Number(sp.agent.cost_usd) || 0) * frac;
 			}
 		}
-		conc.push({ t, c });
 		cumCost.push({ t, cost: costSoFar });
-		if (c > peakConc) peakConc = c;
-		if (costSoFar > maxCost) maxCost = costSoFar;
+		maxCost = Math.max(maxCost, costSoFar);
 	}
 
 	const mTitle = document.createElement("div");
@@ -1092,8 +1338,22 @@ export function renderTimelineView(mountEl, opts) {
 	mTitle.textContent = "Concurrency & Burn";
 	const mSub = document.createElement("div");
 	mSub.className = "tl-strip-sub";
-	mSub.textContent = `Peak ${peakConc} parallel · ${fmtCost(maxCost)} · ${fmtDur(winEnd - winStart)}`;
-	topMeta.append(mTitle, mSub);
+	mSub.textContent = `Peak parallel: ${peakConc} · ${fmtCost(maxCost)} · ${fmtDur(winSpan)}`;
+	const runStats = document.createElement("div");
+	runStats.className = "tl-status-counts";
+	const liveStat = document.createElement("span");
+	liveStat.textContent = `Running now: ${runningNow}`;
+	liveStat.style.color = TIMELINE_STATUS.running.color;
+	runStats.appendChild(liveStat);
+	for (const [state, { label, color }] of Object.entries(TIMELINE_STATUS)) {
+		const count = statusCounts[state];
+		if (!count || state === "running") continue;
+		const stat = document.createElement("span");
+		stat.textContent = `${count} ${label.toLowerCase()}`;
+		stat.style.color = color;
+		runStats.append(" · ", stat);
+	}
+	topMeta.append(mTitle, mSub, runStats);
 	topStrip.appendChild(topMeta);
 
 	const sparkScroll = document.createElement("div");
@@ -1103,17 +1363,17 @@ export function renderTimelineView(mountEl, opts) {
 	const sDefs = svgEl("defs");
 	const areaGrad = svgEl("linearGradient", { id: "conc-grad", x1: "0", y1: "0", x2: "0", y2: "1" });
 	areaGrad.append(
-		svgEl("stop", { offset: "0%", "stop-color": "#34d399", "stop-opacity": "0.34" }),
-		svgEl("stop", { offset: "100%", "stop-color": "#34d399", "stop-opacity": "0.02" }),
+		svgEl("stop", { offset: "0%", "stop-color": TIMELINE_STATUS.running.color, "stop-opacity": "0.34" }),
+		svgEl("stop", { offset: "100%", "stop-color": TIMELINE_STATUS.running.color, "stop-opacity": "0.02" }),
 	);
 	sDefs.appendChild(areaGrad);
 	sparkSvg.appendChild(sDefs);
 
-	const cPts = conc.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 14 - (p.c / peakConc) * (sparkH - 24)).toFixed(1)}`);
+	const cPts = conc.map((p) => `${toX(p.t).toFixed(1)},${(sparkH - 14 - (p.c / (peakConc || 1)) * (sparkH - 24)).toFixed(1)}`);
 	sparkSvg.appendChild(svgEl("path", { d: `M 0,${sparkH - 14} L ${cPts.join(" L ")} L ${CHART_W},${sparkH - 14} Z`, fill: "url(#conc-grad)" }));
-	sparkSvg.appendChild(svgEl("path", { d: `M ${cPts.join(" L ")}`, fill: "none", stroke: "#34d399", "stroke-width": 1.6 }));
+	sparkSvg.appendChild(svgEl("path", { d: `M ${cPts.join(" L ")}`, fill: "none", stroke: TIMELINE_STATUS.running.color, "stroke-width": 1.6 }));
 
-	const costPts = cumCost.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 14 - (p.cost / maxCost) * (sparkH - 24)).toFixed(1)}`);
+	const costPts = cumCost.map((p, idx) => `${((idx / buckets) * CHART_W).toFixed(1)},${(sparkH - 14 - (p.cost / (maxCost || 1)) * (sparkH - 24)).toFixed(1)}`);
 	sparkSvg.appendChild(svgEl("path", { d: `M ${costPts.join(" L ")}`, fill: "none", stroke: "#fbbf24", "stroke-width": 1.3, "stroke-dasharray": "3 3", opacity: "0.85" }));
 
 	const visiblePosts = (boardEntries || []).filter((e) => {
@@ -1122,21 +1382,21 @@ export function renderTimelineView(mountEl, opts) {
 	});
 	for (const post of visiblePosts) {
 		const px = toX(Date.parse(post.ts));
-		sparkSvg.appendChild(svgEl("rect", { x: (px - 3).toFixed(1), y: 4, width: 6, height: 6, transform: `rotate(45 ${px.toFixed(1)} 7)`, fill: "#60a5fa", opacity: "0.9" }));
+		sparkSvg.appendChild(svgEl("rect", { x: (px - 3).toFixed(1), y: 4, width: 6, height: 6, transform: `rotate(45 ${px.toFixed(1)} 7)`, fill: BOARD_EVENT_COLOR, opacity: "0.9" }));
 	}
 
 	const tickCount = Math.min(12, Math.max(5, Math.round(CHART_W / 140)));
 	for (let i = 0; i <= tickCount; i++) {
 		const tx = (CHART_W * i) / tickCount;
 		const tVal = winStart + (winSpan * i) / tickCount;
-		const lbl = svgEl("text", { x: Math.min(CHART_W - 26, Math.max(24, tx)), y: sparkH - 2, "text-anchor": "middle", fill: "#686873", "font-size": 9.5, "font-family": "var(--mono)" });
+		const lbl = svgEl("text", { x: Math.min(CHART_W - 26, Math.max(24, tx)), y: sparkH - 2, "text-anchor": "middle", fill: "#9494a3", "font-size": 9.5, "font-family": "var(--mono)" });
 		lbl.textContent = shortClock(tVal);
 		sparkSvg.appendChild(lbl);
 	}
 
-	if (hasLive) {
+	if (runningNow) {
 		const nx = toX(now);
-		sparkSvg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: 0, x2: nx.toFixed(1), y2: sparkH - 14, stroke: "#34d399", "stroke-width": 1.2, "stroke-dasharray": "2 2" }));
+		sparkSvg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: 0, x2: nx.toFixed(1), y2: sparkH - 14, stroke: TIMELINE_STATUS.running.color, "stroke-width": 1.2, "stroke-dasharray": "2 2" }));
 	}
 
 	const sparkCursor = svgEl("line", { x1: -10, y1: 0, x2: -10, y2: sparkH, stroke: "rgba(96,165,250,0.75)", "stroke-width": 1, class: "tl-cursor" });
@@ -1154,14 +1414,25 @@ export function renderTimelineView(mountEl, opts) {
 
 	const gutterCol = document.createElement("div");
 	gutterCol.className = "tl-gutter-col";
-	const laneIndexById = new Map();
+	gutterCol.style.width = `${GUTTER}px`;
+	const boardLaneIndexById = new Map();
+	const boardKey = String(boardId || "").toLowerCase();
 	lanes.forEach((ln, idx) => {
-		laneIndexById.set(ln.id.toLowerCase(), idx);
+		// Board entries only identify workers by name. Don't draw ambiguous cross-repo links.
+		if (!boardKey || ln.spans.some((sp) => sp.agent.board_id?.toLowerCase() === boardKey)) {
+			const id = ln.id.toLowerCase();
+			boardLaneIndexById.set(id, boardLaneIndexById.has(id) ? undefined : idx);
+		}
 		const row = document.createElement("button");
 		row.type = "button";
 		row.className = "tl-lane-label";
+		row.title = ln.latest.cwd ? `${ln.id} · ${ln.latest.cwd}` : ln.id;
 		row.style.height = `${ROW_H}px`;
-		row.appendChild(createAvatarSvg(ln.id, 22));
+		if (compact) {
+			row.style.paddingInline = "8px";
+			row.style.gap = "5px";
+		}
+		row.appendChild(createAvatarSvg(ln.id, compact ? 18 : 22));
 		const info = document.createElement("div");
 		info.className = "tl-lane-info";
 		const nm = document.createElement("div");
@@ -1172,7 +1443,7 @@ export function renderTimelineView(mountEl, opts) {
 		meta.textContent = `${fmtDur(ln.totalMs)} · ${fmtCost(ln.totalCost)}`;
 		info.append(nm, meta);
 		row.appendChild(info);
-		row.addEventListener("click", () => onSelectAgent?.(ln.id));
+		row.addEventListener("click", () => onSelectAgent?.(ln.latest.agent_id, ln.latest.run_id));
 		gutterCol.appendChild(row);
 	});
 	body.appendChild(gutterCol);
@@ -1182,8 +1453,8 @@ export function renderTimelineView(mountEl, opts) {
 	const trackSvg = svgEl("svg", { width: CHART_W, height: lanesH, class: "tl-track-svg" });
 	const tDefs = svgEl("defs");
 	const stripe = svgEl("pattern", { id: "run-stripes", width: 10, height: 10, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" });
-	stripe.appendChild(svgEl("rect", { width: 10, height: 10, fill: "rgba(52,211,153,0.20)" }));
-	stripe.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 10, stroke: "rgba(52,211,153,0.40)", "stroke-width": 4 }));
+	stripe.appendChild(svgEl("rect", { width: 10, height: 10, fill: TIMELINE_STATUS.running.color, "fill-opacity": 0.20 }));
+	stripe.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 10, stroke: TIMELINE_STATUS.running.color, "stroke-opacity": 0.40, "stroke-width": 4 }));
 	tDefs.appendChild(stripe);
 	trackSvg.appendChild(tDefs);
 
@@ -1202,12 +1473,12 @@ export function renderTimelineView(mountEl, opts) {
 			const by = y + 9;
 			const bh = ROW_H - 18;
 			const a = sp.agent;
-			const pal = getAgentPalette(a.agent_id);
-			const isRun = a.status === "running";
-			const stCol = statusStroke(a.status);
+			const status = timelineStatus(a.status);
+			const isRun = status === "running";
+			const stCol = TIMELINE_STATUS[status].color;
 
 			const bg = svgEl("g", { class: "tl-bar-hit" });
-			bg.appendChild(svgEl("rect", { x: x1.toFixed(1), y: by, width: bw.toFixed(1), height: bh, rx: 6, fill: isRun ? "url(#run-stripes)" : pal.bg, stroke: stCol, "stroke-width": isRun ? 1.5 : 1.1 }));
+			bg.appendChild(svgEl("rect", { x: x1.toFixed(1), y: by, width: bw.toFixed(1), height: bh, rx: 6, fill: isRun ? "url(#run-stripes)" : `${stCol}33`, stroke: stCol, "stroke-width": isRun ? 1.5 : 1.1 }));
 
 			const turns = Math.min(28, a.turns || 0);
 			if (turns > 1 && bw > 40) {
@@ -1225,7 +1496,7 @@ export function renderTimelineView(mountEl, opts) {
 				bg.appendChild(lbl);
 			}
 
-			bg.addEventListener("click", () => onSelectAgent?.(a.agent_id));
+			bg.addEventListener("click", () => onSelectAgent?.(a.agent_id, a.run_id));
 			bg.addEventListener("pointerenter", (ev) => onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY }));
 			bg.addEventListener("pointermove", (ev) => onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY }));
 			bg.addEventListener("pointerleave", () => onHoverAgent?.(null, null));
@@ -1235,21 +1506,21 @@ export function renderTimelineView(mountEl, opts) {
 
 	for (const post of visiblePosts) {
 		const px = toX(Date.parse(post.ts));
-		const fromIdx = laneIndexById.get(String(post.sender || "").toLowerCase());
+		const fromIdx = boardLaneIndexById.get(String(post.sender || "").toLowerCase());
 		for (const m of post.mentions || []) {
-			const toIdx = laneIndexById.get(String(m).toLowerCase());
+			const toIdx = boardLaneIndexById.get(String(m).toLowerCase());
 			if (toIdx === undefined) continue;
 			const y1 = fromIdx !== undefined ? fromIdx * ROW_H + ROW_H / 2 : 4;
 			const y2 = toIdx * ROW_H + ROW_H / 2;
 			const bend = Math.min(28, Math.abs(y2 - y1) * 0.25 + 8);
-			trackSvg.appendChild(svgEl("path", { d: `M ${px.toFixed(1)},${y1.toFixed(1)} Q ${(px + bend).toFixed(1)},${((y1 + y2) / 2).toFixed(1)} ${px.toFixed(1)},${y2.toFixed(1)}`, fill: "none", stroke: "rgba(96, 165, 250, 0.55)", "stroke-width": 1.4 }));
-			trackSvg.appendChild(svgEl("circle", { cx: px.toFixed(1), cy: y2.toFixed(1), r: 3, fill: "#60a5fa" }));
+			trackSvg.appendChild(svgEl("path", { d: `M ${px.toFixed(1)},${y1.toFixed(1)} Q ${(px + bend).toFixed(1)},${((y1 + y2) / 2).toFixed(1)} ${px.toFixed(1)},${y2.toFixed(1)}`, fill: "none", stroke: BOARD_EVENT_COLOR, "stroke-opacity": 0.55, "stroke-width": 1.4, "pointer-events": "none" }));
+			trackSvg.appendChild(svgEl("circle", { cx: px.toFixed(1), cy: y2.toFixed(1), r: 3, fill: BOARD_EVENT_COLOR, "pointer-events": "none" }));
 		}
 	}
 
-	if (hasLive) {
+	if (runningNow) {
 		const nx = toX(now);
-		trackSvg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: 0, x2: nx.toFixed(1), y2: lanesH, stroke: "#34d399", "stroke-width": 1.3, "stroke-dasharray": "3 3" }));
+		trackSvg.appendChild(svgEl("line", { x1: nx.toFixed(1), y1: 0, x2: nx.toFixed(1), y2: lanesH, stroke: TIMELINE_STATUS.running.color, "stroke-width": 1.3, "stroke-dasharray": "3 3", "pointer-events": "none" }));
 	}
 
 	const playhead = svgEl("line", { x1: -10, y1: 0, x2: -10, y2: lanesH, stroke: "rgba(96,165,250,0.75)", "stroke-width": 1, class: "tl-cursor" });
@@ -1265,24 +1536,37 @@ export function renderTimelineView(mountEl, opts) {
 	sparkScroll.scrollLeft = savedScrollLeft;
 	mountEl.scrollTop = savedScrollTop;
 
-	trackWrap.addEventListener("scroll", () => {
-		sparkScroll.scrollLeft = trackWrap.scrollLeft;
-	});
-
-	const updatePlayhead = (ev) => {
+	let playheadClientX = null;
+	const renderPlayhead = () => {
+		if (playheadClientX === null) return;
 		const r = trackSvg.getBoundingClientRect();
-		const x = Math.max(0, Math.min(CHART_W, ev.clientX - r.left));
+		const x = Math.max(0, Math.min(CHART_W, playheadClientX - r.left));
 		playhead.setAttribute("x1", x.toFixed(1));
 		playhead.setAttribute("x2", x.toFixed(1));
 		sparkCursor.setAttribute("x1", x.toFixed(1));
 		sparkCursor.setAttribute("x2", x.toFixed(1));
 		const tMs = winStart + (x / CHART_W) * winSpan;
-		const activeAtT = effectiveSpans.filter((sp) => sp.startMs <= tMs && sp.endMs >= tMs).length;
-		scrubPill.textContent = `${fmtClock(tMs)} · ${activeAtT} running`;
-		scrubPill.style.left = `${Math.min(CHART_W - 146, Math.max(6, x + 8))}px`;
+		const activeAtT = spans.filter((sp) => sp.startMs <= tMs && tMs < sp.endMs && (!lastHour || tMs < now)).length;
+		scrubPill.textContent = `${fmtClock(tMs)} · ${activeAtT} parallel`;
+		const edge = 6;
+		scrubPill.style.maxWidth = `${Math.max(0, trackWrap.clientWidth - edge * 2)}px`;
+		scrubPill.style.overflow = "hidden";
+		scrubPill.style.textOverflow = "ellipsis";
 		scrubPill.classList.remove("hidden");
+		const minLeft = trackWrap.scrollLeft + edge;
+		const maxLeft = trackWrap.scrollLeft + trackWrap.clientWidth - scrubPill.offsetWidth - edge;
+		scrubPill.style.left = `${Math.max(minLeft, Math.min(maxLeft, x + 8))}px`;
+	};
+	trackWrap.addEventListener("scroll", () => {
+		sparkScroll.scrollLeft = trackWrap.scrollLeft;
+		renderPlayhead();
+	});
+	const updatePlayhead = (ev) => {
+		playheadClientX = ev.clientX;
+		renderPlayhead();
 	};
 	const hidePlayhead = () => {
+		playheadClientX = null;
 		playhead.setAttribute("x1", "-10");
 		playhead.setAttribute("x2", "-10");
 		sparkCursor.setAttribute("x1", "-10");
@@ -1302,13 +1586,107 @@ function prettyDirBreadcrumb(dir) {
 	return cleaned.split("/").join(" / ");
 }
 
-export function renderTerritoryView(mountEl, opts) {
-	const { agents, mode, metric, onSelectAgent, onOpenFile, onHoverAgent } = opts;
-	mountEl.textContent = "";
+function territoryStatusDot(agent, size = 7) {
+	const dot = document.createElement("span");
+	dot.className = "terr-status-dot";
+	dot.style.background = agent.status === "done" ? "#71717a" : statusStroke(agent.status);
+	if (size !== 7) {
+		dot.style.width = `${size}px`;
+		dot.style.height = `${size}px`;
+	}
+	dot.title = (agent.status || "Unknown status").replace(/_/g, " ");
+	dot.setAttribute("role", "img");
+	dot.setAttribute("aria-label", dot.title);
+	return dot;
+}
 
-	const rect = mountEl.getBoundingClientRect();
-	const W = Math.max(580, Math.round(rect.width || 920));
-	const H = Math.max(320, Math.round((rect.height || 500) - 56));
+function territoryTileStatus(block, agent, w, h) {
+	block.classList.toggle("is-running", agent.status === "running");
+	const sz = Math.max(1, Math.min(7, w - 2, h - 2));
+	const dot = territoryStatusDot(agent, sz);
+	const inset = Math.max(0, Math.min(8, (Math.min(w, h) - sz) / 2));
+	dot.style.top = dot.style.right = `${inset}px`;
+	block.style.paddingRight = `${inset + sz + 4}px`;
+	block.appendChild(dot);
+}
+
+function territoryMetrics(agent, metric) {
+	let value;
+	let valLabel;
+	let floor;
+	if (metric === "cost") {
+		value = Math.max(0, Number(agent.cost_usd) || 0);
+		valLabel = fmtCost(value);
+		floor = 0.005;
+	} else if (metric === "duration") {
+		value = Math.max(0, Number(agent.elapsed_ms) || 0);
+		valLabel = fmtDur(value);
+		floor = 1000;
+	} else {
+		value = Math.max(0, (Number(agent.turns) || 0) + (Number(agent.tool_calls) || 0) * 0.5);
+		valLabel = `${agent.turns || 0}t · ${agent.tool_calls || 0} tools`;
+		floor = 1;
+	}
+	return { agent, weight: Math.max(floor, value), value, valLabel };
+}
+
+function renderTerritoryList(container, items, { onSelectAgent, onOpenFile, onHoverAgent }) {
+	const ranked = [...items].sort((a, b) => b.value - a.value);
+	const max = ranked[0]?.value || 1;
+	const list = document.createElement("ol");
+	list.className = "terr-list";
+	for (const item of ranked) {
+		const { agent, path, base, valLabel, value } = item;
+		const row = document.createElement("li");
+		row.className = "terr-list-row";
+		const main = document.createElement("button");
+		main.type = "button";
+		main.className = "terr-list-main";
+		main.title = path ? `${path} · ${agent.agent_id}` : agent.agent_id;
+		const meta = document.createElement("span");
+		meta.className = "terr-list-meta";
+		const label = document.createElement("span");
+		label.className = "terr-list-label";
+		label.textContent = base || agent.agent_id;
+		const val = document.createElement("span");
+		val.className = "terr-list-value";
+		val.textContent = valLabel;
+		meta.append(createAvatarSvg(agent.agent_id, 17, { bare: true }), territoryStatusDot(agent), label, val);
+		const track = document.createElement("span");
+		track.className = "terr-list-track";
+		track.setAttribute("aria-hidden", "true");
+		const bar = document.createElement("span");
+		bar.className = "terr-list-bar";
+		bar.style.width = `${100 * value / max}%`;
+		track.appendChild(bar);
+		main.append(meta, track);
+		main.addEventListener("click", () => onSelectAgent?.(agent.agent_id, path ? "diff" : undefined, agent.run_id));
+		row.appendChild(main);
+		if (path) {
+			const open = document.createElement("button");
+			open.type = "button";
+			open.className = "terr-mini-btn terr-list-open";
+			open.textContent = "Open file";
+			open.setAttribute("aria-label", `Open ${path}`);
+			open.addEventListener("click", () => onOpenFile?.(path, agent.cwd));
+			row.appendChild(open);
+		}
+		const hoverAgent = path ? { ...agent, _focusFile: path } : agent;
+		row.addEventListener("pointerenter", (ev) => onHoverAgent?.(hoverAgent, { x: ev.clientX, y: ev.clientY }));
+		row.addEventListener("pointermove", (ev) => onHoverAgent?.(hoverAgent, { x: ev.clientX, y: ev.clientY }));
+		row.addEventListener("pointerleave", () => onHoverAgent?.(null, null));
+		list.appendChild(row);
+	}
+	container.appendChild(list);
+}
+
+export function renderTerritoryView(mountEl, opts) {
+	const { agents, mode, metric, workspaceKeyForAgent = workspaceKey, onSelectAgent, onOpenFile, onHoverAgent } = opts;
+	const W = Math.max(260, mountEl.clientWidth - 4);
+	const H = Math.max(320, mountEl.clientHeight - 56);
+	const compact = W < 420;
+	const savedScrollTop = mountEl.scrollTop;
+	mountEl.textContent = "";
 
 	const byPath = new Map();
 	const scouts = [];
@@ -1324,15 +1702,19 @@ export function renderTerritoryView(mountEl, opts) {
 		if (paths.length === 0) {
 			scouts.push(a);
 		} else {
+			const workspace = workspaceKeyForAgent(a) || workspaceKey(a);
 			for (const p of paths) {
 				const clean = String(p).replace(/\\/g, "/");
-				const key = clean.toLowerCase();
+				const key = `${workspace}::${clean.toLowerCase()}`;
 				if (byPath.has(key)) continue;
 				const parts = clean.split("/");
 				const dir = parts.length > 1 ? parts.slice(0, Math.min(3, parts.length - 1)).join("/") : "root";
 				const base = parts[parts.length - 1] || clean;
 				byPath.set(key, {
 					path: clean,
+					workspace,
+					workspaceLabel: workspace.split("/").filter(Boolean).pop() || a.board_id || "workspace",
+					dirKey: `${workspace}::${dir}`,
 					dir: prettyDirBreadcrumb(dir),
 					base,
 					agent: a,
@@ -1343,22 +1725,54 @@ export function renderTerritoryView(mountEl, opts) {
 	}
 
 	const fileOwned = Array.from(byPath.values());
-	const effectiveMode = mode === "files" && fileOwned.length === 0 ? "spend" : mode;
-	const container = document.createElement("div");
-	container.className = "terr-canvas";
-	container.style.width = `${W}px`;
-	container.style.height = `${H}px`;
-	mountEl.appendChild(container);
-
-	if (effectiveMode === "files") {
+	const multiWorkspace = new Set(fileOwned.map((f) => f.workspace)).size > 1;
+	const needsSpendFallback = mode === "files" && fileOwned.length === 0;
+	const effectiveMode = needsSpendFallback ? "spend" : mode;
+	const agentItems = effectiveMode === "files" ? [] : sortedAgents.map((a) => territoryMetrics(a, needsSpendFallback ? "cost" : metric));
+	let dirRects = [];
+	if (!compact && effectiveMode === "files") {
 		const dirMap = new Map();
 		for (const f of fileOwned) {
-			if (!dirMap.has(f.dir)) dirMap.set(f.dir, { dir: f.dir, files: [], weight: 0 });
-			const g = dirMap.get(f.dir);
+			if (!dirMap.has(f.dirKey)) {
+				const title = multiWorkspace ? `${f.workspaceLabel} · ${f.dir}` : f.dir;
+				dirMap.set(f.dirKey, { dir: title, files: [], weight: 0 });
+			}
+			const g = dirMap.get(f.dirKey);
 			g.files.push(f);
 			g.weight += f.weight;
 		}
-		const dirRects = computeSquarifiedTreemap(Array.from(dirMap.values()), 0, 0, W, H);
+		const dirGroups = Array.from(dirMap.values());
+		const totalWeight = dirGroups.reduce((s, g) => s + g.weight, 0);
+		// Ensure secondary workspaces/dirs never collapse into unreadable 1-letter slivers.
+		const minShare = dirGroups.length > 1 && dirGroups.length <= 5 ? totalWeight * 0.14 : 0;
+		const weightedGroups = dirGroups.map((g) => ({ ...g, weight: Math.max(g.weight, minShare) }));
+		dirRects = computeSquarifiedTreemap(weightedGroups, 0, 0, W, H)
+			.map((rect) => ({ ...rect, innerW: Math.max(0, rect.w - 14), innerH: Math.max(0, rect.h - 30) }));
+	}
+	const useList = compact || dirRects.some(({ innerW, innerH }) => innerW < 64 || innerH < 36);
+	if (needsSpendFallback) {
+		const notice = document.createElement("div");
+		notice.className = "terr-notice";
+		notice.textContent = "No file write scopes in current view — showing spend by agent";
+		mountEl.appendChild(notice);
+	}
+	const container = document.createElement("div");
+	container.className = "terr-canvas";
+	container.style.width = `${W}px`;
+	if (!useList) container.style.height = `${H}px`;
+	mountEl.appendChild(container);
+
+	if (effectiveMode !== "files" && agentItems.length === 0) {
+		const empty = document.createElement("div");
+		empty.className = "empty-lens";
+		empty.textContent = "No worker activity yet.";
+		container.appendChild(empty);
+	} else if (useList) {
+		const items = effectiveMode === "files"
+			? fileOwned.map((f) => ({ ...f, value: f.weight, valLabel: `${Number(f.weight.toFixed(1))} score` }))
+			: agentItems;
+		renderTerritoryList(container, items, opts);
+	} else if (effectiveMode === "files") {
 		for (const dr of dirRects) {
 			const groupEl = document.createElement("div");
 			groupEl.className = "terr-dir-frame";
@@ -1372,22 +1786,22 @@ export function renderTerritoryView(mountEl, opts) {
 			header.textContent = dr.item.dir;
 			groupEl.appendChild(header);
 
-			const innerW = Math.max(0, dr.w - 14);
-			const innerH = Math.max(0, dr.h - 30);
-			const fileRects = computeSquarifiedTreemap(dr.item.files, 3, 24, innerW, innerH);
+			const fileRects = computeSquarifiedTreemap(dr.item.files, 3, 24, dr.innerW, dr.innerH);
 			for (const fr of fileRects) {
 				const f = fr.item;
 				const a = f.agent;
-				const pal = getAgentPalette(a.agent_id);
-				const isRun = a.status === "running";
 				const block = document.createElement("div");
-				block.className = `terr-block ${isRun ? "is-running" : ""}`;
-				block.style.left = `${fr.x + 3}px`;
-				block.style.top = `${fr.y + 3}px`;
-				block.style.width = `${Math.max(0, fr.w - 6)}px`;
-				block.style.height = `${Math.max(0, fr.h - 6)}px`;
-				block.style.background = pal.bg;
-				block.style.borderColor = isRun ? "#34d399" : `${pal.body}55`;
+				block.className = "terr-block";
+				block.title = `${f.path} · ${a.agent_id} (${a.status || "unknown"})`;
+				const gap = Math.min(3, fr.w / 4, fr.h / 4);
+				const w = fr.w - gap * 2;
+				const h = fr.h - gap * 2;
+				block.style.left = `${fr.x + gap}px`;
+				block.style.top = `${fr.y + gap}px`;
+				block.style.width = `${w}px`;
+				block.style.height = `${h}px`;
+				block.style.background = "var(--surface)";
+				territoryTileStatus(block, a, w, h);
 
 				if (fr.w > 86 && fr.h > 44) {
 					const top = document.createElement("div");
@@ -1397,11 +1811,6 @@ export function renderTerritoryView(mountEl, opts) {
 					owner.className = "terr-owner";
 					owner.textContent = a.agent_id;
 					top.appendChild(owner);
-					if (isRun) {
-						const dot = document.createElement("span");
-						dot.className = "terr-live-dot";
-						top.appendChild(dot);
-					}
 					block.appendChild(top);
 				}
 
@@ -1432,13 +1841,13 @@ export function renderTerritoryView(mountEl, opts) {
 					diffBtn.textContent = "Diff";
 					diffBtn.addEventListener("click", (ev) => {
 						ev.stopPropagation();
-						onSelectAgent?.(a.agent_id, "diff");
+						onSelectAgent?.(a.agent_id, "diff", a.run_id);
 					});
 					actions.append(openBtn, diffBtn);
 					block.appendChild(actions);
 				}
 
-				block.addEventListener("click", () => onSelectAgent?.(a.agent_id, "diff"));
+				block.addEventListener("click", () => onSelectAgent?.(a.agent_id, "diff", a.run_id));
 				block.addEventListener("pointerenter", (ev) => onHoverAgent?.({ ...a, _focusFile: f.path }, { x: ev.clientX, y: ev.clientY }));
 				block.addEventListener("pointermove", (ev) => onHoverAgent?.({ ...a, _focusFile: f.path }, { x: ev.clientX, y: ev.clientY }));
 				block.addEventListener("pointerleave", () => onHoverAgent?.(null, null));
@@ -1447,43 +1856,21 @@ export function renderTerritoryView(mountEl, opts) {
 			container.appendChild(groupEl);
 		}
 	} else {
-		const items = sortedAgents.map((a) => {
-			let weight = 1;
-			let valLabel = "";
-			if (metric === "cost") {
-				weight = Math.max(0.005, Number(a.cost_usd) || 0.005);
-				valLabel = fmtCost(a.cost_usd);
-			} else if (metric === "duration") {
-				weight = Math.max(1000, Number(a.elapsed_ms) || 1000);
-				valLabel = fmtDur(a.elapsed_ms);
-			} else {
-				weight = Math.max(1, (Number(a.turns) || 0) + (Number(a.tool_calls) || 0) * 0.5);
-				valLabel = `${a.turns || 0}t · ${a.tool_calls || 0} tools`;
-			}
-			return { agent: a, weight, valLabel };
-		});
-
-		if (items.length === 0) {
-			const empty = document.createElement("div");
-			empty.className = "empty-lens";
-			empty.textContent = "No worker activity yet.";
-			container.appendChild(empty);
-			return;
-		}
-
-		const rects = computeSquarifiedTreemap(items, 0, 0, W, H);
+		const rects = computeSquarifiedTreemap(agentItems, 0, 0, W, H);
 		for (const r of rects) {
 			const a = r.item.agent;
-			const pal = getAgentPalette(a.agent_id);
-			const isRun = a.status === "running";
 			const block = document.createElement("div");
-			block.className = `terr-block ${isRun ? "is-running" : ""}`;
-			block.style.left = `${r.x + 4}px`;
-			block.style.top = `${r.y + 4}px`;
-			block.style.width = `${Math.max(0, r.w - 8)}px`;
-			block.style.height = `${Math.max(0, r.h - 8)}px`;
-			block.style.background = pal.bg;
-			block.style.borderColor = isRun ? "#34d399" : `${pal.body}55`;
+			block.className = "terr-block";
+			block.title = `${a.agent_id} (${a.status || "unknown"}) · ${r.item.valLabel}`;
+			const gap = Math.min(4, r.w / 4, r.h / 4);
+			const w = r.w - gap * 2;
+			const h = r.h - gap * 2;
+			block.style.left = `${r.x + gap}px`;
+			block.style.top = `${r.y + gap}px`;
+			block.style.width = `${w}px`;
+			block.style.height = `${h}px`;
+			block.style.background = "var(--surface)";
+			territoryTileStatus(block, a, w, h);
 
 			const head = document.createElement("div");
 			head.className = "terr-block-head";
@@ -1492,11 +1879,6 @@ export function renderTerritoryView(mountEl, opts) {
 			nm.className = "terr-owner";
 			nm.textContent = a.agent_id;
 			head.appendChild(nm);
-			if (isRun) {
-				const dot = document.createElement("span");
-				dot.className = "terr-live-dot";
-				head.appendChild(dot);
-			}
 			block.appendChild(head);
 
 			if (r.w > 84 && r.h > 52) {
@@ -1512,7 +1894,7 @@ export function renderTerritoryView(mountEl, opts) {
 				block.appendChild(sub);
 			}
 
-			block.addEventListener("click", () => onSelectAgent?.(a.agent_id));
+			block.addEventListener("click", () => onSelectAgent?.(a.agent_id, undefined, a.run_id));
 			block.addEventListener("pointerenter", (ev) => onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY }));
 			block.addEventListener("pointermove", (ev) => onHoverAgent?.(a, { x: ev.clientX, y: ev.clientY }));
 			block.addEventListener("pointerleave", () => onHoverAgent?.(null, null));
@@ -1530,14 +1912,15 @@ export function renderTerritoryView(mountEl, opts) {
 		for (const s of scouts.slice(0, 12)) {
 			const chip = document.createElement("button");
 			chip.type = "button";
-			chip.className = `terr-scout-chip ${s.status === "running" ? "live" : ""}`;
-			chip.appendChild(createAvatarSvg(s.agent_id, 15, { bare: true }));
+			chip.className = s.status === "running" ? "terr-scout-chip live" : "terr-scout-chip";
+			chip.append(createAvatarSvg(s.agent_id, 15, { bare: true }), territoryStatusDot(s));
 			const t = document.createElement("span");
 			t.textContent = `${s.agent_id} · ${fmtCost(s.cost_usd)}`;
 			chip.appendChild(t);
-			chip.addEventListener("click", () => onSelectAgent?.(s.agent_id));
+			chip.addEventListener("click", () => onSelectAgent?.(s.agent_id, undefined, s.run_id));
 			dock.appendChild(chip);
 		}
 		mountEl.appendChild(dock);
 	}
+	mountEl.scrollTop = savedScrollTop;
 }

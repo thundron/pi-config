@@ -10,6 +10,9 @@ import {
 } from "./render-helpers.js";
 import {
 	SpatialCanvasEngine,
+	activeAttentionThreads,
+	countOlderAttention,
+	isRecentAttention,
 	renderTerritoryView,
 	renderTimelineView,
 } from "./spatial-views.js";
@@ -19,9 +22,14 @@ const app = new App({ name: "Pi Swarm Studio", version: APP_VERSION }, {});
 
 const state = {
 	snapshot: null,
+	snapshotStale: false,
+	snapshotPolling: null,
+	sending: false,
 	lens: "canvas", // "canvas" | "timeline" | "territory" | "board"
 	canvasLayout: "orbit", // "orbit" | "hive" | "mentions"
 	hideInactive: true, // Calm idle default (matches regular /swarm); toggle History to show completed outer ring
+	legendCollapsed: typeof window !== "undefined" && window.innerWidth < 640,
+	legendUserToggled: false,
 	expandAll: true,
 	replayMode: false,
 	selectedWorkspace: "", // "" = All / auto (only switchable when 2+ distinct workspaces exist)
@@ -29,7 +37,6 @@ const state = {
 	// Timeline lens controls
 	timelineRange: "wave",
 	timelineZoom: 1,
-	timelineHovering: false,
 
 	// Territory lens controls
 	territoryMode: "files",
@@ -38,12 +45,17 @@ const state = {
 	// Replay scrubber
 	replayLive: true,
 	replayIndex: 0,
+	replayEntryId: null,
 	replayPlaying: false,
 	replayTimer: null,
 	replaySpeed: 1,
 
 	// Board state
 	selectedBoardId: "",
+	pinnedBoardId: "",
+	boardGen: 0,
+	boardPolling: null,
+	boardRev: 0,
 	boardOffset: 0,
 	boardEntries: [],
 	boardError: "",
@@ -51,14 +63,24 @@ const state = {
 	boardFrom: "",
 	boardTo: "",
 	boardFollow: true,
+	boardNearBottom: true,
+	unreadBoardCount: 0,
+	draftsByBoard: new Map(),
 	boardFiltersOpen: false,
 	tickerExpanded: false,
 
 	// Slide-Over Inspector Drawer state
 	drawerAgentId: "",
 	drawerRunId: "",
+	drawerGen: 0,
+	drawerFetching: null,
+	drawerCloseTimer: null,
+	drawerAbortTimer: null,
+	drawerIsHistorical: false,
 	drawerTab: "timeline",
 	detail: null,
+	detailRev: 0,
+	eventsRev: 0,
 	eventsOffset: 0,
 	eventsList: [],
 	streamTail: "",
@@ -71,12 +93,11 @@ const state = {
 	hudDoneKey: "",
 	tickerKey: "",
 	replayCardKey: "",
-	boardFilterKey: "",
-	boardRenderedCount: 0,
+	boardRenderedKey: "",
+	boardAuthorsKey: "",
 	boardChipsKey: "",
 	drawerHeaderKey: "",
 	drawerBodyKey: "",
-	drawerFooterKey: "",
 	timelineKey: "",
 	territoryKey: "",
 
@@ -112,25 +133,6 @@ function fmtDur(ms) {
 	return rem ? `${m}m ${rem}s` : `${m}m`;
 }
 
-function fmtRelative(iso) {
-	if (!iso) return "";
-	const ms = Date.now() - Date.parse(iso);
-	if (Number.isNaN(ms) || ms < 0) return "just now";
-	const s = Math.floor(ms / 1000);
-	if (s < 45) return "just now";
-	const m = Math.floor(s / 60);
-	if (m < 60) return `${m}m ago`;
-	const h = Math.floor(m / 60);
-	if (h < 24) return `${h}h ago`;
-	return `${Math.floor(h / 24)}d ago`;
-}
-
-function fmtBytes(b) {
-	const n = Number(b) || 0;
-	if (n < 1024) return `${n} B`;
-	return `${(n / 1024).toFixed(1)} KB`;
-}
-
 function fmtClock(iso) {
 	if (!iso) return "";
 	const d = new Date(iso);
@@ -159,8 +161,29 @@ function showToast(msg, isErr = false) {
 // ── CUSTOM OBSIDIAN GLASS POPOVER MENU ───────────────────────────────────────
 
 let activeMenuCleanup = null;
+let menuDocTimer = null;
+let activeMenuAnchor = null;
 
-function closeGlassMenu() {
+function isPopoverOpen(id) {
+	const pop = $(id);
+	return Boolean(pop && !pop.classList.contains("hidden"));
+}
+
+function setHelpOpen(open, restoreFocus = false) {
+	const pop = $("helpPopover");
+	if (!pop) return;
+	if (open) closeGlassMenu();
+	pop.classList.toggle("hidden", !open);
+	const button = $("helpBtn");
+	button?.setAttribute("aria-expanded", String(open));
+	if (restoreFocus) button?.focus();
+}
+
+function closeGlassMenu(restoreFocus = false) {
+	if (restoreFocus) activeMenuAnchor?.focus?.();
+	clearTimeout(menuDocTimer);
+	menuDocTimer = null;
+	activeMenuAnchor = null;
 	if (activeMenuCleanup) {
 		activeMenuCleanup();
 		activeMenuCleanup = null;
@@ -172,15 +195,17 @@ function closeGlassMenu() {
 	}
 }
 
-function openGlassMenu(anchorEl, items, onSelect, opts = {}) {
+function openGlassMenu(anchor, items, onSelect, opts = {}) {
 	const pop = $("glassMenu");
-	if (!pop || !anchorEl) return;
-	const wasSame = !pop.classList.contains("hidden") && pop.dataset.anchorId === (anchorEl.id || "");
+	const anchorEl = anchor?.getBoundingClientRect ? anchor : anchor?.element;
+	const r = anchorEl?.getBoundingClientRect() || anchor?.rect;
+	if (!pop || !r) return;
+	const anchorKey = anchorEl || opts.anchorKey;
+	const wasSame = isPopoverOpen("glassMenu") && activeMenuAnchor === anchorKey;
 	closeGlassMenu();
 	if (wasSame) return;
-
-	pop.dataset.anchorId = anchorEl.id || "";
-	pop.textContent = "";
+	setHelpOpen(false);
+	activeMenuAnchor = anchorKey;
 
 	if (opts.header) {
 		const hdr = document.createElement("div");
@@ -197,9 +222,11 @@ function openGlassMenu(anchorEl, items, onSelect, opts = {}) {
 		const left = document.createElement("div");
 		left.className = "gm-left";
 		if (it.avatarId) left.appendChild(createAvatarSvg(it.avatarId, 16, { bare: true }));
-		else if (it.dot) {
+		if (it.dot) {
 			const dot = document.createElement("span");
 			dot.className = `gm-dot ${it.dot}`;
+			dot.setAttribute("aria-hidden", "true");
+			if (["running", "idle", "done", "timeout", "error"].includes(it.dot)) dot.style.backgroundColor = `var(--status-${it.dot})`;
 			left.appendChild(dot);
 		}
 		const lbl = document.createElement("span");
@@ -235,21 +262,25 @@ function openGlassMenu(anchorEl, items, onSelect, opts = {}) {
 	}
 
 	pop.classList.remove("hidden");
-	const r = anchorEl.getBoundingClientRect();
+	pop.style.maxHeight = `min(320px, ${Math.max(0, (window.innerHeight || 640) - 20)}px)`;
 	const vw = window.innerWidth || 960;
 	const vh = window.innerHeight || 640;
-	const popW = Math.max(185, pop.offsetWidth || 220);
+	const popW = pop.offsetWidth || 220;
 	const popH = pop.offsetHeight || 200;
-	const left = Math.min(vw - popW - 10, Math.max(10, opts.align === "right" ? r.right - popW : r.left));
+	const left = Math.max(10, Math.min(vw - popW - 10, opts.align === "right" ? r.right - popW : r.left));
 	const fitsBelow = r.bottom + 6 + popH <= vh - 12;
 	const top = fitsBelow ? r.bottom + 6 : Math.max(10, r.top - popH - 6);
 	pop.style.left = `${left}px`;
 	pop.style.top = `${top}px`;
+	if (opts.focus) pop.querySelector(".gm-item")?.focus({ preventScroll: true });
 
 	const onDocClick = (ev) => {
-		if (!pop.contains(ev.target) && !anchorEl.contains(ev.target)) closeGlassMenu();
+		if (!pop.contains(ev.target) && !anchorEl?.contains(ev.target)) closeGlassMenu();
 	};
-	setTimeout(() => document.addEventListener("pointerdown", onDocClick), 0);
+	menuDocTimer = setTimeout(() => {
+		menuDocTimer = null;
+		document.addEventListener("pointerdown", onDocClick);
+	}, 0);
 	activeMenuCleanup = () => document.removeEventListener("pointerdown", onDocClick);
 }
 
@@ -297,14 +328,33 @@ function agentRecencyMs(a) {
 	return Number.isFinite(t) ? t : 0;
 }
 
-function normalizeWorkspaceName(cwd) {
-	if (!cwd) return "";
-	const base = String(cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
-	return base.trim();
+function normalizeRepoPath(cwd) {
+	const raw = String(cwd || "").trim().replace(/\\/g, "/");
+	const root = /^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?|\/)/i.exec(raw)?.[0] || "";
+	const parts = [];
+	for (const part of raw.slice(root.length).split("/")) {
+		if (!part || part === ".") continue;
+		if (part !== "..") parts.push(part);
+		else if (parts.length && parts.at(-1) !== "..") parts.pop();
+		else if (!root) parts.push(part);
+	}
+	return parts.length && root && !root.endsWith("/")
+		? `${root}/${parts.join("/")}` : root + parts.join("/");
 }
 
-function getAllRunsUnfiltered() {
-	const snap = state.snapshot;
+function normalizeRepoKey(cwd, worktree) {
+	return normalizeRepoPath(cwd || worktree).toLowerCase();
+}
+
+function repoBasename(cwd) {
+	return cwd.split("/").at(-1) || cwd;
+}
+
+function isActiveAgent(a) {
+	return a?.status === "running" || a?.status === "idle";
+}
+
+function getAllRunsUnfiltered(snap = state.snapshot) {
 	if (!snap) return [];
 	// Merge live_agents + recent_agents + disk_runs so older live MCP servers (whose
 	// recent_agents sliced the oldest 40 Map entries) still surface active & newest runs!
@@ -315,16 +365,14 @@ function getAllRunsUnfiltered() {
 			if (!a) continue;
 			const id = a.agent_id || a.id;
 			if (!id) continue;
-			const key = `${a.run_id || ""}::${id.toLowerCase()}`;
+			const key = JSON.stringify([a.run_id || "", id.toLowerCase(),
+				a.run_id ? "" : normalizeRepoKey(a.repo_cwd || a.cwd, a.worktree),
+				a.run_id ? "" : String(a.board_id || "").toLowerCase()]);
 			const prev = byKey.get(key);
-			if (!prev) {
+			if (!prev || (Boolean(prev.from_disk) !== Boolean(a.from_disk)
+				? !a.from_disk
+				: agentRecencyMs(a) > agentRecencyMs(prev))) {
 				byKey.set(key, { ...a, agent_id: id });
-			} else {
-				const curActive = a.status === "running" || a.status === "idle";
-				const prevActive = prev.status === "running" || prev.status === "idle";
-				if ((curActive && !prevActive) || (!prev.from_disk && a.from_disk ? false : agentRecencyMs(a) > agentRecencyMs(prev))) {
-					byKey.set(key, { ...a, agent_id: id });
-				}
 			}
 		}
 	};
@@ -335,80 +383,137 @@ function getAllRunsUnfiltered() {
 	}
 	const merged = Array.from(byKey.values());
 	merged.sort((a, b) => {
-		const aAct = a.status === "running" || a.status === "idle" ? 1 : 0;
-		const bAct = b.status === "running" || b.status === "idle" ? 1 : 0;
-		if (aAct !== bAct) return bAct - aAct;
-		return agentRecencyMs(b) - agentRecencyMs(a);
+		return Number(isActiveAgent(b)) - Number(isActiveAgent(a)) || agentRecencyMs(b) - agentRecencyMs(a);
 	});
-	const active = merged.filter((a) => a.status === "running" || a.status === "idle");
-	const settled = merged.filter((a) => a.status !== "running" && a.status !== "idle").slice(0, 40);
-	return [...active, ...settled];
+	return merged;
 }
 
-function resolveCanonicalWorkspace(a, baseNames) {
-	const raw = normalizeWorkspaceName(a?.cwd);
-	if (!raw) return "";
-	const low = raw.toLowerCase();
-	// Collapse sibling git worktrees like "Victory-spv-opt" into their base repo "Victory" when present.
-	for (const base of baseNames) {
-		if (low !== base.low && low.startsWith(`${base.low}-`)) return base.label;
-	}
-	return raw;
-}
+let snapshotCache;
 
-function getAvailableWorkspaces() {
-	const runs = getAllRunsUnfiltered();
-	const rawMap = new Map();
+function makeRunProjection(runs) {
+	const byAgentId = new Map();
 	for (const a of runs) {
-		const name = normalizeWorkspaceName(a.cwd);
-		if (!name) continue;
-		const low = name.toLowerCase();
-		if (!rawMap.has(low)) rawMap.set(low, { low, label: name, count: 0, active: 0 });
+		const id = a.agent_id.toLowerCase();
+		const prev = byAgentId.get(id);
+		// Runs are ordered active first, then newest first within each status group.
+		// For controls, a persisted process must never mask the server's actual worker.
+		if (!prev || (prev.from_disk && !a.from_disk)) byAgentId.set(id, a);
 	}
-	const baseNames = Array.from(rawMap.values()).sort((a, b) => a.low.length - b.low.length);
+	return { allRuns: runs, agentsById: byAgentId, agents: Array.from(byAgentId.values()) };
+}
+
+function getSnapshotCache(snap = state.snapshot) {
+	if (snapshotCache?.snapshot === snap) return snapshotCache;
+	const runs = getAllRunsUnfiltered(snap);
+	// Live runs report the launch directory; older disk records may report the
+	// effective checkout. Only alias checkouts whose actual base is known.
+	const checkoutBases = new Map();
+	for (const a of runs) {
+		const checkout = normalizeRepoKey(a.worktree);
+		const base = normalizeRepoPath(a.repo_cwd || a.cwd);
+		const baseKey = normalizeRepoKey(base);
+		if (!checkout || !baseKey || baseKey === checkout || baseKey.startsWith(`${checkout}/`)) continue;
+		if (!checkoutBases.has(checkout)) checkoutBases.set(checkout, base);
+		else if (normalizeRepoKey(checkoutBases.get(checkout)) !== baseKey) checkoutBases.set(checkout, null);
+	}
 	const grouped = new Map();
+	const workspaceKeys = new Map();
 	for (const a of runs) {
-		const label = resolveCanonicalWorkspace(a, baseNames);
-		if (!label) continue;
-		const low = label.toLowerCase();
-		const entry = grouped.get(low) || { id: low, label, count: 0, active: 0 };
-		entry.count += 1;
-		if (a.status === "running" || a.status === "idle") entry.active += 1;
-		grouped.set(low, entry);
+		const checkout = normalizeRepoKey(a.worktree);
+		const cwdKey = normalizeRepoKey(a.cwd);
+		const knownBase = checkout && (!cwdKey || cwdKey === checkout || cwdKey.startsWith(`${checkout}/`))
+			? checkoutBases.get(checkout) : "";
+		const cwd = a.repo_cwd || knownBase || a.cwd;
+		const id = normalizeRepoKey(cwd, a.worktree);
+		workspaceKeys.set(a, id);
+		if (!id) continue;
+		const path = normalizeRepoPath(cwd || a.worktree);
+		if (!grouped.has(id)) grouped.set(id, { id, path, label: repoBasename(path), count: 0, active: 0, runs: [] });
+		const workspace = grouped.get(id);
+		workspace.runs.push(a);
+		workspace.count += 1;
+		if (!a.from_disk && isActiveAgent(a)) workspace.active += 1;
 	}
-	return { list: Array.from(grouped.values()), baseNames };
+	const workspaces = Array.from(grouped.values());
+	const sameNames = new Map();
+	for (const w of workspaces) {
+		const low = w.label.toLowerCase();
+		if (!sameNames.has(low)) sameNames.set(low, []);
+		sameNames.get(low).push(w);
+	}
+	for (const group of sameNames.values()) {
+		if (group.length < 2) continue;
+		for (const w of group) {
+			const parents = w.path.split("/").slice(0, -1);
+			let depth = 1;
+			while (depth < parents.length && group.some((other) => other !== w
+				&& other.path.toLowerCase().split("/").slice(-depth - 1, -1).join("/") === parents.slice(-depth).join("/").toLowerCase())) depth++;
+			w.label += ` (${parents.slice(-depth).join("/") || "/"})`;
+		}
+	}
+	const byWorkspace = new Map(workspaces.map((w) => [w.id, makeRunProjection(w.runs)]));
+	const boardsById = new Map((snap?.boards || []).filter((b) => b.board_id)
+		.map((b) => [b.board_id.toLowerCase(), b.board_id]));
+	snapshotCache = { snapshot: snap, ...makeRunProjection(runs), workspaces, workspaceKeys, byWorkspace, boardsById };
+	return snapshotCache;
+}
+
+const emptyProjection = makeRunProjection([]);
+
+function getScopedProjection() {
+	const cache = getSnapshotCache();
+	return state.selectedWorkspace ? (cache.byWorkspace.get(state.selectedWorkspace) || emptyProjection) : cache;
 }
 
 function getAllRuns() {
-	const runs = getAllRunsUnfiltered();
-	if (!state.selectedWorkspace) return runs;
-	const { baseNames } = getAvailableWorkspaces();
-	return runs.filter((a) => resolveCanonicalWorkspace(a, baseNames).toLowerCase() === state.selectedWorkspace);
+	return getScopedProjection().allRuns;
 }
 
 function getUniqueAgents() {
-	const seen = new Map();
-	for (const a of getAllRuns()) {
-		const id = a.agent_id || a.id;
-		if (!id) continue;
-		const key = id.toLowerCase();
-		const prev = seen.get(key);
-		if (!prev) {
-			seen.set(key, { ...a, agent_id: id });
-		} else {
-			const curLive = a.status === "running" || a.status === "idle";
-			const prevLive = prev.status === "running" || prev.status === "idle";
-			if ((curLive && !prevLive) || (curLive === prevLive && agentRecencyMs(a) > agentRecencyMs(prev))) {
-				seen.set(key, { ...a, agent_id: id });
-			}
-		}
-	}
-	return Array.from(seen.values());
+	return getScopedProjection().agents;
 }
 
 function getAllAgentsById(agentId) {
-	const low = String(agentId || "").toLowerCase();
-	return getUniqueAgents().find((a) => a.agent_id.toLowerCase() === low) || null;
+	return getScopedProjection().agentsById.get(String(agentId || "").toLowerCase()) || null;
+}
+
+function workspaceKeyForAgent(a) {
+	return getSnapshotCache().workspaceKeys.get(a) || normalizeRepoKey(a?.repo_cwd || a?.cwd, a?.worktree);
+}
+
+function resolveActiveBoardId(snap, preferPinned = false) {
+	const { workspaces, byWorkspace, boardsById } = getSnapshotCache(snap);
+	const workspaceId = state.selectedWorkspace || (workspaces.length === 1 ? workspaces[0].id : "");
+	if (!state.selectedWorkspace) {
+		// Aggregate browsing keeps whichever board was visible when leaving a workspace.
+		if (workspaces.length >= 2 && state.selectedBoardId && !preferPinned) return state.selectedBoardId;
+		if (state.pinnedBoardId) return state.pinnedBoardId;
+	}
+	if (workspaceId) {
+		const counts = new Map();
+		for (const a of byWorkspace.get(workspaceId)?.allRuns || []) {
+			if (!a.board_id) continue;
+			const low = a.board_id.toLowerCase();
+			const board = counts.get(low) || { id: boardsById.get(low) || a.board_id, count: 0 };
+			board.count += 1;
+			counts.set(low, board);
+		}
+		let mostCommon;
+		for (const board of counts.values()) {
+			if (!mostCommon || board.count > mostCommon.count) mostCommon = board;
+		}
+		return mostCommon?.id || (snap?.boards || []).find((b) => b.board_id
+			&& normalizeRepoKey(b.repo_cwd || b.cwd, b.worktree) === workspaceId)?.board_id || "";
+	}
+	return boardsById.get(snap?.active_board_id?.toLowerCase()) || boardsById.values().next().value || "";
+}
+
+function needsWorkspaceSelection() {
+	return !state.selectedWorkspace && getSnapshotCache().workspaces.length >= 2;
+}
+
+function canPostToBoard() {
+	return Boolean(state.selectedBoardId) && !needsWorkspaceSelection() && !state.snapshotStale;
 }
 
 function getBoardParticipantSet() {
@@ -426,7 +531,8 @@ function getBoardParticipantSet() {
 
 let lastHoverAgentKey = "";
 
-function showHoverCard(agent, pos) {
+function showHoverCard(agentOrId, pos) {
+	const agent = typeof agentOrId === "string" ? getAllAgentsById(agentOrId) : agentOrId;
 	const card = $("hoverCard");
 	if (!card) return;
 	if (!agent || !pos) {
@@ -435,7 +541,9 @@ function showHoverCard(agent, pos) {
 		return;
 	}
 
-	const key = `${agent.agent_id}|${agent.status}|${agent.last_tool || ""}|${agent.turns}|${agent.tool_calls}|${agent.elapsed_ms}|${agent._focusFile || ""}`;
+	const key = JSON.stringify([agent.agent_id, agent.run_id, agent.status, agent.role, agent.model,
+		agent.task_title, agent.last_tool, agent.turns, agent.tool_calls, agent.elapsed_ms,
+		agent.cost_usd, agent._focusFile, agent.allow_write]);
 	if (key !== lastHoverAgentKey) {
 		lastHoverAgentKey = key;
 		card.textContent = "";
@@ -500,24 +608,55 @@ function showHoverCard(agent, pos) {
 
 	const vw = window.innerWidth || 960;
 	const vh = window.innerHeight || 640;
-	const left = Math.min(vw - 300, Math.max(12, pos.x + 16));
-	const topY = Math.min(vh - 190, Math.max(58, pos.y - 12));
+	card.classList.remove("hidden");
+	card.style.maxWidth = `${Math.max(0, vw - 16)}px`;
+	const cardW = card.offsetWidth;
+	const cardH = card.offsetHeight;
+	const left = Math.max(8, Math.min(vw - cardW - 8, pos.x + 16));
+	const topY = Math.max(8, Math.min(vh - cardH - 8, pos.y - 12));
 	card.style.left = `${left}px`;
 	card.style.top = `${topY}px`;
-	card.classList.remove("hidden");
 }
 
 // ── DELTA-ONLY HEADER HUD ────────────────────────────────────────────────────
 
+function recentAttentionAgents(agents = getUniqueAgents()) {
+	const activeThreads = activeAttentionThreads(agents);
+	const now = Date.now();
+	return agents.filter((a) => isRecentAttention(a, activeThreads, now));
+}
+
 function renderHeaderHud() {
 	const snap = state.snapshot;
+	const agents = getUniqueAgents();
+	const running = agents.filter((a) => !a.from_disk && a.status === "running").length;
+	const idle = agents.filter((a) => !a.from_disk && a.status === "idle").length;
+	const livePill = $("livePill");
+	if (livePill) {
+		const isLive = Boolean(snap && !state.snapshotStale && running > 0);
+		const isReady = Boolean(snap && !state.snapshotStale && running === 0 && idle > 0);
+		livePill.classList.toggle("idle", Boolean(snap && !state.snapshotStale && !isLive && !isReady));
+		livePill.classList.toggle("running", isLive);
+		livePill.classList.toggle("ready", isReady);
+		livePill.classList.toggle("stale", state.snapshotStale);
+		livePill.classList.toggle("connecting", !snap && !state.snapshotStale);
+		setText(livePill.querySelector(".live-text"), state.snapshotStale ? "Stale" : !snap ? "Connecting…"
+			: isLive ? "Live" : idle ? `Ready (${idle} idle)` : "Idle");
+	}
+	const attentionPill = $("hudAttentionPill");
+	if (attentionPill) {
+		const attention = recentAttentionAgents(agents);
+		attentionPill.classList.toggle("hidden", attention.length === 0);
+		setText(attentionPill, `${attention.length} ${attention.length === 1 ? "issue" : "issues"}`);
+		attentionPill.title = attention.length ? `Inspect @${attention[0].agent_id}` : "";
+	}
 	if (!snap) return;
 
 	const boards = snap.boards || [];
 	const metaTitle = (snap.meta?.title || "").trim();
 	const isRawBoardName = Boolean(metaTitle && boards.some((b) => b.board_id === metaTitle));
 	const firstCwd = getAllRuns()[0]?.cwd || "";
-	const wsName = firstCwd ? String(firstCwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "" : "";
+	const wsName = repoBasename(normalizeRepoPath(firstCwd));
 	const displayTitle = (!isRawBoardName && metaTitle) || wsName || "Pi Swarm";
 
 	const brand = $("brandLogo");
@@ -525,19 +664,16 @@ function renderHeaderHud() {
 		brand.appendChild(createAvatarSvg("coordinator", 24));
 	}
 
-	const wsInfo = getAvailableWorkspaces();
-	const wsList = wsInfo.list;
-	if (state.selectedWorkspace && !wsList.some((w) => w.id === state.selectedWorkspace)) {
-		state.selectedWorkspace = "";
-	}
+	const wsList = getSnapshotCache().workspaces;
 	const selectedWsObj = wsList.find((w) => w.id === state.selectedWorkspace);
 	const singleWsLabel = wsList.length === 1 ? wsList[0].label : "";
 	const baseTitle = selectedWsObj
 		? selectedWsObj.label
+		: state.selectedWorkspace ? `${state.selectedWorkspace} (unavailable)`
 		: (wsList.length >= 2 ? "All workspaces" : (singleWsLabel || displayTitle));
 	const titleEl = $("swarmTitle");
 	if (titleEl) {
-		const switchable = wsList.length >= 2;
+		const switchable = wsList.length >= 2 || Boolean(state.selectedWorkspace && !selectedWsObj);
 		titleEl.classList.toggle("is-switchable", switchable);
 		setText(titleEl, switchable ? `${baseTitle} ▾` : baseTitle);
 		titleEl.title = switchable ? "Switch workspace swarm" : "";
@@ -550,24 +686,25 @@ function renderHeaderHud() {
 		goalEl.classList.toggle("hidden", !goalText);
 	}
 
-	const agents = getUniqueAgents();
-	const active = agents.filter((a) => a.status === "running" || a.status === "idle").length;
+	const active = running + idle;
 	const done = agents.filter((a) => a.status === "done").length;
 	const total = agents.length;
 	const totalCost = getAllRuns().reduce((acc, a) => acc + (Number(a.cost_usd) || 0), 0);
 	const maxSlots = snap.kpis?.max_concurrent || 12;
 
-	const activeKey = `${active}/${maxSlots}`;
+	const activeLabel = `${active}/${maxSlots}`;
+	const activeColor = running ? "#4ade80" : idle ? "#60a5fa" : "#71717a";
+	const activeKey = `${activeLabel}|${activeColor}`;
 	if (activeKey !== state.hudActiveKey) {
 		state.hudActiveKey = activeKey;
 		const activeDial = $("dialActive");
 		if (activeDial) {
 			activeDial.textContent = "";
-			activeDial.appendChild(createProgressRingSvg(active, maxSlots, 17));
+			activeDial.appendChild(createProgressRingSvg(active, maxSlots, 17, activeColor));
 			const span = document.createElement("span");
-			span.textContent = activeKey;
+			span.textContent = activeLabel;
 			activeDial.appendChild(span);
-			activeDial.classList.toggle("is-hot", active > 0);
+			activeDial.classList.toggle("is-hot", running > 0);
 		}
 	}
 
@@ -577,7 +714,7 @@ function renderHeaderHud() {
 		const doneDial = $("dialDone");
 		if (doneDial) {
 			doneDial.textContent = "";
-			doneDial.appendChild(createProgressRingSvg(done, Math.max(1, total), 17));
+			doneDial.appendChild(createProgressRingSvg(done, Math.max(1, total), 17, "#818cf8"));
 			const span = document.createElement("span");
 			span.textContent = doneKey;
 			doneDial.appendChild(span);
@@ -586,19 +723,13 @@ function renderHeaderHud() {
 
 	setText($("dialCost"), fmtCost(totalCost));
 
-	const livePill = $("livePill");
-	if (livePill) {
-		livePill.classList.toggle("idle", active === 0);
-		setText(livePill.querySelector(".live-text"), active > 0 ? "Live" : "Idle");
-	}
-
 	const mismatchPill = $("serverMismatchPill");
 	if (mismatchPill) {
 		const srvVer = typeof snap.server_version === "string" ? snap.server_version : "";
 		const mismatch = Boolean(srvVer && srvVer !== APP_VERSION);
 		mismatchPill.classList.toggle("hidden", !mismatch);
 		if (mismatch) {
-			setText(mismatchPill, `Server v${srvVer} · reload`);
+			setText(mismatchPill, `v${srvVer} ↻`);
 			mismatchPill.title = `UI is v${APP_VERSION}, running MCP server is v${srvVer}. Restart pi-orchestrator_pi in MCP Servers when active workers finish to enable latest backend features.`;
 		}
 	}
@@ -608,18 +739,45 @@ function renderHeaderHud() {
 
 // ── LENS 1: RETAINED-MODE SPATIAL CANVAS ─────────────────────────────────────
 
+const CANVAS_LAYOUT_GUIDES = {
+	orbit: "Active workers & recent issues orbit the Coordinator · Click any card to inspect or steer",
+	hive: "Workers grouped by thread/wave · Click a sprite to inspect, or +N to expand",
+	mentions: "Who messaged whom on the shared board · Blue arrows highlight live/replayed traffic",
+};
+
+function renderCanvasLegend() {
+	const legend = $("canvasLegend");
+	legend?.classList.toggle("is-collapsed", state.legendCollapsed);
+	$("canvasLegendToggle")?.setAttribute("aria-expanded", String(!state.legendCollapsed));
+	setText(legend?.querySelector(".cl-desc"), CANVAS_LAYOUT_GUIDES[state.canvasLayout]);
+}
+
+function openThreadMenu(thread, anchor) {
+	showHoverCard(null, null);
+	const items = (thread.allMembers || thread.members || []).map((member) => {
+		const a = getAllAgentsById(typeof member === "string" ? member : member?.agent_id || member?.id);
+		if (!a) return null;
+		const status = a.status || "Unknown";
+		const dot = ["running", "idle", "done"].includes(status) ? status
+			: ["timeout", "stalled"].includes(status) ? "timeout"
+			: ["error", "verify_failed", "auth_error"].includes(status) ? "error" : "dim";
+		return { value: a, label: `@${a.agent_id}`, avatarId: a.agent_id, dot,
+			meta: status[0].toUpperCase() + status.slice(1).replace(/_/g, " ") };
+	}).filter(Boolean);
+	if (!items.length) return;
+	openGlassMenu(anchor, items, (a) => openDrawer(a.agent_id, "", a.run_id),
+		{ header: thread.name, anchorKey: `hive:${thread.name}:${items[0].value.agent_id}`, focus: true });
+}
+
 function syncCanvasLens() {
-	if (!canvasEngine) return;
 	const agents = getUniqueAgents();
 	const entries = state.boardEntries;
 	const maxIdx = Math.max(0, entries.length - 1);
-	if (state.replayLive) state.replayIndex = maxIdx;
-	state.replayIndex = Math.max(0, Math.min(maxIdx, state.replayIndex));
-
+	setReplayCursor(state.replayLive ? maxIdx : state.replayIndex);
 	const stepsUpToCursor = entries.length > 0 ? entries.slice(0, state.replayIndex + 1) : [];
-	const activeStep = entries.length > 0 ? entries[state.replayIndex] : null;
+	const activeStep = entries[state.replayIndex] || null;
 
-	canvasEngine.sync({
+	canvasEngine?.sync({
 		agents,
 		boardParticipants: getBoardParticipantSet(),
 		activeStep,
@@ -628,10 +786,11 @@ function syncCanvasLens() {
 		hideInactive: state.replayMode ? false : state.hideInactive,
 		expandAll: state.expandAll,
 		replayMode: state.replayMode,
+		replayPlaying: state.replayPlaying,
 		selectedId: state.drawerAgentId,
 	});
 
-	updateCanvasControls(entries, activeStep);
+	updateCanvasControls(entries, activeStep, agents);
 	updateZoomLabel();
 }
 
@@ -640,7 +799,7 @@ function updateZoomLabel() {
 	setText($("zoomPct"), `${Math.round(canvasEngine.getScale() * 100)}%`);
 }
 
-function updateCanvasControls(entries, activeStep) {
+function updateCanvasControls(entries, activeStep, agents = getUniqueAgents()) {
 	$("broadcastMode")?.classList.toggle("hidden", state.replayMode);
 	$("replayBarMode")?.classList.toggle("hidden", !state.replayMode);
 
@@ -667,7 +826,7 @@ function updateCanvasControls(entries, activeStep) {
 	);
 
 	// Delta-guarded Comms Ticker (hidden when swarm is calm/idle with History off)
-	const hasLiveWorkers = getUniqueAgents().some((a) => a.status === "running" || a.status === "idle");
+	const hasLiveWorkers = agents.some(isActiveAgent);
 	const ticker = $("commsTicker");
 	const showTicker = Boolean(activeStep && !state.replayMode && (hasLiveWorkers || !state.hideInactive));
 	const nextTickerKey = !showTicker ? "hidden" : `${activeStep.id || state.replayIndex}|${activeStep.sender}|${activeStep.ts}`;
@@ -739,7 +898,7 @@ function updateCanvasControls(entries, activeStep) {
 				xBtn.textContent = "×";
 				xBtn.addEventListener("click", () => {
 					state.tickerExpanded = false;
-					updateCanvasControls(entries, activeStep);
+					syncCanvasLens();
 				});
 				right.appendChild(xBtn);
 			}
@@ -747,8 +906,9 @@ function updateCanvasControls(entries, activeStep) {
 
 			const md = document.createElement("div");
 			md.className = "rsc-body";
-			const cwd = getAllAgentsById(activeStep.sender)?.cwd || getUniqueAgents()[0]?.cwd || "";
-			renderRichMarkdown(md, activeStep.message || "", (fp) => openFileInHost(fp, cwd));
+			renderRichMarkdown(md, activeStep.message || "", {
+				onFileClick: (fp) => openFileInHost(fp, getBoardMessageCwd(activeStep.sender)),
+			});
 			card.append(hdr, md);
 		}
 	}
@@ -756,17 +916,21 @@ function updateCanvasControls(entries, activeStep) {
 	document.querySelectorAll(".layout-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.layout === state.canvasLayout);
 	});
-	$("optHideInactive")?.classList.toggle("active", !state.hideInactive);
+	const historyBtn = $("optHideInactive");
+	const olderIssues = countOlderAttention(agents);
+	historyBtn?.classList.toggle("active", !state.hideInactive);
+	historyBtn?.setAttribute("aria-pressed", String(!state.hideInactive));
+	setText(historyBtn, olderIssues ? `History · ${olderIssues} ${olderIssues === 1 ? "issue" : "issues"}` : "History");
 	$("optExpandAll")?.classList.toggle("active", state.expandAll);
-	$("mentionsArcCapsule")?.classList.toggle("hidden", state.canvasLayout !== "mentions");
+	$("mentionsArcCapsule")?.classList.toggle("hidden", state.canvasLayout === "hive");
+	renderCanvasLegend();
 }
 
-// ── LENS 2: PERFETTO TIMELINE (FINGERPRINT-GUARDED + HOVER-SAFE) ─────────────
+// ── LENS 2: PERFETTO TIMELINE (FINGERPRINT-GUARDED) ───────────────────────────
 
 function renderTimelineLens(force = false) {
 	const mount = $("timelineMount");
 	if (!mount) return;
-	if (!force && state.timelineHovering) return;
 
 	document.querySelectorAll(".tl-range-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.tlrange === state.timelineRange);
@@ -776,21 +940,33 @@ function renderTimelineLens(force = false) {
 	});
 
 	const runs = getAllRuns();
+	const now = Date.now();
+	const lastHour = state.timelineRange === "1h" || state.timelineRange === "hour";
 	const key = JSON.stringify({
 		r: state.timelineRange,
 		z: state.timelineZoom,
-		b: state.boardEntries.length,
-		spans: runs.map((a) => [a.agent_id, a.status, a.turns, a.ended_at || Math.floor((a.elapsed_ms || 0) / 5000)]),
+		w: mount.clientWidth,
+		b: [state.boardGen, state.boardRev],
+		clock: runs.some(isActiveAgent) ? Math.floor(now / 5000) : 0,
+		spans: runs.map((a) => {
+			const end = Date.parse(a.ended_at || a.updated_at || "") || (Date.parse(a.started_at || "") + (a.elapsed_ms || 5000));
+			return [a.agent_id, a.run_id, workspaceKeyForAgent(a), a.board_id, a.status, a.turns, a.tool_calls,
+				a.cost_usd, a.started_at, a.updated_at, a.ended_at, isActiveAgent(a) ? 0 : a.elapsed_ms,
+				lastHour && !isActiveAgent(a) && end >= now - 3_600_000];
+		}),
 	});
 	if (!force && key === state.timelineKey) return;
 	state.timelineKey = key;
+	showHoverCard(null, null);
 
 	renderTimelineView(mount, {
 		allRuns: runs,
 		boardEntries: state.boardEntries,
+		boardId: state.selectedBoardId,
+		workspaceKeyForAgent,
 		timeRange: state.timelineRange,
 		zoom: state.timelineZoom,
-		onSelectAgent: (id) => openDrawer(id),
+		onSelectAgent: (id, runId) => openDrawer(id, "", runId),
 		onHoverAgent: (agent, pos) => showHoverCard(agent, pos),
 	});
 }
@@ -800,7 +976,11 @@ function renderTimelineLens(force = false) {
 function renderTerritoryLens(force = false) {
 	const mount = $("territoryMount");
 	if (!mount) return;
-	const agents = getUniqueAgents();
+	const cache = getSnapshotCache();
+	const agents = state.selectedWorkspace ? getUniqueAgents() : [
+		...Array.from(cache.byWorkspace.values()).flatMap((projection) => projection.agents),
+		...makeRunProjection(cache.allRuns.filter((a) => !workspaceKeyForAgent(a))).agents,
+	];
 	document.querySelectorAll(".terr-mode-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.tmode === state.territoryMode);
 	});
@@ -813,16 +993,22 @@ function renderTerritoryLens(force = false) {
 	for (const a of agents) {
 		if (Array.isArray(a.allow_write) && a.allow_write.length > 0) {
 			if (a.status === "running" || a.status === "idle") activeWriters += 1;
-			for (const p of a.allow_write) ownedSet.add(String(p).replace(/\\/g, "/").toLowerCase());
+			for (const p of a.allow_write) {
+				const repo = workspaceKeyForAgent(a);
+				const path = normalizeRepoPath(p);
+				ownedSet.add(JSON.stringify([repo, /^[a-z]:\/|^\/\//i.test(repo) ? path.toLowerCase() : path]));
+			}
 		}
 	}
-	$("terrMetricGroup")?.classList.toggle("hidden", state.territoryMode === "files" && ownedSet.size > 0);
+	$("terrMetricGroup")?.classList.toggle("hidden", state.territoryMode === "files");
 	setText($("terrSummary"), `${ownedSet.size} owned files · ${activeWriters} live writer${activeWriters === 1 ? "" : "s"}`);
 
 	const key = JSON.stringify({
 		m: state.territoryMode,
 		mt: state.territoryMetric,
-		agents: agents.map((a) => [a.agent_id, a.status, a.turns, a.cost_usd, a.allow_write?.join(",")]),
+		w: mount.clientWidth,
+		agents: agents.map((a) => [a.agent_id, a.run_id, workspaceKeyForAgent(a), a.status, a.turns,
+			a.cost_usd, a.elapsed_ms, a.tool_calls, a.allow_write]),
 	});
 	if (!force && key === state.territoryKey) return;
 	state.territoryKey = key;
@@ -831,7 +1017,8 @@ function renderTerritoryLens(force = false) {
 		agents,
 		mode: state.territoryMode,
 		metric: state.territoryMetric,
-		onSelectAgent: (id, tab) => openDrawer(id, tab),
+		workspaceKeyForAgent,
+		onSelectAgent: (id, tab, runId) => openDrawer(id, tab, runId),
 		onOpenFile: (path, cwd) => openFileInHost(path, cwd),
 		onHoverAgent: (agent, pos) => showHoverCard(agent, pos),
 	});
@@ -841,7 +1028,7 @@ function renderTerritoryLens(force = false) {
 
 function getBoardParticipantsList() {
 	const participants = new Set(["coordinator"]);
-	for (const a of getUniqueAgents()) participants.add(a.agent_id);
+	for (const a of getRunsOnSelectedBoard()) participants.add(a.agent_id);
 	for (const e of state.boardEntries) {
 		if (e.sender) participants.add(e.sender);
 		for (const m of e.mentions || []) if (m !== "all") participants.add(m);
@@ -849,16 +1036,95 @@ function getBoardParticipantsList() {
 	return Array.from(participants);
 }
 
-function buildPostRowEl(e, globalIdx, agents) {
+function getRunsOnSelectedBoard() {
+	const board = state.selectedBoardId.toLowerCase();
+	return board ? getAllRuns().filter((a) => a.board_id?.toLowerCase() === board) : [];
+}
+
+function getBoardAuthors(runs = getRunsOnSelectedBoard()) {
+	const authors = new Map();
+	const latest = getSnapshotCache().agentsById;
+	for (const a of runs) {
+		const id = a.agent_id.toLowerCase();
+		if (id === "system" || id === "coordinator") continue;
+		if (!authors.has(id)) authors.set(id, a);
+		else if (authors.get(id) && workspaceKeyForAgent(authors.get(id)) !== workspaceKeyForAgent(a)) authors.set(id, null);
+	}
+	for (const [id, a] of authors) {
+		// With no run ID, the server can only return its current run for this name.
+		if (a && !a.run_id && a !== latest.get(id)) authors.set(id, null);
+	}
+	return authors;
+}
+
+function getBoardMessageCwd(sender) {
+	const boardRuns = getRunsOnSelectedBoard();
+	const author = getBoardAuthors(boardRuns).get(String(sender || "").toLowerCase());
+	const repos = new Set(boardRuns.map(workspaceKeyForAgent));
+	return author?.cwd || (repos.size === 1 ? boardRuns[0]?.cwd : "") || "";
+}
+
+function boardIsNearBottom(feed) {
+	return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
+}
+
+function renderBoardJump() {
+	const button = $("boardJumpNew");
+	const n = state.unreadBoardCount;
+	button?.classList.toggle("hidden", n === 0);
+	setText(button, n ? `↓ ${n} new ${n === 1 ? "message" : "messages"}` : "");
+}
+
+function jumpToLatestBoardPost(feed = $("boardFeed")) {
+	if (!feed) return;
+	feed.scrollTop = feed.scrollHeight;
+	state.boardNearBottom = true;
+	state.unreadBoardCount = 0;
+	renderBoardJump();
+}
+
+function matchesBoardFilter(e, from = state.boardFrom.toLowerCase(), to = state.boardTo.toLowerCase(),
+	q = state.boardSearch.trim().toLowerCase()) {
+	if (from && String(e.sender || "coordinator").toLowerCase() !== from) return false;
+	if (to && !(e.mentions || []).some((m) => m.toLowerCase() === to || m.toLowerCase() === "all")) return false;
+	return !q || `${e.sender} ${(e.mentions || []).join(" ")} ${e.message}`.toLowerCase().includes(q);
+}
+
+function recordBoardArrivals(additions) {
+	const feed = $("boardFeed");
+	if (state.lens === "board" && feed) state.boardNearBottom = boardIsNearBottom(feed);
+	if ((!state.boardFollow || !state.boardNearBottom) && state.boardRev !== 0) {
+		state.unreadBoardCount += additions.filter((e) => matchesBoardFilter(e)).length;
+		renderBoardJump();
+	}
+}
+
+function boardEntryKey(entry) {
+	return entry?.id ?? entry ?? null;
+}
+
+let boardRows = new Map();
+let boardNotice = null;
+
+function updatePostAuthorButton(button, authors) {
+	const sender = button.dataset.sender;
+	button.disabled = !authors.get(sender);
+	button.onclick = button.disabled ? null : () => {
+		const author = getBoardAuthors().get(sender);
+		if (author) openDrawer(author.agent_id, "", author.run_id);
+	};
+}
+
+function buildPostRowEl(e, globalIdx, authors) {
 	const row = document.createElement("article");
 	row.className = "post-row";
 	const avBtn = document.createElement("button");
 	avBtn.type = "button";
 	avBtn.className = "post-av-btn";
+	avBtn.dataset.sender = String(e.sender || "coordinator").toLowerCase();
+	avBtn.setAttribute("aria-label", `Inspect @${e.sender || "coordinator"}`);
 	avBtn.appendChild(createAvatarSvg(e.sender || "coordinator", 26));
-	avBtn.addEventListener("click", () => {
-		if (e.sender && e.sender.toLowerCase() !== "coordinator") openDrawer(e.sender);
-	});
+	updatePostAuthorButton(avBtn, authors);
 
 	const body = document.createElement("div");
 	body.className = "post-body";
@@ -890,16 +1156,29 @@ function buildPostRowEl(e, globalIdx, agents) {
 
 	const content = document.createElement("div");
 	content.className = "post-content";
-	const cwdForSender = getAllAgentsById(e.sender)?.cwd || agents[0]?.cwd || "";
-	renderRichMarkdown(content, e.message || "", (fp) => openFileInHost(fp, cwdForSender));
+	const message = e.message || "";
+	renderRichMarkdown(content, message, { onFileClick: (fp) => openFileInHost(fp, getBoardMessageCwd(e.sender)) });
 
 	body.append(head, content);
+	if (message.length > 320 || message.split(/\r?\n/, 6).length > 5) {
+		const toggle = document.createElement("button");
+		toggle.type = "button";
+		toggle.className = "post-toggle";
+		const setExpanded = (expanded) => {
+			content.classList.toggle("is-clamped", !expanded);
+			toggle.setAttribute("aria-expanded", String(expanded));
+			toggle.textContent = expanded ? "Show less" : "Show more";
+		};
+		setExpanded(false);
+		toggle.addEventListener("click", () => setExpanded(content.classList.contains("is-clamped")));
+		body.appendChild(toggle);
+	}
 	row.append(avBtn, body);
 	return row;
 }
 
-function renderBoardLens(forceRebuild = false) {
-	const agents = getUniqueAgents();
+function renderBoardLens() {
+	const authors = getBoardAuthors();
 	const entries = state.boardEntries;
 	const pList = getBoardParticipantsList();
 
@@ -911,17 +1190,15 @@ function renderBoardLens(forceRebuild = false) {
 		const s = String(e.sender || "coordinator");
 		counts.set(s, (counts.get(s) || 0) + 1);
 	}
-	const chipsKey = JSON.stringify([state.boardFrom, pList.map((n) => [n, counts.get(n) || 0])]);
+	const chips = pList.map((name) => [name, counts.get(name) || 0])
+		.filter(([name, count]) => count || name === "coordinator" || isActiveAgent(authors.get(name.toLowerCase())));
+	const chipsKey = JSON.stringify([state.boardFrom, chips]);
 	if (chipsKey !== state.boardChipsKey) {
 		state.boardChipsKey = chipsKey;
 		const chipsEl = $("boardChips");
 		if (chipsEl) {
 			chipsEl.textContent = "";
-			for (const name of pList) {
-				const c = counts.get(name) || 0;
-				if (c === 0 && name !== "coordinator" && !agents.some((a) => a.agent_id === name && (a.status === "running" || a.status === "idle"))) {
-					continue;
-				}
+			for (const [name, c] of chips) {
 				const btn = document.createElement("button");
 				btn.type = "button";
 				btn.className = `activity-chip ${state.boardFrom === name ? "active" : ""}`;
@@ -934,82 +1211,92 @@ function renderBoardLens(forceRebuild = false) {
 				btn.append(nm, ct);
 				btn.addEventListener("click", () => {
 					state.boardFrom = state.boardFrom === name ? "" : name;
-					renderBoardLens(true);
+					renderBoardLens();
 				});
 				chipsEl.appendChild(btn);
 			}
 		}
 	}
 
-	const filterKey = `${state.selectedBoardId}|${state.boardError}|${state.boardFrom}|${state.boardTo}|${state.boardSearch.trim().toLowerCase()}`;
 	const feed = $("boardFeed");
-	if (feed) {
-		const q = state.boardSearch.trim().toLowerCase();
-		const matchesFilter = (e) => {
-			if (state.boardFrom && String(e.sender || "").toLowerCase() !== state.boardFrom.toLowerCase()) return false;
-			if (state.boardTo) {
-				const tgt = state.boardTo.toLowerCase();
-				const ms = (e.mentions || []).map((m) => m.toLowerCase());
-				if (!ms.includes(tgt) && !ms.includes("all")) return false;
-			}
-			if (q && !`${e.sender} ${(e.mentions || []).join(" ")} ${e.message}`.toLowerCase().includes(q)) return false;
-			return true;
-		};
-
-		const mustRebuild = forceRebuild || filterKey !== state.boardFilterKey || entries.length < state.boardRenderedCount;
-		if (mustRebuild) {
-			state.boardFilterKey = filterKey;
-			state.boardRenderedCount = entries.length;
-			feed.textContent = "";
-			if (state.boardError) {
-				const errBox = document.createElement("div");
-				errBox.className = "d-err-box";
-				errBox.textContent = `Board poll error: ${state.boardError}`;
-				feed.appendChild(errBox);
-			}
-			const filtered = entries.filter(matchesFilter);
-			if (filtered.length === 0) {
-				if (!state.boardError) {
-					const empty = document.createElement("div");
-					empty.className = "empty-lens";
-					empty.textContent = state.selectedBoardId ? "No board messages match the current filters." : "No active swarm board yet.";
-					feed.appendChild(empty);
-				}
-			} else {
-				for (const e of filtered) {
-					feed.appendChild(buildPostRowEl(e, entries.indexOf(e) + 1, agents));
-				}
-				if (state.boardFollow) feed.scrollTop = feed.scrollHeight;
-			}
-		} else if (entries.length > state.boardRenderedCount) {
-			// Append ONLY newly arrived entries — zero wipe, zero scroll jump, zero selection loss!
-			const emptyEl = feed.querySelector(".empty-lens");
-			let added = 0;
-			for (let i = state.boardRenderedCount; i < entries.length; i++) {
-				const e = entries[i];
-				if (!matchesFilter(e)) continue;
-				if (emptyEl) emptyEl.remove();
-				feed.appendChild(buildPostRowEl(e, i + 1, agents));
-				added += 1;
-			}
-			state.boardRenderedCount = entries.length;
-			if (added > 0 && state.boardFollow) feed.scrollTop = feed.scrollHeight;
+	const q = state.boardSearch.trim().toLowerCase();
+	const from = state.boardFrom.toLowerCase();
+	const to = state.boardTo.toLowerCase();
+	const key = JSON.stringify([state.boardGen, state.boardRev, state.boardError, from, to, q]);
+	if (!feed) return;
+	const authorsKey = JSON.stringify(Array.from(authors, ([id, a]) => [id, Boolean(a)]));
+	if (authorsKey !== state.boardAuthorsKey) {
+		state.boardAuthorsKey = authorsKey;
+		for (const row of boardRows.values()) updatePostAuthorButton(row.firstElementChild, authors);
+	}
+	if (key === state.boardRenderedKey) return;
+	state.boardRenderedKey = key;
+	const shouldFollow = state.boardFollow && state.boardNearBottom;
+	const nextRows = new Map();
+	entries.forEach((entry, index) => {
+		if (!matchesBoardFilter(entry, from, to, q)) return;
+		const id = boardEntryKey(entry);
+		if (!nextRows.has(id)) nextRows.set(id, boardRows.get(id) || buildPostRowEl(entry, index + 1, authors));
+	});
+	for (const [id, row] of boardRows) {
+		if (!nextRows.has(id)) row.remove();
+	}
+	boardRows = nextRows;
+	boardNotice?.remove();
+	boardNotice = null;
+	let cursor = feed.firstChild;
+	let inserted = false;
+	for (const row of boardRows.values()) {
+		if (row === cursor) cursor = row.nextSibling;
+		else {
+			feed.insertBefore(row, cursor);
+			inserted = true;
 		}
 	}
+	if (state.boardError || boardRows.size === 0) {
+		boardNotice = document.createElement("div");
+		boardNotice.className = state.boardError ? "d-err-box" : "empty-lens";
+		boardNotice.textContent = state.boardError ? `Board poll error: ${state.boardError}`
+			: !state.selectedBoardId ? "No active swarm board for this workspace."
+			: from || to || q ? "No board messages match the current filters." : "No board messages yet.";
+		feed.prepend(boardNotice);
+	}
+	if (inserted && shouldFollow) jumpToLatestBoardPost(feed);
+	else state.boardNearBottom = boardIsNearBottom(feed);
 }
 
 // ── DELTA-GUARDED SLIDE-OVER INSPECTOR DRAWER ────────────────────────────────
 
-async function openDrawer(agentId, preferredTab = "") {
+function historicalChip() {
+	const chip = document.createElement("span");
+	chip.className = "status-pill st-historical";
+	chip.textContent = "Historical run (read-only)";
+	return chip;
+}
+
+function updateDrawerTabs() {
+	document.querySelectorAll(".drawer-tab").forEach((b) => {
+		b.classList.toggle("active", b.dataset.dtab === state.drawerTab);
+	});
+}
+
+function openDrawer(agentId, preferredTab = "", runId = "") {
 	if (!agentId || agentId.toLowerCase() === "coordinator") return;
+	const reqGen = ++state.drawerGen;
+	clearTimeout(state.drawerCloseTimer);
+	state.drawerCloseTimer = null;
+	clearDrawerAbort();
 	showHoverCard(null, null);
 	closeGlassMenu();
+	setHelpOpen(false);
 	const known = getAllAgentsById(agentId);
-	const isLive = known && (known.status === "running" || known.status === "idle");
-	const smartTab = preferredTab || (isLive ? "timeline" : "result");
+	const latest = getSnapshotCache().agentsById.get(agentId.toLowerCase());
+	const isHistorical = Boolean(runId && (latest?.from_disk || runId !== latest?.run_id));
+	const smartTab = preferredTab || (isHistorical || !isActiveAgent(runId ? latest : known) ? "result" : "timeline");
 
 	state.drawerAgentId = agentId;
-	state.drawerRunId = known?.run_id || "";
+	state.drawerRunId = runId || known?.run_id || "";
+	state.drawerIsHistorical = isHistorical;
 	state.drawerTab = smartTab;
 	state.detail = null;
 	state.eventsOffset = 0;
@@ -1018,73 +1305,210 @@ async function openDrawer(agentId, preferredTab = "") {
 	state.resultText = "";
 	state.drawerHeaderKey = "";
 	state.drawerBodyKey = "";
-	state.drawerFooterKey = "";
 
+	const header = $("drawerHeaderInfo");
+	setText(header, `Loading ${agentId}…`);
+	if (isHistorical) header?.appendChild(historicalChip());
+	setText($("drawerBody"), "");
+	const footer = $("drawerFooter");
+	setText(footer, "");
+	footer?.classList.add("hidden");
+	updateDrawerTabs();
 	const bd = $("drawerBackdrop");
 	bd?.classList.remove("hidden");
-	requestAnimationFrame(() => bd?.classList.add("open"));
+	requestAnimationFrame(() => {
+		if (reqGen === state.drawerGen) bd?.classList.add("open");
+	});
 
-	renderDrawer(true);
 	if (state.lens === "canvas") syncCanvasLens();
-	await refreshDrawerDetail(smartTab === "diff");
+	return refreshDrawerDetail(smartTab === "diff");
 }
 
 function closeDrawer() {
+	const reqGen = ++state.drawerGen;
 	state.drawerAgentId = "";
 	state.drawerRunId = "";
+	state.detail = null;
+	clearDrawerAbort();
+	clearTimeout(state.drawerCloseTimer);
 	const bd = $("drawerBackdrop");
 	bd?.classList.remove("open");
-	setTimeout(() => {
-		if (!state.drawerAgentId) bd?.classList.add("hidden");
+	state.drawerCloseTimer = setTimeout(() => {
+		if (reqGen !== state.drawerGen) return;
+		state.drawerCloseTimer = null;
+		bd?.classList.add("hidden");
 	}, 160);
 	if (state.lens === "canvas") syncCanvasLens();
 }
 
-async function refreshDrawerDetail(includeDiff = false) {
+function refreshDrawerDetail(includeDiff = false) {
 	if (!state.drawerAgentId) return;
+	const reqGen = state.drawerGen;
+	const wantDiff = includeDiff || state.drawerTab === "diff";
+	const pending = state.drawerFetching;
+	if (pending) {
+		if (pending.gen === reqGen && (!wantDiff || pending.wantDiff)) return pending.promise;
+		// Coalesce a newer drawer or a diff tab opened during a non-diff fetch.
+		return pending.promise.then(() => {
+			if (reqGen === state.drawerGen) return refreshDrawerDetail(state.drawerTab === "diff");
+		});
+	}
 	const reqAgent = state.drawerAgentId;
 	const reqRun = state.drawerRunId;
-	try {
-		const res = await app.callServerTool({
-			name: "pi_ui_worker_detail",
-			arguments: {
-				agent_id: reqAgent,
-				run_id: reqRun || undefined,
-				events_offset: state.eventsOffset,
-				include_diff: includeDiff || state.drawerTab === "diff",
-			},
-		});
-		if (state.drawerAgentId !== reqAgent || state.drawerRunId !== reqRun) return;
-		const sc = res?.structuredContent;
-		if (!sc || sc.error) return;
-		state.detail = sc;
-		if (Array.isArray(sc.events) && sc.events.length > 0) {
-			state.eventsList.push(...sc.events);
-			if (state.eventsList.length > 500) state.eventsList = state.eventsList.slice(-500);
-		}
-		if (typeof sc.next_events_offset === "number") state.eventsOffset = sc.next_events_offset;
-		if (typeof sc.stream_tail === "string" && sc.stream_tail.length > 0) {
-			state.streamTail = (state.streamTail + sc.stream_tail).slice(-16384);
-		}
-		if (typeof sc.result === "string" && sc.result.length > 0) {
-			if (!sc.partial_result || sc.result.length >= state.resultText.length) {
-				state.resultText = sc.result;
+	const offset = state.eventsOffset;
+	const promise = Promise.resolve().then(async () => {
+		if (reqGen !== state.drawerGen) return;
+		try {
+			const res = await app.callServerTool({
+				name: "pi_ui_worker_detail",
+				arguments: { agent_id: reqAgent, run_id: reqRun || undefined, events_offset: offset, include_diff: wantDiff },
+			});
+			if (reqGen !== state.drawerGen) return;
+			const sc = res?.structuredContent;
+			if (res?.isError || !sc?.agent || sc.error) {
+				throw new Error(sc?.error || res?.content?.[0]?.text || "Worker detail unavailable");
 			}
+			if ((sc.agent.agent_id || "").toLowerCase() !== reqAgent.toLowerCase() || (reqRun && sc.agent.run_id !== reqRun)) {
+				throw new Error("The requested run is no longer available.");
+			}
+			if (!reqRun && sc.agent.run_id) state.drawerRunId = sc.agent.run_id;
+			if (sc.agent.from_disk) state.drawerIsHistorical = true;
+			const detail = !wantDiff && state.detail?.git ? { ...sc, git: state.detail.git } : sc;
+			applyDrawerDetail(detail, offset);
+			renderDrawer();
+		} catch (err) {
+			if (reqGen !== state.drawerGen || state.detail) return;
+			setText($("drawerBody"), err?.message || "Worker detail unavailable");
 		}
-		renderDrawer(false);
-	} catch {
-		/* retry on next poll */
+	}).finally(() => { state.drawerFetching = null; });
+	state.drawerFetching = { gen: reqGen, wantDiff, promise };
+	return promise;
+}
+
+function applyDrawerDetail(detail, offset) {
+	const prev = state.detail;
+	let changed = !prev || detail.stream_chars !== prev.stream_chars || detail.stderr_tail !== prev.stderr_tail
+		|| detail.git?.diff_patch !== prev.git?.diff_patch || detail.git?.diff_stat !== prev.git?.diff_stat
+		|| detail.git?.files_changed?.join("\n") !== prev.git?.files_changed?.join("\n")
+		|| detail.artifacts?.length !== prev.artifacts?.length
+		|| detail.artifacts?.some((art, i) => art.path !== prev.artifacts?.[i]?.path || art.dataUrl !== prev.artifacts?.[i]?.dataUrl);
+	state.detail = detail;
+	if (Array.isArray(detail.events)) {
+		const events = detail.events.filter((event) => event.offset == null || event.offset >= offset);
+		if (events.length) {
+			state.eventsList = state.eventsList.concat(events).slice(-500);
+			state.eventsRev++;
+		}
+	}
+	if (Number.isFinite(detail.next_events_offset)) state.eventsOffset = Math.max(offset, detail.next_events_offset);
+	if (detail.stream_tail) {
+		state.streamTail = (state.streamTail + detail.stream_tail).slice(-16384);
+		changed = true;
+	}
+	if (typeof detail.result === "string" && (!detail.partial_result || detail.result.length >= state.resultText.length)
+		&& detail.result !== state.resultText) {
+		state.resultText = detail.result;
+		changed = true;
+	}
+	if (changed) state.detailRev++;
+}
+
+function getMutableDrawerAgent(gen = state.drawerGen) {
+	const detailAgent = state.detail?.agent;
+	if (gen !== state.drawerGen || !detailAgent || state.drawerIsHistorical || !state.drawerRunId) return null;
+	const latest = getSnapshotCache().agentsById.get(state.drawerAgentId.toLowerCase());
+	if (!latest || latest.from_disk || latest.run_id !== state.drawerRunId || detailAgent.run_id !== latest.run_id) return null;
+	return latest;
+}
+
+function canActOnDrawerAgent(agent) {
+	return canPostToBoard() && Boolean(agent?.board_id)
+		&& agent.board_id.toLowerCase() === state.selectedBoardId.toLowerCase();
+}
+
+function updateDrawerAbortButton(button = $("drawerAbort")) {
+	const confirming = state.drawerAbortTimer !== null;
+	button?.classList.toggle("confirming", confirming);
+	setText(button, confirming ? `Confirm abort ${state.drawerAgentId}?` : "Abort worker");
+}
+
+function clearDrawerAbort() {
+	clearTimeout(state.drawerAbortTimer);
+	state.drawerAbortTimer = null;
+	updateDrawerAbortButton();
+}
+
+function handleDrawerAbort(gen) {
+	if (gen !== state.drawerGen) return;
+	const agent = getMutableDrawerAgent(gen);
+	if (!canActOnDrawerAgent(agent) || !isActiveAgent(agent) || state.drawerTab !== "guardrails") {
+		clearDrawerAbort();
+		return;
+	}
+	if (state.drawerAbortTimer !== null) {
+		clearDrawerAbort();
+		void runUiAction({ action: "abort", agent_id: agent.agent_id });
+	} else {
+		state.drawerAbortTimer = setTimeout(clearDrawerAbort, 4000);
+		updateDrawerAbortButton();
 	}
 }
 
-function renderDrawer(force = false) {
+function ensureDrawerTimeline(body) {
+	let bar = body.querySelector(".d-toolbar");
+	let list = body.querySelector(".d-timeline");
+	if (!list) {
+		bar = document.createElement("div");
+		bar.className = "d-toolbar";
+		for (const filter of ["all", "tools", "output", "errors"]) {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = "mini-pill";
+			b.dataset.eventFilter = filter;
+			b.textContent = filter[0].toUpperCase() + filter.slice(1);
+			b.addEventListener("click", () => {
+				state.timelineFilter = filter;
+				renderDrawer();
+			});
+			bar.appendChild(b);
+		}
+		const input = document.createElement("input");
+		input.type = "search";
+		input.className = "mini-search";
+		input.placeholder = "Filter events…";
+		input.setAttribute("aria-label", "Filter events");
+		input.value = state.timelineSearch;
+		input.addEventListener("input", () => {
+			state.timelineSearch = input.value;
+			renderDrawer();
+		});
+		bar.appendChild(input);
+		list = document.createElement("div");
+		list.className = "d-timeline";
+		body.replaceChildren(bar, list);
+	}
+	for (const btn of bar.querySelectorAll("[data-event-filter]")) {
+		btn.classList.toggle("active", btn.dataset.eventFilter === state.timelineFilter);
+	}
+	return list;
+}
+
+function renderDrawer() {
+	if (!state.drawerAgentId) return;
+	updateDrawerTabs();
 	const d = state.detail;
-	const a = d?.agent || getAllAgentsById(state.drawerAgentId);
+	const a = d?.agent;
 	if (!a) return;
+	const gen = state.drawerGen;
+	const latest = getSnapshotCache().agentsById.get(state.drawerAgentId.toLowerCase());
+	if (latest?.run_id && state.drawerRunId && latest.run_id !== state.drawerRunId) state.drawerIsHistorical = true;
+	const mutableAgent = getMutableDrawerAgent(gen);
+	const showCloseControls = canActOnDrawerAgent(mutableAgent) && isActiveAgent(mutableAgent);
+	if (!showCloseControls) clearDrawerAbort();
 
 	// Delta-guarded Drawer Header
-	const hKey = `${a.agent_id}|${a.status}|${a.turns}|${a.tool_calls}|${a.cost_usd}|${Math.floor((a.elapsed_ms || 0) / 1000)}`;
-	if (force || hKey !== state.drawerHeaderKey) {
+	const hKey = `${a.agent_id}|${a.status}|${a.turns}|${a.tool_calls}|${a.cost_usd}|${Math.floor((a.elapsed_ms || 0) / 1000)}|${state.drawerIsHistorical}`;
+	if (hKey !== state.drawerHeaderKey) {
 		state.drawerHeaderKey = hKey;
 		const header = $("drawerHeaderInfo");
 		if (header) {
@@ -1094,11 +1518,15 @@ function renderDrawer(force = false) {
 			meta.className = "dh-meta";
 			const top = document.createElement("div");
 			top.className = "dh-name";
-			top.textContent = `@${a.agent_id}`;
+			const identity = document.createElement("span");
+			identity.className = "dh-identity";
+			identity.textContent = `@${a.agent_id}`;
+			top.appendChild(identity);
 			const badge = document.createElement("span");
 			badge.className = `status-pill st-${a.status || "stopped"}`;
 			badge.textContent = a.status || "stopped";
 			top.appendChild(badge);
+			if (state.drawerIsHistorical) top.appendChild(historicalChip());
 			const sub = document.createElement("div");
 			sub.className = "dh-sub";
 			sub.textContent = `${a.model || "auto"} · ${a.turns || 0}t · ${a.tool_calls || 0} tools · ${fmtCost(a.cost_usd)} · ${fmtDur(a.elapsed_ms)}`;
@@ -1107,61 +1535,28 @@ function renderDrawer(force = false) {
 		}
 	}
 
-	document.querySelectorAll(".drawer-tab").forEach((b) => {
-		b.classList.toggle("active", b.dataset.dtab === state.drawerTab);
-	});
-
-	// Delta-guarded Drawer Body (preserves scroll & text selection when content hasn't changed!)
+	// Keep the timeline toolbar mounted even when the event list changes.
 	const bodyKey = JSON.stringify({
 		id: a.agent_id,
 		tab: state.drawerTab,
 		st: a.status,
 		err: a.error || "",
-		evN: state.eventsList.length,
-		tailLen: state.streamTail.length,
-		resLen: state.resultText.length,
-		f: state.timelineFilter,
-		q: state.timelineSearch,
-		diffLen: d?.git?.diff_patch?.length || d?.git?.diff_stat?.length || 0,
-		artN: d?.artifacts?.length || 0,
-		stderrLen: d?.stderr_tail?.length || 0,
+		detailRev: state.detailRev,
+		evRev: state.drawerTab === "timeline" ? state.eventsRev : 0,
+		filter: state.drawerTab === "timeline" ? [state.timelineFilter, state.timelineSearch] : null,
+		controls: state.drawerTab === "guardrails" ? showCloseControls : null,
 	});
 
 	const body = $("drawerBody");
-	if (body && (force || bodyKey !== state.drawerBodyKey)) {
+	if (body && bodyKey !== state.drawerBodyKey) {
 		const savedScrollTop = body.scrollTop;
 		const wasAtBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
 		state.drawerBodyKey = bodyKey;
-		body.textContent = "";
+		if (state.drawerTab !== "timeline") body.textContent = "";
 
 		if (state.drawerTab === "timeline") {
-			const bar = document.createElement("div");
-			bar.className = "d-toolbar";
-			for (const f of ["all", "tools", "output", "errors"]) {
-				const b = document.createElement("button");
-				b.type = "button";
-				b.className = `mini-pill ${state.timelineFilter === f ? "active" : ""}`;
-				b.textContent = f[0].toUpperCase() + f.slice(1);
-				b.addEventListener("click", () => {
-					state.timelineFilter = f;
-					renderDrawer(true);
-				});
-				bar.appendChild(b);
-			}
-			const inp = document.createElement("input");
-			inp.type = "search";
-			inp.className = "mini-search";
-			inp.placeholder = "Filter events…";
-			inp.value = state.timelineSearch;
-			inp.addEventListener("input", () => {
-				state.timelineSearch = inp.value;
-				renderDrawer(true);
-			});
-			bar.appendChild(inp);
-			body.appendChild(bar);
-
-			const list = document.createElement("div");
-			list.className = "d-timeline";
+			const list = ensureDrawerTimeline(body);
+			list.textContent = "";
 			const q = state.timelineSearch.trim().toLowerCase();
 			const filtered = state.eventsList.filter((ev) => {
 				if (state.timelineFilter === "tools" && ev.kind !== "tool_start" && ev.kind !== "tool_end") return false;
@@ -1208,7 +1603,6 @@ function renderDrawer(force = false) {
 				live.append(hdr, pre);
 				list.appendChild(live);
 			}
-			body.appendChild(list);
 			body.scrollTop = wasAtBottom ? body.scrollHeight : savedScrollTop;
 		} else if (state.drawerTab === "result") {
 			const actions = document.createElement("div");
@@ -1269,7 +1663,7 @@ function renderDrawer(force = false) {
 			const resWrap = document.createElement("div");
 			resWrap.className = "d-result-md";
 			if (state.resultText) {
-				renderRichMarkdown(resWrap, state.resultText, (fp) => openFileInHost(fp, a.cwd));
+				renderRichMarkdown(resWrap, state.resultText, { onFileClick: (fp) => openFileInHost(fp, a.cwd) });
 			} else {
 				resWrap.className = "d-empty";
 				resWrap.textContent = "No result text yet.";
@@ -1354,18 +1748,29 @@ function renderDrawer(force = false) {
 
 			const ctrl = document.createElement("div");
 			ctrl.className = "d-toolbar";
-			if (a.status === "running" || a.status === "idle") {
+			if (showCloseControls) {
 				const cl = document.createElement("button");
 				cl.type = "button";
 				cl.className = "action-btn";
 				cl.textContent = "Graceful stop";
-				cl.addEventListener("click", () => runUiAction({ action: "close", agent_id: a.agent_id }));
+				cl.addEventListener("click", () => {
+					const target = getMutableDrawerAgent(gen);
+					if (canActOnDrawerAgent(target) && isActiveAgent(target)) {
+						void runUiAction({ action: "close", agent_id: target.agent_id });
+					}
+				});
 				ctrl.appendChild(cl);
 				const ab = document.createElement("button");
 				ab.type = "button";
+				ab.id = "drawerAbort";
 				ab.className = "action-btn danger";
-				ab.textContent = "Abort worker";
-				ab.addEventListener("click", () => runUiAction({ action: "abort", agent_id: a.agent_id }));
+				updateDrawerAbortButton(ab);
+				ab.addEventListener("keydown", (ev) => {
+					if (ev.repeat && (ev.key === "Enter" || ev.key === " ")) ev.preventDefault();
+				});
+				ab.addEventListener("click", (ev) => {
+					if (ev.detail <= 1) handleDrawerAbort(gen);
+				});
 				ctrl.appendChild(ab);
 			}
 			if (ctrl.childElementCount > 0) body.appendChild(ctrl);
@@ -1379,67 +1784,97 @@ function renderDrawer(force = false) {
 		}
 	}
 
-	// Delta-guarded Drawer Footer (unified smart send_input / board_post / warm resume)
-	const isLive = a.status === "running" || a.status === "idle";
-	const footerKey = `${a.agent_id}|${isLive ? "live" : (a.session_file ? "resume" : "none")}|${a.mode || ""}`;
+	// Reuse the footer input while the same worker's status changes.
+	const isLive = isActiveAgent(mutableAgent);
+	const showFooter = Boolean(mutableAgent && (isLive || mutableAgent.session_file));
 	const footer = $("drawerFooter");
-	if (footer && (force || footerKey !== state.drawerFooterKey)) {
-		state.drawerFooterKey = footerKey;
-		footer.textContent = "";
-		if (isLive || a.session_file) {
-			footer.classList.remove("hidden");
-			const inp = document.createElement("input");
-			inp.type = "text";
-			inp.className = "d-input";
-			inp.placeholder = isLive
-				? (a.mode === "rpc" ? `Steer @${a.agent_id} live…` : `Message @${a.agent_id} (pushed at next turn)…`)
+	if (footer) {
+		footer.classList.toggle("hidden", !showFooter);
+		if (!showFooter) footer.textContent = "";
+		else {
+			let input = $("drawerDraft");
+			let btn = $("drawerSend");
+			if (!input || !btn) {
+				input = document.createElement("input");
+				input.type = "text";
+				input.id = "drawerDraft";
+				input.className = "d-input";
+				btn = document.createElement("button");
+				btn.id = "drawerSend";
+				btn.type = "button";
+				btn.className = "action-btn primary";
+				const send = () => submitDraft(input, (message) => {
+					const target = getMutableDrawerAgent(gen);
+					if (!canActOnDrawerAgent(target)) return null;
+					const agent_id = target.agent_id;
+					if (isActiveAgent(target)) {
+						return target.mode === "rpc"
+							? { action: "send_input", agent_id, message, behavior: "steer" }
+							: { action: "board_post", board_id: state.selectedBoardId, sender: "coordinator", message: `@${agent_id} ${message}` };
+					}
+					return target.session_file ? { action: "resume", agent_id, instruction: message } : null;
+				});
+				wireComposer(input, btn, send);
+				footer.replaceChildren(input, btn);
+			}
+			input.dataset.readyPlaceholder = isLive
+				? (mutableAgent.mode === "rpc" ? `Steer @${a.agent_id} live…` : `Message @${a.agent_id} (pushed at next turn)…`)
 				: `Message @${a.agent_id} (wakes cached session)…`;
-			const send = async () => {
-				const txt = inp.value.trim();
-				if (!txt) return;
-				let ok = false;
-				if (isLive) {
-					ok = a.mode === "rpc"
-						? await runUiAction({ action: "send_input", agent_id: a.agent_id, message: txt, behavior: "steer" })
-						: await runUiAction({ action: "board_post", board_id: a.board_id || state.selectedBoardId || "default", sender: "coordinator", message: `@${a.agent_id} ${txt}` });
-				} else {
-					ok = await runUiAction({ action: "resume", agent_id: a.agent_id, instruction: txt });
-				}
-				if (ok) inp.value = "";
-			};
-			inp.addEventListener("keydown", (ev) => {
-				if (ev.key === "Enter") {
-					ev.preventDefault();
-					void send();
-				}
-			});
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "action-btn primary";
-			btn.textContent = isLive ? (a.mode === "rpc" ? "Steer" : "Send") : "Wake";
-			btn.addEventListener("click", send);
-			footer.append(inp, btn);
-		} else {
-			footer.classList.add("hidden");
+			setText(btn, isLive ? (mutableAgent.mode === "rpc" ? "Steer" : "Send") : "Wake");
 		}
 	}
+	updateComposerControls();
 }
 
 // ── REPLAY & EXPORT ──────────────────────────────────────────────────────────
 
+function setReplayCursor(index) {
+	state.replayIndex = Math.max(0, Math.min(state.boardEntries.length - 1, index));
+	state.replayEntryId = boardEntryKey(state.boardEntries[state.replayIndex]);
+}
+
 function stopReplay() {
 	state.replayPlaying = false;
-	if (state.replayTimer) {
-		clearTimeout(state.replayTimer);
-		state.replayTimer = null;
+	clearTimeout(state.replayTimer);
+	state.replayTimer = null;
+}
+
+function enterReplay() {
+	if (state.boardEntries.length === 0) return;
+	stopReplay();
+	if (state.replayLive) setReplayCursor(state.boardEntries.length - 1);
+	else setReplayCursor(state.replayIndex);
+	state.replayLive = false;
+	state.replayMode = true;
+	state.tickerExpanded = false;
+	syncCanvasLens();
+}
+
+function exitReplay() {
+	stopReplay();
+	state.replayMode = false;
+	state.replayLive = true;
+	setReplayCursor(state.boardEntries.length - 1);
+	syncCanvasLens();
+}
+
+function toggleReplayPlayback() {
+	if (!state.replayMode || state.boardEntries.length <= 1) return;
+	if (state.replayPlaying) {
+		stopReplay();
+		syncCanvasLens();
+		return;
 	}
-	updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+	if (state.replayIndex >= state.boardEntries.length - 1) setReplayCursor(0);
+	state.replayLive = false;
+	state.replayPlaying = true;
+	syncCanvasLens();
+	scheduleReplayTick();
 }
 
 function scheduleReplayTick() {
 	if (!state.replayPlaying) return;
-	const entries = state.boardEntries;
-	if (state.replayIndex >= entries.length - 1) {
+	if (state.replayIndex >= state.boardEntries.length - 1) {
 		state.replayLive = true;
 		stopReplay();
 		syncCanvasLens();
@@ -1447,7 +1882,11 @@ function scheduleReplayTick() {
 	}
 	const delay = Math.max(240, Math.round(950 / (state.replaySpeed || 1)));
 	state.replayTimer = setTimeout(() => {
-		state.replayIndex = Math.min(entries.length - 1, state.replayIndex + 1);
+		setReplayCursor(state.replayIndex + 1);
+		if (state.replayIndex >= state.boardEntries.length - 1) {
+			state.replayLive = true;
+			stopReplay();
+		}
 		syncCanvasLens();
 		scheduleReplayTick();
 	}, delay);
@@ -1469,56 +1908,172 @@ function exportCanvasSvg() {
 
 // ── SERVER POLLING & ACTIONS ─────────────────────────────────────────────────
 
+const BOARD_DRAFT_FIELDS = ["composerInput", "quickSteerInput"];
+
+function resizeBoardComposer() {
+	const input = $("composerInput");
+	if (!input || state.lens !== "board") return;
+	input.style.height = "auto";
+	input.style.height = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+}
+
+function updateComposerControls() {
+	const canPost = canPostToBoard();
+	const placeholder = needsWorkspaceSelection() ? "Select a workspace above to post…"
+		: state.snapshotStale ? "Snapshot stale; waiting to reconnect…"
+		: !state.snapshot ? "Connecting…" : "No board for this workspace…";
+	const update = (inputId, btnId, enabled, readyPlaceholder, disabledPlaceholder = placeholder) => {
+		const input = $(inputId);
+		const btn = $(btnId);
+		if (input) {
+			input.disabled = !enabled;
+			input.placeholder = enabled ? readyPlaceholder : disabledPlaceholder;
+		}
+		if (btn) btn.disabled = !enabled || state.sending;
+	};
+	update("quickSteerInput", "quickSteerSend", canPost, "Broadcast @all or @worker…  (/)");
+	update("composerInput", "composerSend", canPost, "Post to @worker or @all… (Shift+Enter for newline)");
+	update("drawerDraft", "drawerSend", canActOnDrawerAgent(getMutableDrawerAgent()),
+		$("drawerDraft")?.dataset.readyPlaceholder || "Message worker…",
+		canPost ? "Worker is outside this board scope…" : placeholder);
+}
+
+function wireComposer(input, button, send, allowShiftEnter = false) {
+	button?.addEventListener("click", send);
+	input?.addEventListener("keydown", (ev) => {
+		if (ev.key === "Enter" && !ev.isComposing && (!allowShiftEnter || !ev.shiftKey)) {
+			ev.preventDefault();
+			void send();
+		}
+	});
+}
+
+async function submitDraft(input, makeArgs) {
+	if (!input || input.disabled || state.sending) return;
+	const draft = input.value;
+	const message = draft.trim();
+	if (!message) return;
+	const args = makeArgs(message);
+	if (!args) return;
+	const boardGen = state.boardGen;
+	const draftBoard = BOARD_DRAFT_FIELDS.includes(input.id) ? state.selectedBoardId.toLowerCase() : "";
+	state.sending = true;
+	updateComposerControls();
+	try {
+		if (await runUiAction(args)) {
+			const sameScope = draftBoard ? draftBoard === state.selectedBoardId.toLowerCase() : state.boardGen === boardGen;
+			if (sameScope && input.value === draft) {
+				input.value = "";
+				if (input.id === "composerInput") resizeBoardComposer();
+			} else if (draftBoard && !sameScope) {
+				const saved = state.draftsByBoard.get(draftBoard);
+				if (saved?.[input.id] === draft) delete saved[input.id];
+			}
+		}
+	} finally {
+		state.sending = false;
+		updateComposerControls();
+	}
+}
+
+function submitBoardDraft(input) {
+	return submitDraft(input, (message) => canPostToBoard()
+		? { action: "board_post", board_id: state.selectedBoardId, sender: "coordinator", message }
+		: null);
+}
+
 async function runUiAction(args) {
 	try {
 		const res = await app.callServerTool({ name: "pi_ui_action", arguments: args });
-		if (res?.isError) {
-			const msg = res.structuredContent?.error || res.content?.[0]?.text || "Action failed";
-			showToast(msg, true);
-			return false;
+		const data = res?.structuredContent;
+		if (!res || res.isError || data?.error) {
+			throw new Error(data?.error || res?.content?.[0]?.text || "No action result");
 		}
-		const woken = res?.structuredContent?.auto_woken;
-		if (Array.isArray(woken) && woken.length > 0) {
-			showToast(`✓ Posted · woke ${woken.map((w) => `@${w.agent_id}`).join(", ")}`);
-		} else {
-			showToast(`✓ ${args.action}`);
+		const labels = { board_post: "Posted", send_input: "Message sent", resume: "Worker resumed", close: "Stop requested", abort: "Abort requested" };
+		const outcomes = [labels[args.action] || "Action completed"];
+		for (const item of Array.isArray(data?.auto_woken) ? data.auto_woken : []) {
+			outcomes.push(`${item.mode === "rpc_prompt" ? "Prompted" : "Woke"} @${item.agent_id}`);
 		}
-		await pollSnapshot();
-		await pollBoard();
-		if (state.drawerAgentId) await refreshDrawerDetail(state.drawerTab === "diff");
+		for (const item of Array.isArray(data?.auto_wake_blocked) ? data.auto_wake_blocked : []) {
+			outcomes.push(`Auto-wake blocked for @${item.agent_id}${item.reason ? `: ${item.reason}` : ""}`);
+		}
+		showToast(outcomes.join(" · "));
+		void refreshLiveData();
 		return true;
 	} catch (err) {
-		showToast(err?.message || "Action failed", true);
+		showToast(`Action failed: ${err?.message || "No response from server"}`, true);
 		return false;
 	}
 }
 
-function applySnapshot(snap) {
-	if (!snap) return;
-	state.snapshot = snap;
-	const boards = snap.boards || [];
-	const targetBoard = snap.focus_board_id || snap.active_board_id || (boards[0] ? boards[0].board_id : "");
-	if (targetBoard && targetBoard !== state.selectedBoardId) {
-		state.selectedBoardId = targetBoard;
-		state.boardOffset = 0;
-		state.boardEntries = [];
-		state.boardError = "";
-		state.boardRenderedCount = 0;
-		void pollBoard();
+function switchBoardScope(nextBoardId) {
+	if (nextBoardId === state.selectedBoardId) return false;
+	if (state.selectedBoardId) {
+		const drafts = Object.fromEntries(BOARD_DRAFT_FIELDS.map((id) => [id, $(id)?.value || ""]));
+		const key = state.selectedBoardId.toLowerCase();
+		if (Object.values(drafts).some(Boolean)) state.draftsByBoard.set(key, drafts);
+		else state.draftsByBoard.delete(key);
 	}
-	if (snap.focus_agent_id && !state.drawerAgentId) {
-		void openDrawer(snap.focus_agent_id);
+	state.boardGen++;
+	state.selectedBoardId = nextBoardId;
+	const nextDrafts = state.draftsByBoard.get(nextBoardId.toLowerCase());
+	for (const id of BOARD_DRAFT_FIELDS) {
+		const input = $(id);
+		if (input) input.value = nextDrafts?.[id] || "";
 	}
-	renderAll(false);
+	state.boardOffset = 0;
+	state.boardEntries = [];
+	state.boardRev = 0;
+	state.boardFrom = "";
+	state.boardTo = "";
+	state.boardError = "";
+	state.boardRenderedKey = "";
+	state.boardAuthorsKey = "";
+	state.boardNearBottom = true;
+	state.unreadBoardCount = 0;
+	state.tickerExpanded = false;
+	renderBoardJump();
+	resizeBoardComposer();
+	clearDrawerAbort();
+	$("boardFeed")?.replaceChildren();
+	boardRows.clear();
+	boardNotice = null;
+	showHoverCard(null, null);
+	exitReplay();
+	updateComposerControls();
+	void pollBoard();
+	return true;
 }
 
-async function pollSnapshot() {
-	try {
-		const res = await app.callServerTool({ name: "pi_ui_snapshot", arguments: { include_disk_runs: true } });
-		if (res?.structuredContent) applySnapshot(res.structuredContent);
-	} catch {
-		/* silent retry */
-	}
+function applySnapshot(snap, fromOpenUi = false) {
+	if (!snap || snap.error) return false;
+	state.snapshot = snap;
+	state.snapshotStale = false;
+	const hasFocusBoard = Boolean(fromOpenUi && snap.focus_board_id);
+	if (hasFocusBoard) state.pinnedBoardId = snap.focus_board_id;
+	const targetBoard = resolveActiveBoardId(snap, hasFocusBoard);
+	const changedBoard = switchBoardScope(targetBoard);
+	if (fromOpenUi && snap.focus_agent_id) void openDrawer(snap.focus_agent_id);
+	renderAll();
+	return changedBoard;
+}
+
+function pollSnapshot() {
+	if (state.snapshotPolling) return state.snapshotPolling;
+	state.snapshotPolling = Promise.resolve().then(async () => {
+		try {
+			const res = await app.callServerTool({ name: "pi_ui_snapshot", arguments: { include_disk_runs: true } });
+			if (!res?.structuredContent || res.isError || res.structuredContent.error) throw new Error("Snapshot unavailable");
+			return applySnapshot(res.structuredContent);
+		} catch {
+			state.snapshotStale = true;
+			renderHeaderHud();
+			renderDrawer();
+			updateComposerControls();
+			return false;
+		}
+	}).finally(() => { state.snapshotPolling = null; });
+	return state.snapshotPolling;
 }
 
 function getSafeUiBoardLimit() {
@@ -1529,53 +2084,78 @@ function getSafeUiBoardLimit() {
 	return 100;
 }
 
-async function pollBoard() {
+function pollBoard() {
 	const reqBoard = state.selectedBoardId;
 	if (!reqBoard) return;
-	try {
-		const res = await app.callServerTool({
-			name: "pi_ui_board_tail",
-			arguments: { board_id: reqBoard, since_offset: state.boardOffset, limit: getSafeUiBoardLimit() },
+	const reqGen = state.boardGen;
+	const pending = state.boardPolling;
+	if (pending) {
+		if (pending.gen === reqGen) return pending.promise;
+		return pending.promise.then(() => {
+			if (reqGen === state.boardGen) return pollBoard();
 		});
-		if (state.selectedBoardId !== reqBoard) return;
-		if (res?.isError) {
-			const errMsg = res.structuredContent?.error || res.content?.[0]?.text || "pi_ui_board_tail returned an error";
-			if (state.boardError !== errMsg) {
-				state.boardError = errMsg;
-				if (state.lens === "board") renderBoardLens(true);
-			}
-			return;
-		}
-		const sc = res?.structuredContent;
-		if (!sc) return;
-		let hadNew = false;
-		if (state.boardError) {
-			state.boardError = "";
-			hadNew = true;
-		}
-		if (Array.isArray(sc.entries) && sc.entries.length > 0) {
-			state.boardEntries.push(...sc.entries);
-			if (state.boardEntries.length > 500) state.boardEntries = state.boardEntries.slice(-500);
-			if (state.replayLive) state.replayIndex = Math.max(0, state.boardEntries.length - 1);
-			hadNew = true;
-		}
-		if (typeof sc.next_offset === "number") state.boardOffset = sc.next_offset;
-		if (hadNew) {
-			renderHeaderHud();
-			if (state.lens === "canvas") syncCanvasLens();
-			if (state.lens === "timeline") renderTimelineLens(false);
-			if (state.lens === "board") renderBoardLens(false);
-		}
-	} catch (err) {
-		const errMsg = err?.message || "Failed to poll board";
-		if (state.boardError !== errMsg) {
-			state.boardError = errMsg;
-			if (state.lens === "board") renderBoardLens(true);
-		}
 	}
+	const offset = state.boardOffset;
+	const promise = Promise.resolve().then(async () => {
+		if (reqGen !== state.boardGen) return;
+		try {
+			const res = await app.callServerTool({
+				name: "pi_ui_board_tail",
+				arguments: { board_id: reqBoard, since_offset: offset, limit: getSafeUiBoardLimit() },
+			});
+			if (reqGen !== state.boardGen) return;
+			const sc = res?.structuredContent;
+			if (res?.isError || !sc || sc.error) {
+				throw new Error(sc?.error || res?.content?.[0]?.text || "Board data unavailable");
+			}
+			if (sc.board_id && sc.board_id.toLowerCase() !== reqBoard.toLowerCase()) throw new Error("Received the wrong board");
+			const hadError = Boolean(state.boardError);
+			state.boardError = "";
+			if (Number.isFinite(sc.next_offset)) state.boardOffset = Math.max(offset, sc.next_offset);
+			if (Array.isArray(sc.entries) && sc.entries.length) {
+				const known = new Set(state.boardEntries.map(boardEntryKey));
+				const additions = sc.entries.filter((entry) => {
+					const id = boardEntryKey(entry);
+					if (id == null || known.has(id)) return false;
+					known.add(id);
+					return true;
+				});
+				if (additions.length) {
+					recordBoardArrivals(additions);
+					state.boardEntries = state.boardEntries.concat(additions).slice(-500);
+					state.boardRev++;
+					const anchorIndex = state.replayLive ? state.boardEntries.length - 1
+						: state.boardEntries.findIndex((entry) => boardEntryKey(entry) === state.replayEntryId);
+					setReplayCursor(anchorIndex); // If the anchor aged out, use the earliest retained post.
+					renderHeaderHud();
+					if (state.lens === "canvas") syncCanvasLens();
+					if (state.lens === "timeline") renderTimelineLens();
+					if (state.lens === "board") renderBoardLens();
+				}
+			}
+			if (hadError && state.lens === "board") renderBoardLens();
+		} catch (err) {
+			if (reqGen !== state.boardGen) return;
+			state.boardError = err?.message || "Failed to poll board";
+			if (state.lens === "board") renderBoardLens();
+		}
+	}).finally(() => { state.boardPolling = null; });
+	state.boardPolling = { gen: reqGen, promise };
+	return promise;
+}
+
+async function refreshLiveData() {
+	const changedBoard = await pollSnapshot();
+	if (!changedBoard) await pollBoard();
+	if (state.drawerAgentId) await refreshDrawerDetail();
 }
 
 function switchLens(lens) {
+	if (state.lens === "board" && lens !== "board") {
+		const feed = $("boardFeed");
+		if (feed) state.boardNearBottom = boardIsNearBottom(feed);
+	}
+	if (lens !== "canvas" && state.replayMode) exitReplay();
 	state.lens = lens;
 	showHoverCard(null, null);
 	closeGlassMenu();
@@ -1586,6 +2166,7 @@ function switchLens(lens) {
 	$("viewTimeline")?.classList.toggle("hidden", lens !== "timeline");
 	$("viewTerritory")?.classList.toggle("hidden", lens !== "territory");
 	$("viewBoard")?.classList.toggle("hidden", lens !== "board");
+	if (lens === "board") resizeBoardComposer();
 	renderAll(true);
 }
 
@@ -1594,7 +2175,9 @@ function renderAll(force = false) {
 	if (state.lens === "canvas") syncCanvasLens();
 	if (state.lens === "timeline") renderTimelineLens(force);
 	if (state.lens === "territory") renderTerritoryLens(force);
-	if (state.lens === "board") renderBoardLens(force);
+	if (state.lens === "board") renderBoardLens();
+	renderDrawer();
+	updateComposerControls();
 }
 
 function scheduleNextPoll() {
@@ -1602,10 +2185,11 @@ function scheduleNextPoll() {
 	const hasActive = getUniqueAgents().some((a) => a.status === "running" || a.status === "idle");
 	const interval = hasActive ? 1600 : 4000;
 	state.pollTimer = setTimeout(async () => {
-		await pollSnapshot();
-		await pollBoard();
-		if (state.drawerAgentId) await refreshDrawerDetail(false);
-		scheduleNextPoll();
+		try {
+			await refreshLiveData();
+		} finally {
+			scheduleNextPoll();
+		}
 	}, interval);
 }
 
@@ -1617,20 +2201,27 @@ function wireEvents() {
 	if (mount) {
 		canvasEngine = new SpatialCanvasEngine(mount, {
 			onSelectAgent: (id, tab) => openDrawer(id, tab),
-			onHoverAgent: (agent, pos) => showHoverCard(agent, pos),
+			onHoverAgent: showHoverCard,
+			onExpandThread: openThreadMenu,
 			onZoomChange: () => updateZoomLabel(),
 		});
 	}
 
-	// Track hover on Timeline so polls never interrupt playhead scrubbing
-	const tlMount = $("timelineMount");
-	tlMount?.addEventListener("pointerenter", () => { state.timelineHovering = true; });
-	tlMount?.addEventListener("pointerleave", () => { state.timelineHovering = false; });
+	$("helpBtn")?.addEventListener("click", () => setHelpOpen(!isPopoverOpen("helpPopover")));
+	document.addEventListener("pointerdown", (ev) => {
+		if (isPopoverOpen("helpPopover") && !$("helpPopover").contains(ev.target) && !$("helpBtn")?.contains(ev.target)) {
+			setHelpOpen(false);
+		}
+	});
+	$("hudAttentionPill")?.addEventListener("click", () => {
+		const first = recentAttentionAgents()[0];
+		if (first) openDrawer(first.agent_id, "", first.run_id);
+	});
 
 	// Workspace switcher in header (only active when 2+ workspaces exist)
 	$("swarmTitle")?.addEventListener("click", (ev) => {
-		const { list } = getAvailableWorkspaces();
-		if (list.length < 2) return;
+		const list = getSnapshotCache().workspaces;
+		if (list.length < 2 && (!state.selectedWorkspace || list.some((w) => w.id === state.selectedWorkspace))) return;
 		ev.stopPropagation();
 		const items = [
 			{ value: "", label: "All workspaces", meta: `${list.reduce((s, w) => s + w.count, 0)} runs`, active: !state.selectedWorkspace },
@@ -1638,14 +2229,16 @@ function wireEvents() {
 				value: w.id,
 				label: w.label,
 				meta: w.active > 0 ? `${w.active} live` : `${w.count} runs`,
-				dot: w.active > 0 ? "green" : "zinc",
+				dot: w.active > 0 ? "live" : "dim",
 				active: state.selectedWorkspace === w.id,
 			})),
 		];
 		openGlassMenu($("swarmTitle"), items, (v) => {
+			if (v === state.selectedWorkspace) return;
 			state.selectedWorkspace = v;
+			if (state.drawerAgentId) closeDrawer();
+			switchBoardScope(resolveActiveBoardId(state.snapshot));
 			renderAll(true);
-			canvasEngine?.fitToContent();
 		}, { header: "Workspaces" });
 	});
 
@@ -1663,14 +2256,28 @@ function wireEvents() {
 	// Canvas layout & zoom
 	document.querySelectorAll(".layout-btn").forEach((btn) => {
 		btn.addEventListener("click", () => {
+			showHoverCard(null, null);
+			closeGlassMenu();
 			state.canvasLayout = btn.dataset.layout;
 			syncCanvasLens();
 		});
 	});
+	$("canvasLegendToggle")?.addEventListener("click", () => {
+		state.legendUserToggled = true;
+		state.legendCollapsed = !state.legendCollapsed;
+		renderCanvasLegend();
+	});
+	window.addEventListener("resize", () => {
+		if (state.legendUserToggled) return;
+		const wantCollapsed = window.innerWidth < 640;
+		if (state.legendCollapsed !== wantCollapsed) {
+			state.legendCollapsed = wantCollapsed;
+			renderCanvasLegend();
+		}
+	});
 	$("optHideInactive")?.addEventListener("click", () => {
 		state.hideInactive = !state.hideInactive;
 		syncCanvasLens();
-		canvasEngine?.fitToContent();
 	});
 	$("optExpandAll")?.addEventListener("click", () => {
 		state.expandAll = !state.expandAll;
@@ -1682,76 +2289,24 @@ function wireEvents() {
 	$("exportSvgBtn")?.addEventListener("click", exportCanvasSvg);
 
 	// Morphing Center Capsule: Broadcast <-> Time-Travel Replay
-	$("replayEnterBtn")?.addEventListener("click", () => {
-		state.replayMode = true;
-		state.tickerExpanded = false;
-		updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
-	});
-	$("replayExitBtn")?.addEventListener("click", () => {
+	$("replayEnterBtn")?.addEventListener("click", enterReplay);
+	$("replayExitBtn")?.addEventListener("click", exitReplay);
+	const seek = (index, followLatest = false) => {
 		stopReplay();
-		state.replayMode = false;
-		state.replayLive = true;
-		state.replayIndex = Math.max(0, state.boardEntries.length - 1);
+		setReplayCursor(index);
+		state.replayLive = followLatest && state.replayIndex >= state.boardEntries.length - 1;
 		syncCanvasLens();
-	});
-	$("replayFirst")?.addEventListener("click", () => {
-		stopReplay();
-		state.replayLive = false;
-		state.replayIndex = 0;
-		syncCanvasLens();
-	});
-	$("replayPrev")?.addEventListener("click", () => {
-		stopReplay();
-		state.replayLive = false;
-		state.replayIndex = Math.max(0, state.replayIndex - 1);
-		syncCanvasLens();
-	});
-	$("replayNext")?.addEventListener("click", () => {
-		stopReplay();
-		state.replayIndex = Math.min(Math.max(0, state.boardEntries.length - 1), state.replayIndex + 1);
-		state.replayLive = state.replayIndex >= state.boardEntries.length - 1;
-		syncCanvasLens();
-	});
-	$("replayPlay")?.addEventListener("click", () => {
-		if (state.replayPlaying) {
-			stopReplay();
-		} else {
-			if (state.replayIndex >= state.boardEntries.length - 1) state.replayIndex = 0;
-			state.replayLive = false;
-			state.replayPlaying = true;
-			syncCanvasLens();
-			scheduleReplayTick();
-		}
-	});
-	$("replaySlider")?.addEventListener("input", (ev) => {
-		stopReplay();
-		state.replayIndex = Number(ev.target.value) || 0;
-		state.replayLive = state.replayIndex >= state.boardEntries.length - 1;
-		syncCanvasLens();
-	});
-	$("replayLiveBtn")?.addEventListener("click", () => {
-		stopReplay();
-		state.replayLive = true;
-		state.replayIndex = Math.max(0, state.boardEntries.length - 1);
-		syncCanvasLens();
-	});
+	};
+	$("replayFirst")?.addEventListener("click", () => seek(0));
+	$("replayPrev")?.addEventListener("click", () => seek(state.replayIndex - 1));
+	$("replayNext")?.addEventListener("click", () => seek(state.replayIndex + 1, true));
+	$("replayPlay")?.addEventListener("click", toggleReplayPlayback);
+	$("replaySlider")?.addEventListener("input", (ev) => seek(Number(ev.target.value) || 0, true));
+	$("replayLiveBtn")?.addEventListener("click", () => seek(state.boardEntries.length - 1, true));
 
 	// Quick Broadcast input on Canvas
-	const sendQuickSteer = async () => {
-		const inp = $("quickSteerInput");
-		const msg = inp?.value.trim();
-		if (!msg) return;
-		const boardId = state.selectedBoardId || "default";
-		const ok = await runUiAction({ action: "board_post", board_id: boardId, sender: "coordinator", message: msg });
-		if (ok) inp.value = "";
-	};
-	$("quickSteerSend")?.addEventListener("click", sendQuickSteer);
-	$("quickSteerInput")?.addEventListener("keydown", (ev) => {
-		if (ev.key === "Enter") {
-			ev.preventDefault();
-			void sendQuickSteer();
-		}
-	});
+	const quickInput = $("quickSteerInput");
+	wireComposer(quickInput, $("quickSteerSend"), () => submitBoardDraft(quickInput));
 
 	// Timeline controls
 	document.querySelectorAll(".tl-range-btn").forEach((btn) => {
@@ -1784,7 +2339,7 @@ function wireEvents() {
 	// Board filters
 	$("boardSearch")?.addEventListener("input", (ev) => {
 		state.boardSearch = ev.target.value;
-		renderBoardLens(true);
+		renderBoardLens();
 	});
 	$("boardFilterToggle")?.addEventListener("click", () => {
 		state.boardFiltersOpen = !state.boardFiltersOpen;
@@ -1799,7 +2354,7 @@ function wireEvents() {
 		];
 		openGlassMenu($("boardFromBtn"), items, (v) => {
 			state.boardFrom = v;
-			renderBoardLens(true);
+			renderBoardLens();
 		});
 	});
 	$("boardToBtn")?.addEventListener("click", (ev) => {
@@ -1810,28 +2365,27 @@ function wireEvents() {
 		];
 		openGlassMenu($("boardToBtn"), items, (v) => {
 			state.boardTo = v;
-			renderBoardLens(true);
+			renderBoardLens();
 		});
 	});
+	const boardFeed = $("boardFeed");
+	boardFeed?.addEventListener("scroll", () => {
+		if (state.lens !== "board") return;
+		state.boardNearBottom = boardIsNearBottom(boardFeed);
+		if (state.boardNearBottom && state.unreadBoardCount) {
+			state.unreadBoardCount = 0;
+			renderBoardJump();
+		}
+	}, { passive: true });
+	$("boardJumpNew")?.addEventListener("click", () => jumpToLatestBoardPost());
 	$("boardFollow")?.addEventListener("change", (ev) => {
 		state.boardFollow = ev.target.checked;
+		if (state.boardFollow) jumpToLatestBoardPost();
 	});
 
-	const sendBoardComposer = async () => {
-		const inp = $("composerInput");
-		const msg = inp?.value.trim();
-		if (!msg) return;
-		const boardId = state.selectedBoardId || "default";
-		const ok = await runUiAction({ action: "board_post", board_id: boardId, sender: "coordinator", message: msg });
-		if (ok) inp.value = "";
-	};
-	$("composerSend")?.addEventListener("click", sendBoardComposer);
-	$("composerInput")?.addEventListener("keydown", (ev) => {
-		if (ev.key === "Enter" && !ev.shiftKey) {
-			ev.preventDefault();
-			void sendBoardComposer();
-		}
-	});
+	const boardInput = $("composerInput");
+	boardInput?.addEventListener("input", resizeBoardComposer);
+	wireComposer(boardInput, $("composerSend"), () => submitBoardDraft(boardInput), true);
 
 	// Drawer controls
 	$("drawerClose")?.addEventListener("click", closeDrawer);
@@ -1840,49 +2394,61 @@ function wireEvents() {
 	});
 	document.querySelectorAll(".drawer-tab").forEach((btn) => {
 		btn.addEventListener("click", () => {
+			if (btn.dataset.dtab === state.drawerTab) return;
+			clearDrawerAbort();
 			state.drawerTab = btn.dataset.dtab;
-			renderDrawer(true);
+			renderDrawer();
 			if (state.drawerTab === "diff") void refreshDrawerDetail(true);
 		});
 	});
 
 	// Keyboard ergonomics
 	window.addEventListener("keydown", (ev) => {
-		const tag = ev.target?.tagName;
-		const typing = tag === "INPUT" || tag === "TEXTAREA";
+		if (ev.isComposing || ev.defaultPrevented) return;
+		const menuOpen = isPopoverOpen("glassMenu");
+		const helpOpen = isPopoverOpen("helpPopover");
 		if (ev.key === "Escape") {
-			closeGlassMenu();
-			if (state.drawerAgentId) closeDrawer();
+			if (menuOpen) closeGlassMenu(true);
+			else if (helpOpen) setHelpOpen(false, true);
+			else if (state.drawerAbortTimer !== null) clearDrawerAbort();
+			else if (state.drawerAgentId) closeDrawer();
+			else if (state.replayMode) exitReplay();
 			else if (state.tickerExpanded) {
 				state.tickerExpanded = false;
-				updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
-			} else if (state.replayMode) {
-				$("replayExitBtn")?.click();
-			}
+				syncCanvasLens();
+			} else return;
+			ev.preventDefault();
 			return;
 		}
-		if (typing) return;
+		if (menuOpen || state.drawerAgentId || ev.target?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+		if (ev.key === "?") {
+			ev.preventDefault();
+			setHelpOpen(!helpOpen, helpOpen);
+			return;
+		}
+		if (helpOpen) return;
 		if (ev.key === "1") switchLens("canvas");
 		else if (ev.key === "2") switchLens("timeline");
 		else if (ev.key === "3") switchLens("territory");
 		else if (ev.key === "4") switchLens("board");
 		else if (ev.key === "f" || ev.key === "F") canvasEngine?.fitToContent();
 		else if (ev.key === "r" || ev.key === "R") {
-			if (state.lens === "canvas" && state.boardEntries.length > 0) {
-				state.replayMode = !state.replayMode;
-				updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+			if (state.lens === "canvas") {
+				if (state.replayMode) exitReplay();
+				else enterReplay();
 			}
 		} else if (ev.key === " ") {
-			if (state.lens === "canvas" && state.boardEntries.length > 1) {
+			const interactive = "button, a, input, textarea, select, [contenteditable=true]";
+			if (ev.target?.closest?.(interactive) || document.activeElement?.closest?.(interactive)) return;
+			if (!ev.repeat && state.lens === "canvas" && state.boardEntries.length > 1) {
 				ev.preventDefault();
-				if (!state.replayMode) state.replayMode = true;
-				$("replayPlay")?.click();
+				if (!state.replayMode) enterReplay();
+				toggleReplayPlayback();
 			}
 		} else if (ev.key === "/") {
 			ev.preventDefault();
 			if (state.lens === "canvas") {
-				state.replayMode = false;
-				updateCanvasControls(state.boardEntries, state.boardEntries[state.replayIndex] || null);
+				exitReplay();
 				$("quickSteerInput")?.focus();
 			} else if (state.lens === "board") {
 				$("boardSearch")?.focus();
@@ -1890,14 +2456,18 @@ function wireEvents() {
 		}
 	});
 
+	window.addEventListener("scroll", () => showHoverCard(null, null), { capture: true, passive: true });
+
 	// Only re-layout Timeline / Territory on window resize (Canvas is handled cleanly by ResizeObserver!)
 	let resizeTimer = null;
 	window.addEventListener("resize", () => {
 		closeGlassMenu();
+		showHoverCard(null, null);
 		if (resizeTimer) clearTimeout(resizeTimer);
 		resizeTimer = setTimeout(() => {
 			if (state.lens === "timeline") renderTimelineLens(true);
 			else if (state.lens === "territory") renderTerritoryLens(true);
+			else if (state.lens === "board") resizeBoardComposer();
 		}, 140);
 	});
 }
@@ -1906,7 +2476,7 @@ function wireEvents() {
 
 app.ontoolinput = () => {};
 app.ontoolresult = (result) => {
-	if (result?.structuredContent) applySnapshot(result.structuredContent);
+	if (!result?.isError && result?.structuredContent) applySnapshot(result.structuredContent, true);
 };
 app.onhostcontextchanged = (ctx) => {
 	if (ctx?.theme) applyDocumentTheme(ctx.theme);
@@ -1914,6 +2484,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 wireEvents();
+renderAll();
 
 (async () => {
 	try {
@@ -1925,7 +2496,9 @@ wireEvents();
 	} catch {
 		/* standalone preview fallback */
 	}
-	await pollSnapshot();
-	await pollBoard();
-	scheduleNextPoll();
+	try {
+		await refreshLiveData();
+	} finally {
+		scheduleNextPoll();
+	}
 })();

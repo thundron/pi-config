@@ -360,6 +360,7 @@ async function runSingleChildInvocation({
   resolvedModel,
   role,
   effectiveCwd,
+  repoCwd,
   worktree,
   runId,
   agentId,
@@ -397,6 +398,10 @@ async function runSingleChildInvocation({
     thinking: resolvedModel.thinking,
   });
 
+  const resolvedRepoCwd = repoCwd || (process.env.PI_REPO_CWD || "").trim() || effectiveCwd;
+  const envBoardId = (process.env.PI_BOARD_ID || "").trim() || undefined;
+  const envThread = (process.env.PI_THREAD || "").trim() || undefined;
+
   writeFileSync(join(agentDirOut, "instruction.md"), `${instruction}\n`);
   writeFileSync(
     join(agentDirOut, "agent.json"),
@@ -410,6 +415,9 @@ async function runSingleChildInvocation({
       thinking: resolvedModel.thinking,
       role,
       cwd: effectiveCwd,
+      repo_cwd: resolvedRepoCwd,
+      board_id: envBoardId,
+      thread: envThread,
       worktree: worktree ? worktree.wtPath : undefined,
       branch: worktree ? worktree.branch : undefined,
       timeoutMs,
@@ -1144,6 +1152,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     resolvedModel: activeModel,
     role: opts.role,
     effectiveCwd,
+    repoCwd: baseCwd,
     worktree,
     runId,
     agentId: cascadePlan ? `${agentId}-s1` : agentId,
@@ -1283,6 +1292,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         resolvedModel: activeModel,
         role: opts.role,
         effectiveCwd,
+        repoCwd: baseCwd,
         worktree,
         runId,
         agentId: `${agentId}-s2`,
@@ -1413,6 +1423,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         resolvedModel: activeModel,
         role: opts.role,
         effectiveCwd,
+        repoCwd: baseCwd,
         worktree,
         runId,
         agentId: `${agentId}-failover`,
@@ -1492,6 +1503,9 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     thinking: activeModel.thinking,
     role: opts.role,
     cwd: effectiveCwd,
+    repo_cwd: baseCwd,
+    board_id: (process.env.PI_BOARD_ID || "").trim() || undefined,
+    thread: (process.env.PI_THREAD || "").trim() || undefined,
     session_file: opts.sessionFile,
     worktree: worktree ? worktree.wtPath : undefined,
     branch: worktree ? worktree.branch : undefined,

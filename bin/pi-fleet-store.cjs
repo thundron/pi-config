@@ -292,7 +292,11 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
       if (stateDoc) {
         try { stateMtimeMs = statSync(join(aDir, "state.json")).mtimeMs; } catch { /* ignore */ }
       }
-      try { eventsBytes = statSync(join(aDir, "events.jsonl")).size; } catch { /* ignore */ }
+      try {
+        eventsBytes = statSync(join(aDir, "events.jsonl")).size;
+      } catch {
+        try { eventsBytes = statSync(join(aDir, "events.jsonl.zst")).size; } catch { /* ignore */ }
+      }
       const livePeek = alive ? peekRunningEventsTail(join(aDir, "events.jsonl")) : { lastTool: undefined, streaming: false };
       const rawWallMs = (stateDoc && typeof stateDoc.wall_ms === "number" && stateDoc.wall_ms > 0) ? stateDoc.wall_ms : 0;
       const endedMs = stateDoc && status !== "idle" ? (stateMtimeMs || entry.mtimeMs) : (alive ? undefined : entry.mtimeMs);
@@ -309,7 +313,10 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
         role: (stateDoc && stateDoc.role) || (agentDoc && agentDoc.role),
         model,
         task_title: extractTaskTitle(instHead, agentIdResolved),
+        thread: (stateDoc && stateDoc.thread) || (agentDoc && agentDoc.thread) || undefined,
         cwd: (stateDoc && stateDoc.cwd) || (agentDoc && agentDoc.cwd),
+        repo_cwd: (stateDoc && (stateDoc.repo_cwd || stateDoc.repoCwd)) || (agentDoc && (agentDoc.repo_cwd || agentDoc.repoCwd)) || undefined,
+        board_id: (stateDoc && (stateDoc.board_id || stateDoc.boardId)) || (agentDoc && (agentDoc.board_id || agentDoc.boardId)) || undefined,
         worktree: (stateDoc && stateDoc.worktree) || (agentDoc && agentDoc.worktree),
         branch: (stateDoc && stateDoc.branch) || (agentDoc && agentDoc.branch),
         allow_write: (agentDoc && agentDoc.allowWrite) || [],
@@ -418,10 +425,15 @@ function listDiskBoards(fleetHome, maxBoards = 20) {
     try {
       const st = statSync(full);
       if (!st.isFile()) continue;
+      const boardId = name.slice(0, -6);
+      const swarmDoc = readJsonSafe(join(getSwarmDir(fleetHome, boardId), "swarm.json"));
+      const boardCwd = swarmDoc && typeof swarmDoc.cwd === "string" && swarmDoc.cwd.trim() ? swarmDoc.cwd.trim() : undefined;
       out.push({
-        board_id: name.slice(0, -6),
+        board_id: boardId,
         bytes: st.size,
         updated_at: new Date(st.mtimeMs).toISOString(),
+        cwd: boardCwd,
+        repo_cwd: boardCwd,
         mtime_ms: st.mtimeMs,
       });
     } catch {
@@ -429,7 +441,12 @@ function listDiskBoards(fleetHome, maxBoards = 20) {
     }
   }
   out.sort((a, b) => b.mtime_ms - a.mtime_ms);
-  return out.slice(0, maxBoards).map(({ board_id, bytes, updated_at }) => ({ board_id, bytes, updated_at }));
+  return out.slice(0, maxBoards).map(({ board_id, bytes, updated_at, cwd, repo_cwd }) => ({
+    board_id,
+    bytes,
+    updated_at,
+    ...(cwd ? { cwd, repo_cwd } : {}),
+  }));
 }
 
 // ── Per-workspace swarm state (~/.pi/fleet/swarms/<swarmId>/) ────────────────

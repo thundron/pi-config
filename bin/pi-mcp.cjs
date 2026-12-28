@@ -840,6 +840,7 @@ function createMcpDispatcher(options = {}) {
       task_title: rec.taskTitle || rec.id,
       thread: rec.thread || rec.boardId || rec.role || "General",
       cwd: rec.cwd,
+      repo_cwd: rec.cwd,
       board_id: rec.boardId,
       session_file: rec.sessionFile,
       allow_write: rec.allowWrite && rec.allowWrite.length > 0 ? rec.allowWrite : undefined,
@@ -892,11 +893,16 @@ function createMcpDispatcher(options = {}) {
       childEnv.PI_BOARD_FILE = boardFile;
       childEnv.PI_BOARD_AGENT_ID = agentId;
       childEnv.PI_BOARD_START_OFFSET = String(boardStartOffset);
+      childEnv.PI_BOARD_ID = spec.boardId;
     } else {
       delete childEnv.PI_BOARD_FILE;
       delete childEnv.PI_BOARD_AGENT_ID;
       delete childEnv.PI_BOARD_START_OFFSET;
+      delete childEnv.PI_BOARD_ID;
     }
+    childEnv.PI_REPO_CWD = baseCwd;
+    if (spec.thread) childEnv.PI_THREAD = spec.thread;
+    else delete childEnv.PI_THREAD;
 
     const child = spawnChildFn(cliArgs, { cwd: baseCwd, env: childEnv });
     if (child.stdin) {
@@ -1841,6 +1847,7 @@ function createMcpDispatcher(options = {}) {
           status: a.status,
           role: a.role,
           cwd: a.cwd,
+          repo_cwd: a.repo_cwd || a.cwd,
           worktree: a.worktree,
           branch: a.branch,
           allow_write: a.allow_write || [],
@@ -1967,7 +1974,7 @@ function createMcpDispatcher(options = {}) {
     const includeDiff = Boolean(rawArgs && rawArgs.include_diff);
 
     const liveRec = agents.get(agentId);
-    if (liveRec && (!runId || !liveRec.runId || liveRec.runId === runId)) {
+    if (liveRec && (!runId || liveRec.runId === runId)) {
       const ev = readWorkerEventsRange(liveRec.eventsPath, eventsOffset);
       // Only spawn git.exe when the user is actually inspecting the Scoped Diff tab!
       const git = includeDiff ? await collectScopedGitSummary(liveRec, true) : undefined;
