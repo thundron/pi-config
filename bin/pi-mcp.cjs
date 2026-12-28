@@ -28,6 +28,7 @@ const {
 } = require("node:fs");
 const { homedir } = require("node:os");
 const { dirname, extname, isAbsolute, join, relative, resolve } = require("node:path");
+const { fileURLToPath } = require("node:url");
 const {
   getBoardFilePath,
   readBoardRange,
@@ -42,9 +43,11 @@ const {
   readSwarmMembers: readSwarmMembersOnDisk,
   readSwarmPlan: readSwarmPlanOnDisk,
   readTailFileBounded,
+  readUiPrefs,
   readWorkerEventsRange,
   upsertSwarmMember: upsertSwarmMemberOnDisk,
   upsertSwarmPlan: upsertSwarmPlanOnDisk,
+  writeUiPrefs,
 } = require("./pi-fleet-store.cjs");
 const {
   DEFAULT_BOARD_READ_LIMIT,
@@ -616,6 +619,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         board_id: { type: "string", description: "Optional shared board ID to focus initially." },
+        cwd: { type: "string", description: "Optional workspace path to focus initially." },
         agent_id: { type: "string", description: "Optional worker agent_id to inspect initially." },
         title: { type: "string", description: "Optional human-readable swarm/sprint title for the Overview header." },
         goal: { type: "string", description: "Optional 1-2 line sprint goal shown in the Overview GOAL card." },
@@ -678,14 +682,15 @@ const TOOL_DEFINITIONS = [
   {
     name: "pi_ui_action",
     title: "Pi Swarm control action",
-    description: "App-only: execute a user control action from the Pi Swarm UI (board_post, send_input, resume, abort, abort_all, close, close_all).",
+    description: "App-only: execute a user control action from the Pi Swarm UI (board_post, send_input, resume, abort, abort_all, close, close_all, set_workspace).",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
-        action: { type: "string", enum: ["board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all"] },
+        action: { type: "string", enum: ["board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all", "set_workspace"] },
         agent_id: { type: "string" },
         board_id: { type: "string" },
+        workspace: { type: "string" },
         sender: { type: "string" },
         message: { type: "string" },
         instruction: { type: "string" },
@@ -701,11 +706,43 @@ function createMcpDispatcher(options = {}) {
   const agentDir = options.agentDir || getAgentDir();
   const uiAppHtmlPath = options.uiAppHtmlPath || undefined;
   const spawnChildFn = options.spawnChildFn || defaultSpawnSubagentProcess;
+  const sendClientRequest = typeof options.sendClientRequest === "function" ? options.sendClientRequest : null;
   const agents = new Map();
   const coordinatorBoardCursors = new Map();
   const boardSeqCounters = new Map();
   const swarmMeta = { title: "", goal: "" };
+  let clientSupportsRoots = false;
+  let hostWorkspaceRoots = [];
   let seqCounter = 0;
+
+  function parseRootUriToPath(uri) {
+    if (typeof uri !== "string" || !uri.trim()) return "";
+    const trimmed = uri.trim();
+    if (trimmed.startsWith("file://")) {
+      try {
+        return fileURLToPath(trimmed);
+      } catch {
+        return "";
+      }
+    }
+    return isAbsolute(trimmed) ? trimmed : "";
+  }
+
+  async function refreshHostRoots() {
+    if (!clientSupportsRoots || !sendClientRequest) return;
+    try {
+      const res = await sendClientRequest("roots/list", {}, 2500);
+      const rawRoots = Array.isArray(res && res.roots) ? res.roots : [];
+      const paths = [];
+      for (const r of rawRoots) {
+        const p = parseRootUriToPath(r && r.uri);
+        if (p && !paths.includes(p)) paths.push(p);
+      }
+      hostWorkspaceRoots = paths;
+    } catch {
+      /* host does not answer roots/list */
+    }
+  }
 
   // Bind shared per-workspace swarm store to fleetHome
   const ensureSwarmRecord = (swarmId, cwd) => ensureSwarmRecordOnDisk(fleetHome, swarmId, cwd);
@@ -1892,10 +1929,28 @@ function createMcpDispatcher(options = {}) {
     const activeBoardId = boards[0] ? boards[0].board_id : deriveSwarmSlug(firstCwd, "");
     const activePlan = readSwarmPlan(activeBoardId);
     const activeMembers = readSwarmMembers(activeBoardId);
+    const uiPrefs = readUiPrefs(fleetHome);
+    const hostWorkspaces = [...hostWorkspaceRoots];
+    if (hostWorkspaces.length === 0) {
+      // Only include process.cwd() as a host hint when it matches an existing known workspace/board.
+      const procCwd = resolve(process.cwd()).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      const knownPaths = new Set();
+      for (const a of recentAgents) {
+        const p = String(a.repo_cwd || a.cwd || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        if (p) knownPaths.add(p);
+      }
+      for (const b of boards) {
+        const p = String(b.repo_cwd || b.cwd || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        if (p) knownPaths.add(p);
+      }
+      if (knownPaths.has(procCwd)) hostWorkspaces.push(resolve(process.cwd()));
+    }
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
       active_board_id: activeBoardId,
+      host_workspaces: hostWorkspaces,
+      ui_prefs: uiPrefs,
       meta: {
         title: (activePlan && activePlan.goal && activePlan.goal.title) || swarmMeta.title || workspaceName || "Pi Swarm",
         goal: (activePlan && activePlan.goal && activePlan.goal.line) || swarmMeta.goal || "",
@@ -1940,6 +1995,7 @@ function createMcpDispatcher(options = {}) {
     }
     const snap = buildUiSnapshot(true);
     const focusBoard = rawArgs && typeof rawArgs.board_id === "string" ? rawArgs.board_id.trim() : undefined;
+    const focusCwd = rawArgs && typeof rawArgs.cwd === "string" ? rawArgs.cwd.trim() : undefined;
     const focusAgent = rawArgs && typeof rawArgs.agent_id === "string" ? rawArgs.agent_id.trim() : undefined;
     const text =
       `Pi Swarm UI ready — ${snap.kpis.active}/${snap.kpis.max_concurrent} active ` +
@@ -1949,6 +2005,7 @@ function createMcpDispatcher(options = {}) {
       text,
       structuredContent: {
         focus_board_id: focusBoard,
+        focus_cwd: focusCwd,
         focus_agent_id: focusAgent,
         ...snap,
       },
@@ -2082,6 +2139,15 @@ function createMcpDispatcher(options = {}) {
     const checked = validateUiActionArgs(rawArgs);
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
     const { action, params } = checked;
+    if (action === "set_workspace") {
+      const selectedWorkspace = typeof params.workspace === "string" ? params.workspace.trim() : "";
+      const saved = writeUiPrefs(fleetHome, { selected_workspace: selectedWorkspace });
+      return {
+        isError: false,
+        text: "Action set_workspace ok",
+        structuredContent: { action, selected_workspace: selectedWorkspace, ui_prefs: saved },
+      };
+    }
     let res;
     if (action === "board_post") res = handlePiBoardPost(params);
     else if (action === "send_input") res = await handlePiSendInput(params);
@@ -2123,10 +2189,16 @@ function createMcpDispatcher(options = {}) {
   }
 
   async function handleJsonRpcMessage(msg) {
-    if (msg.isNotification) return null;
+    if (msg.isNotification) {
+      if (msg.method === "notifications/initialized" || msg.method === "notifications/roots/list_changed") {
+        void refreshHostRoots();
+      }
+      return null;
+    }
     const { id, method, params } = msg;
 
     if (method === "initialize") {
+      clientSupportsRoots = Boolean(params && params.capabilities && params.capabilities.roots);
       return {
         jsonrpc: "2.0",
         id,
@@ -2248,12 +2320,12 @@ function createMcpDispatcher(options = {}) {
 function runMcpServer(options = {}) {
   const stdin = options.stdin || process.stdin;
   const stdout = options.stdout || process.stdout;
-  const dispatcher = createMcpDispatcher(options);
-
   let closed = false;
   let stdinEnded = false;
   let buffer = Buffer.alloc(0);
+  let serverReqSeq = 0;
   const pendingRequests = new Set();
+  const pendingClientReqs = new Map();
 
   const writeResponse = (obj) => {
     if (closed || !obj) return;
@@ -2264,10 +2336,31 @@ function runMcpServer(options = {}) {
     }
   };
 
+  const sendClientRequest = (method, params = {}, timeoutMs = 2500) => {
+    if (closed) return Promise.reject(new Error("MCP server closed"));
+    const reqId = `srv-${++serverReqSeq}`;
+    return new Promise((resolveReq, rejectReq) => {
+      const timer = setTimeout(() => {
+        pendingClientReqs.delete(reqId);
+        rejectReq(new Error(`Client request "${method}" timed out`));
+      }, timeoutMs);
+      timer.unref?.();
+      pendingClientReqs.set(reqId, {
+        resolve: (val) => { clearTimeout(timer); resolveReq(val); },
+        reject: (err) => { clearTimeout(timer); rejectReq(err); },
+      });
+      writeResponse({ jsonrpc: "2.0", id: reqId, method, params });
+    });
+  };
+
+  const dispatcher = createMcpDispatcher({ ...options, sendClientRequest });
+
   return new Promise((resolveExit) => {
     const finalize = async () => {
       if (closed) return;
       closed = true;
+      for (const [, p] of pendingClientReqs) p.reject(new Error("MCP server closed"));
+      pendingClientReqs.clear();
       await dispatcher.shutdown();
       resolveExit(0);
     };
@@ -2279,6 +2372,21 @@ function runMcpServer(options = {}) {
     };
 
     const processLine = async (line) => {
+      const trimmed = typeof line === "string" ? line.trim() : "";
+      if (trimmed.startsWith("{") && pendingClientReqs.size > 0) {
+        try {
+          const maybeResp = JSON.parse(trimmed);
+          if (maybeResp && typeof maybeResp === "object" && !maybeResp.method && maybeResp.id !== undefined && pendingClientReqs.has(maybeResp.id)) {
+            const pending = pendingClientReqs.get(maybeResp.id);
+            pendingClientReqs.delete(maybeResp.id);
+            if (maybeResp.error) pending.reject(new Error(maybeResp.error.message || "Client error"));
+            else pending.resolve(maybeResp.result);
+            return;
+          }
+        } catch {
+          /* fall through to parseJsonRpcLine */
+        }
+      }
       const parsed = parseJsonRpcLine(line);
       if (!parsed.ok) {
         if (!parsed.ignore) {

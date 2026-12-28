@@ -554,6 +554,32 @@ function upsertSwarmPlan(fleetHome, swarmId, patch, fallbackMeta) {
   }
 }
 
+function readUiPrefs(fleetHome) {
+  const doc = readJsonSafe(join(fleetHome, "ui-prefs.json"));
+  if (!doc || typeof doc !== "object") return {};
+  const out = {};
+  if (typeof doc.selected_workspace === "string") out.selected_workspace = doc.selected_workspace;
+  if (typeof doc.updated_at === "string") out.updated_at = doc.updated_at;
+  return out;
+}
+
+function writeUiPrefs(fleetHome, patch) {
+  try {
+    mkdirSync(fleetHome, { recursive: true });
+    const existing = readUiPrefs(fleetHome);
+    const next = {
+      version: 1,
+      ...existing,
+      ...(patch && typeof patch === "object" ? patch : {}),
+      updated_at: new Date().toISOString(),
+    };
+    writeFileSync(join(fleetHome, "ui-prefs.json"), `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    return next;
+  } catch {
+    return {};
+  }
+}
+
 module.exports = {
   MAX_EVENTS_WINDOW_BYTES,
   getAgentDir,
@@ -575,4 +601,6 @@ module.exports = {
   upsertSwarmMember,
   readSwarmPlan,
   upsertSwarmPlan,
+  readUiPrefs,
+  writeUiPrefs,
 };

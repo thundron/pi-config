@@ -33,6 +33,8 @@ const state = {
 	expandAll: true,
 	replayMode: false,
 	selectedWorkspace: "", // "" = All / auto (only switchable when 2+ distinct workspaces exist)
+	workspaceUserChosen: false,
+	lastHostWorkspaceId: "",
 
 	// Timeline lens controls
 	timelineRange: "wave",
@@ -479,6 +481,61 @@ function getAllAgentsById(agentId) {
 
 function workspaceKeyForAgent(a) {
 	return getSnapshotCache().workspaceKeys.get(a) || normalizeRepoKey(a?.repo_cwd || a?.cwd, a?.worktree);
+}
+
+function matchWorkspaceByPath(workspaces, rawPath) {
+	const key = normalizeRepoKey(rawPath);
+	if (!key) return "";
+	const exact = workspaces.find((w) => w.id === key);
+	if (exact) return exact.id;
+	const related = workspaces.find((w) => key.startsWith(`${w.id}/`) || w.id.startsWith(`${key}/`));
+	return related ? related.id : "";
+}
+
+function matchWorkspaceByBoard(snap, workspaces, byWorkspace, boardId) {
+	const low = String(boardId || "").trim().toLowerCase();
+	if (!low) return "";
+	const boardMeta = (snap?.boards || []).find((b) => String(b?.board_id || "").toLowerCase() === low);
+	if (boardMeta) {
+		const byMeta = matchWorkspaceByPath(workspaces, boardMeta.repo_cwd || boardMeta.cwd);
+		if (byMeta) return byMeta;
+	}
+	for (const w of workspaces) {
+		const runs = byWorkspace.get(w.id)?.allRuns || [];
+		if (runs.some((a) => String(a.board_id || "").toLowerCase() === low)) return w.id;
+	}
+	return "";
+}
+
+function resolveHostWorkspaceId(snap, workspaces) {
+	const roots = Array.isArray(snap?.host_workspaces) ? snap.host_workspaces : [];
+	for (const r of roots) {
+		const id = matchWorkspaceByPath(workspaces, r);
+		if (id) return id;
+	}
+	return "";
+}
+
+function resolveDefaultWorkspace(snap, fromOpenUi = false) {
+	const { workspaces, byWorkspace } = getSnapshotCache(snap);
+	if (workspaces.length < 2) return "";
+	if (fromOpenUi && snap?.focus_cwd) {
+		const byFocusCwd = matchWorkspaceByPath(workspaces, snap.focus_cwd);
+		if (byFocusCwd) return byFocusCwd;
+	}
+	if (fromOpenUi && snap?.focus_board_id) {
+		const byFocusBoard = matchWorkspaceByBoard(snap, workspaces, byWorkspace, snap.focus_board_id);
+		if (byFocusBoard) return byFocusBoard;
+	}
+	const hostWs = resolveHostWorkspaceId(snap, workspaces);
+	if (hostWs) return hostWs;
+	if (typeof snap?.ui_prefs?.selected_workspace === "string") {
+		const pref = snap.ui_prefs.selected_workspace;
+		if (pref === "") return "";
+		const byPref = matchWorkspaceByPath(workspaces, pref);
+		if (byPref) return byPref;
+	}
+	return (workspaces.find((w) => w.active > 0) || workspaces[0])?.id || "";
 }
 
 function resolveActiveBoardId(snap, preferPinned = false) {
@@ -2049,8 +2106,36 @@ function applySnapshot(snap, fromOpenUi = false) {
 	if (!snap || snap.error) return false;
 	state.snapshot = snap;
 	state.snapshotStale = false;
+	const { workspaces } = getSnapshotCache(snap);
 	const hasFocusBoard = Boolean(fromOpenUi && snap.focus_board_id);
+	const hasExplicitFocus = Boolean(fromOpenUi && (snap.focus_cwd || snap.focus_board_id));
 	if (hasFocusBoard) state.pinnedBoardId = snap.focus_board_id;
+
+	const hostWs = workspaces.length >= 2 ? resolveHostWorkspaceId(snap, workspaces) : "";
+	const hostSwitched = Boolean(hostWs && state.lastHostWorkspaceId && hostWs !== state.lastHostWorkspaceId);
+	if (hostWs) state.lastHostWorkspaceId = hostWs;
+
+	if (workspaces.length < 2) {
+		if (state.selectedWorkspace && !workspaces.some((w) => w.id === state.selectedWorkspace)) {
+			state.selectedWorkspace = "";
+		}
+	} else {
+		if (state.selectedWorkspace && !workspaces.some((w) => w.id === state.selectedWorkspace)) {
+			state.selectedWorkspace = "";
+			state.workspaceUserChosen = false;
+		}
+		if (hasExplicitFocus) {
+			state.selectedWorkspace = resolveDefaultWorkspace(snap, true);
+			state.workspaceUserChosen = true;
+		} else if (hostSwitched) {
+			state.selectedWorkspace = hostWs;
+			state.workspaceUserChosen = true;
+		} else if (!state.workspaceUserChosen) {
+			state.selectedWorkspace = resolveDefaultWorkspace(snap, fromOpenUi);
+			state.workspaceUserChosen = true;
+		}
+	}
+
 	const targetBoard = resolveActiveBoardId(snap, hasFocusBoard);
 	const changedBoard = switchBoardScope(targetBoard);
 	if (fromOpenUi && snap.focus_agent_id) void openDrawer(snap.focus_agent_id);
@@ -2234,6 +2319,8 @@ function wireEvents() {
 			})),
 		];
 		openGlassMenu($("swarmTitle"), items, (v) => {
+			state.workspaceUserChosen = true;
+			void app.callServerTool({ name: "pi_ui_action", arguments: { action: "set_workspace", workspace: v } }).catch(() => {});
 			if (v === state.selectedWorkspace) return;
 			state.selectedWorkspace = v;
 			if (state.drawerAgentId) closeDrawer();

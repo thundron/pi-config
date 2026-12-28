@@ -37,7 +37,7 @@ const BLOCKED_NATIVE_TOOLS = new Set(["invoke_subagent", "swarm", "run_workflow"
 const VALID_ROLES = new Set(["explorer", "worker", "awaiter"]);
 const VALID_SEND_BEHAVIORS = new Set(["steer", "follow_up", "prompt"]);
 const VALID_UI_ACTIONS = new Set([
-  "board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all",
+  "board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all", "set_workspace",
 ]);
 const UI_RESOURCE_URI = "ui://pi-orchestrator/app.html";
 const UI_RESOURCE_MIME = "text/html;profile=mcp-app";

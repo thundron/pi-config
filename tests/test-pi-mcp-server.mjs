@@ -637,6 +637,75 @@ try {
 	// Newest agent (hist-41) MUST be in recent_agents (at index 0), NOT buried behind hist-0!
 	assert.equal(snapOrder.structuredContent.recent_agents[0].agent_id, "hist-41");
 
+	// 12. Focused workspace discovery (MCP roots/list + notifications/roots/list_changed) + set_workspace persistence + pi_open_ui(cwd)
+	{
+		const { pathToFileURL } = await import("node:url");
+		const { PassThrough } = await import("node:stream");
+		const { runMcpServer } = require("../bin/pi-mcp.cjs");
+		const rootsIn = new PassThrough();
+		const rootsOut = new PassThrough();
+		const rootsFleet = join(scratch, "fleet-roots");
+		mkdirSync(rootsFleet, { recursive: true });
+		const rootA = join(scratch, "repo-alpha");
+		const rootB = join(scratch, "repo-beta");
+		mkdirSync(rootA, { recursive: true });
+		mkdirSync(rootB, { recursive: true });
+		let activeRoot = rootA;
+		const received = new Map();
+		let outBuf = "";
+		rootsOut.setEncoding("utf8");
+		rootsOut.on("data", (chunk) => {
+			outBuf += chunk;
+			let nl = outBuf.indexOf("\n");
+			while (nl !== -1) {
+				const line = outBuf.slice(0, nl).trim();
+				outBuf = outBuf.slice(nl + 1);
+				if (line) {
+					const msg = JSON.parse(line);
+					if (msg.method === "roots/list" && msg.id !== undefined) {
+						rootsIn.write(`${JSON.stringify({
+							jsonrpc: "2.0",
+							id: msg.id,
+							result: { roots: [{ uri: pathToFileURL(activeRoot).href, name: "active" }] },
+						})}\n`);
+					} else if (msg.id !== undefined) {
+						received.set(msg.id, msg);
+					}
+				}
+				nl = outBuf.indexOf("\n");
+			}
+		});
+		const srvDone = runMcpServer({ stdin: rootsIn, stdout: rootsOut, fleetHome: rootsFleet });
+		const rpc = async (id, method, params) => {
+			rootsIn.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+			const deadline = Date.now() + 3000;
+			while (!received.has(id) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+			return received.get(id);
+		};
+		const initR = await rpc(1, "initialize", { protocolVersion: "2025-03-26", capabilities: { roots: { listChanged: true } } });
+		assert.ok(initR?.result?.serverInfo);
+		rootsIn.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+		await new Promise((r) => setTimeout(r, 100));
+		const snapA = await rpc(2, "tools/call", { name: "pi_ui_snapshot", arguments: { include_disk_runs: false } });
+		assert.deepEqual(snapA.result.structuredContent.host_workspaces, [rootA]);
+		// Simulate host switching focused project via notifications/roots/list_changed
+		activeRoot = rootB;
+		rootsIn.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed", params: {} })}\n`);
+		await new Promise((r) => setTimeout(r, 100));
+		const snapB = await rpc(3, "tools/call", { name: "pi_ui_snapshot", arguments: { include_disk_runs: false } });
+		assert.deepEqual(snapB.result.structuredContent.host_workspaces, [rootB]);
+		// Persist UI workspace preference via set_workspace
+		const setWs = await rpc(4, "tools/call", { name: "pi_ui_action", arguments: { action: "set_workspace", workspace: rootA } });
+		assert.equal(setWs.result.structuredContent.selected_workspace, rootA);
+		const snapPref = await rpc(5, "tools/call", { name: "pi_ui_snapshot", arguments: { include_disk_runs: false } });
+		assert.equal(snapPref.result.structuredContent.ui_prefs.selected_workspace, rootA);
+		// Explicit pi_open_ui({ cwd }) returns focus_cwd
+		const openRes = await rpc(6, "tools/call", { name: "pi_open_ui", arguments: { cwd: rootA } });
+		assert.equal(openRes.result.structuredContent.focus_cwd, rootA);
+		rootsIn.end();
+		await srvDone;
+	}
+
 	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");
 } finally {
 	try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore Windows handle release lag */ }
