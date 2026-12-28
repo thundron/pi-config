@@ -1495,7 +1495,7 @@ async function executeSubagentRun(parsed, agentDir, routing) {
   // Guarded 1-shot retry on transient network/WebSocket drops (e.g. WebSocket closed 1006).
   // Preserves worktree edits (NO git reset!) and resumes the exact same --session file so
   // completed tool edits remain in transcript history and are never duplicated.
-  const TRANSIENT_SOCKET_ERR_RE = /WebSocket\s+(?:closed\s+1006|error)|ECONNRESET|ETIMEDOUT|socket hang up/i;
+  const TRANSIENT_SOCKET_ERR_RE = /WebSocket\s+(?:closed\s+1006|error)|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed/i;
   const hasValidSessionTail = (fp) => {
     if (!fp || !existsSync(fp)) return false;
     try {
@@ -1523,7 +1523,9 @@ async function executeSubagentRun(parsed, agentDir, routing) {
       id: agentId,
       message: `transient socket drop (${String(execRes.error || "").slice(0, 80)}); retrying once${resumeExisting ? " via warm session" : ""}`,
     });
-    await new Promise((r) => setTimeout(r, 3_000));
+    const rawBackoff = Number(process.env.PI_WS_RETRY_BACKOFF_MS);
+    const backoffMs = Number.isFinite(rawBackoff) && rawBackoff >= 0 && rawBackoff <= 30_000 ? rawBackoff : 3_000;
+    if (backoffMs > 0) await new Promise((r) => setTimeout(r, backoffMs));
     const retryDir = join(runDir, "agents", `${agentId}-ws-retry`);
     const remainingBudgetUsd =
       opts.budgetUsd !== undefined ? Math.max(0.0001, opts.budgetUsd - totalCostUsd) : undefined;

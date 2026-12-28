@@ -763,6 +763,18 @@ try {
 		assert.equal(r3.status, 0);
 		const out3 = JSON.parse(r3.stdout);
 		assert.equal(out3.board_messages.length, 2); // catches both m3 and m4!
+
+		// Duplicate watcher detection: if another live PID is already watching same (board, self, convId), surface duplicate_watcher_pid!
+		const storeW = require("../bin/pi-fleet-store.cjs");
+		storeW.writePresence(wFleet, convB, { board_id: "council", handle: "side-copilot", watcher_pid: process.pid });
+		const rDup = spawnSync(process.execPath, [watchPath, "--board", "council", "--self", "side-copilot", "--board-offset", String(off0), "--fleet-home", wFleet], {
+			encoding: "utf8",
+			env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: convB },
+			timeout: 5000,
+		});
+		assert.equal(rDup.status, 0);
+		const outDup = JSON.parse(rDup.stdout);
+		assert.equal(outDup.duplicate_watcher_pid, process.pid);
 	}
 
 	// 14. Post-restart disk fallback for pi_status / pi_result / pi_resume (including .jsonl.zst decompression & multi-repo disambiguation)
@@ -833,6 +845,22 @@ try {
 		assert.equal(okRes.isError, false);
 		assert.equal(okRes.data.resumed, true);
 		assert.equal(existsSync(sess1), true);
+
+		// Missing guardrail metadata (no agent.json and no members.json) for role=worker MUST refuse unsafe disk resume!
+		const noGuardDir = join(dFleet, "runs", "cli-disk-noguard", "agents", "noguard-w");
+		mkdirSync(noGuardDir, { recursive: true });
+		writeFileSync(join(noGuardDir, "state.json"), JSON.stringify({ id: "noguard-w", run_id: "cli-disk-noguard", status: "done", role: "worker", cwd: repo1, repo_cwd: repo1, board_id: "repo-noguard", session_file: sess1 }));
+		const noGuardRes = await callFresh("pi_resume", { agent_id: "noguard-w", board_id: "repo-noguard", instruction: "try resume" });
+		assert.equal(noGuardRes.isError, true);
+		assert.match(noGuardRes.data.error, /guardrail metadata.*missing/i);
+
+		// Confirm pi_resume schema advertises board_id, cwd, run_id disambiguation fields
+		const { TOOL_DEFINITIONS } = require("../bin/pi-mcp.cjs");
+		const resumeTool = TOOL_DEFINITIONS.find((t) => t.name === "pi_resume");
+		assert.ok(resumeTool?.inputSchema?.properties?.board_id);
+		assert.ok(resumeTool?.inputSchema?.properties?.cwd);
+		assert.ok(resumeTool?.inputSchema?.properties?.run_id);
+
 		await freshDisp.shutdown();
 	}
 
@@ -863,7 +891,21 @@ try {
 			workspacePaths: [ws],
 			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_post", Arguments: { board_id: "victory", sender: "side-copilot", message: "hello" } } },
 		}), {});
-		// 2) Stop with fullyIdle=false and NO live watcher nudges ONCE with decision="continue"
+		// 1b) Daemon-only run_command (IsDaemon=true) does NOT trigger a spurious Stop watcher nudge!
+		assert.deepEqual(runHook({
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			workspacePaths: [ws],
+			toolCall: { name: "run_command", args: { CommandLine: "npm run dev", IsDaemon: true } },
+		}), {});
+		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: false }), { decision: "allow" });
+		// 1c) Non-daemon build run_command sets turn_needs_watch -> Stop nudges ONCE with decision="continue"
+		assert.deepEqual(runHook({
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			workspacePaths: [ws],
+			toolCall: { name: "run_command", args: { CommandLine: "cargo build --release", IsDaemon: false } },
+		}), {});
 		const nudge = runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: false });
 		assert.equal(nudge.decision, "continue");
 		assert.match(nudge.reason, /pi-watch\.cjs.*--board victory --self side-copilot/);

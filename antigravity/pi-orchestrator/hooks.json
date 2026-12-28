@@ -23,7 +23,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "call_mcp_tool",
+        "matcher": "call_mcp_tool|run_command",
         "hooks": [
           {
             "type": "command",

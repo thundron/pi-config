@@ -122,6 +122,7 @@ async function main() {
       store.writePresence(fleetHome, convId, {
         state: "active",
         fully_idle: false,
+        turn_needs_watch: false,
         workspace: primaryWs || pres.workspace,
         last_user_input_hash: inputHash,
       });
@@ -145,20 +146,34 @@ async function main() {
           return;
         }
       }
-    } else if (pres.state !== "finished" && inputHash !== pres.last_user_input_hash) {
+    } else if (pres.state !== "finished") {
       store.writePresence(fleetHome, convId, {
+        turn_needs_watch: false,
         workspace: primaryWs || pres.workspace,
-        last_user_input_hash: inputHash,
+        ...(inputHash !== pres.last_user_input_hash ? { last_user_input_hash: inputHash } : {}),
       });
     }
     process.stdout.write("{}\n");
     return;
   }
 
-  // ── 2. PostToolUse (call_mcp_tool on pi-orchestrator_pi) ───────────────────
+  // ── 2. PostToolUse (call_mcp_tool on pi-orchestrator_pi | run_command) ─────
   if (ev === "PostToolUse") {
     const tc = payload.toolCall || {};
+    const toolName = String(tc.name || "");
     const args = tc.args || {};
+    if (convId && toolName === "run_command") {
+      const pres = store.readPresence(fleetHome, convId);
+      if (pres && pres.board_id) {
+        const cmd = String(args.CommandLine || args.commandLine || "");
+        const isDaemon = Boolean(args.IsDaemon || args.isDaemon);
+        if (!isDaemon && !cmd.includes("pi-watch.cjs")) {
+          store.writePresence(fleetHome, convId, { state: "active", turn_needs_watch: true });
+        }
+      }
+      process.stdout.write("{}\n");
+      return;
+    }
     if (args.ServerName === "pi-orchestrator_pi" && convId) {
       const tn = String(args.ToolName || "");
       const ta = args.Arguments || {};
@@ -168,12 +183,14 @@ async function main() {
         const sender = tn === "pi_board_post" && typeof ta.sender === "string" && ta.sender.trim()
           ? ta.sender.trim().toLowerCase()
           : (pres && pres.handle) || "coordinator";
+        const launchedWork = tn === "pi_spawn" || tn === "pi_resume";
         store.writePresence(fleetHome, convId, {
           board_id: boardId,
           handle: sender,
           workspace: ta.cwd || primaryWs || (pres && pres.workspace),
           state: "active",
           fully_idle: false,
+          ...(launchedWork ? { turn_needs_watch: true } : {}),
           last_tool_step: Number.isInteger(payload.stepIdx) ? payload.stepIdx : undefined,
         });
       }
@@ -197,17 +214,20 @@ async function main() {
       store.writePresence(fleetHome, convId, {
         state: "finished",
         fully_idle: true,
+        turn_needs_watch: false,
         watcher_pid: 0,
       });
       process.stdout.write('{"decision":"allow"}\n');
       return;
     }
     // Background task(s) are still running (`fullyIdle === false`).
-    // If this session is active on a swarm board and forgot to arm pi-watch.cjs, nudge ONCE!
+    // Only nudge if this turn launched non-daemon work (pi_spawn / pi_resume / non-daemon run_command)
+    // and no live pi-watch.cjs watcher is armed — so long-lived dev-server daemons never cause repeat nags!
     const watcherAlive = Number.isInteger(pres.watcher_pid) && pres.watcher_pid > 0 && store.isPidAlive(pres.watcher_pid);
     if (
       !watcherAlive
       && pres.state === "active"
+      && pres.turn_needs_watch === true
       && payload.terminationReason === "NO_TOOL_CALL"
       && !payload.continuationActive
     ) {
@@ -215,11 +235,11 @@ async function main() {
       const reason =
         `You are parking with background task(s) still running while active on board "${pres.board_id}" without an active pi-watch.cjs board watcher. ` +
         `Launch \`node "$env:USERPROFILE\\.local\\bin\\pi-watch.cjs" --board ${pres.board_id} --self ${handle}\` (WaitMsBeforeAsync: 500) before ending your turn so @${handle}/@all alerts wake you immediately (or ignore if intentionally not listening).`;
-      store.writePresence(fleetHome, convId, { state: "waiting_bg", fully_idle: false });
+      store.writePresence(fleetHome, convId, { state: "waiting_bg", fully_idle: false, turn_needs_watch: false });
       process.stdout.write(`${JSON.stringify({ decision: "continue", reason })}\n`);
       return;
     }
-    store.writePresence(fleetHome, convId, { state: "waiting_bg", fully_idle: false });
+    store.writePresence(fleetHome, convId, { state: "waiting_bg", fully_idle: false, turn_needs_watch: false });
     process.stdout.write('{"decision":"allow"}\n');
     return;
   }

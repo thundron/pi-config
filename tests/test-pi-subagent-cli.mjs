@@ -98,6 +98,20 @@ try {
 			"if (args.some((a) => a.includes('MAKE_DIRTY'))) {",
 			"  fs.writeFileSync('dirty.txt', 'uncommitted\\n');",
 			"}",
+			"if (args.some((a) => a.includes('WS_DROP_ONCE'))) {",
+			"  const sIdx = args.indexOf('--session');",
+			"  const sessPath = sIdx >= 0 ? args[sIdx + 1] : '';",
+			"  fs.writeFileSync('preserved-edit.txt', 'kept-across-ws-retry\\n');",
+			"  if (sessPath) fs.writeFileSync(sessPath, JSON.stringify({ type: 'session', ok: true }) + '\\n');",
+			"  process.stdout.write(JSON.stringify({ type: 'tool_execution_start', toolName: 'edit', args: { path: 'preserved-edit.txt' } }) + '\\n');",
+			"  process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'WebSocket closed 1006', usage: { cost: { total: 0.01 } }, content: [] } }) + '\\n');",
+			"  process.exit(1);",
+			"}",
+			"if (args.some((a) => a.includes('Continue from where the connection dropped'))) {",
+			"  const preserved = fs.existsSync('preserved-edit.txt') ? fs.readFileSync('preserved-edit.txt', 'utf8').trim() : 'MISSING';",
+			"  process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', usage: { cost: { total: 0.01 } }, content: [{ type: 'text', text: JSON.stringify({ retried: true, preserved }) }] } }) + '\\n');",
+			"  process.exit(0);",
+			"}",
 			"const payload = {",
 			"  argv: args,",
 			"  cwd: process.cwd(),",
@@ -291,6 +305,26 @@ try {
 		assert.equal(dirtyJson.worktree_cleanup, "WORKTREE_CLEANUP_REQUIRED");
 		assert.equal(existsSync(dirtyJson.worktree), true);
 		runGit(repoDir, "worktree", "remove", "--force", dirtyJson.worktree);
+
+		// 6b. Transient WebSocket closed 1006 triggers 1-shot warm --session retry WITHOUT wiping worktree edits!
+		const wsSess = join(root, "ws-retry-session.jsonl");
+		const wsRes = runWrapper(
+			[
+				"subagent", "run", "--model", "gpt-6.2-sol", "--role", "worker",
+				"--cwd", repoDir, "--worktree-root", wtRoot, "--session", wsSess,
+				"--id", "ws-retry-wt", "--json", "WS_DROP_ONCE simulate socket drop",
+			],
+			{ env: { PI_WS_RETRY_BACKOFF_MS: "0" } },
+		);
+		assert.equal(wsRes.status, 0, wsRes.stderr);
+		const wsJson = JSON.parse(wsRes.stdout);
+		assert.equal(wsJson.status, "done");
+		assert.equal(wsJson.worktree_cleanup, "WORKTREE_CLEANUP_REQUIRED");
+		const innerRetry = JSON.parse(wsJson.result);
+		assert.equal(innerRetry.retried, true);
+		assert.equal(innerRetry.preserved, "kept-across-ws-retry");
+		assert.ok(Array.isArray(wsJson.cascade_trace) && wsJson.cascade_trace.some((s) => s.stage === "ws_retry"));
+		runGit(repoDir, "worktree", "remove", "--force", wsJson.worktree);
 	}
 
 	// 7. `pi --list-models` & `pi --help` stderr routing hints (stdout stays pure; opt-out works)

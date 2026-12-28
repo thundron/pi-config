@@ -23,8 +23,10 @@ const {
 } = require("./pi-board-core.cjs");
 const {
   getFleetHome,
+  isPidAlive,
   peekRunningEventsTail,
   readBoardCursor,
+  readPresence,
   scanLatestAgentRuns,
   writeBoardCursorMonotonic,
   writePresence,
@@ -141,7 +143,18 @@ function runWatchParsed(parsed) {
   const sinceMs = opts.sinceMs !== undefined ? opts.sinceMs : (Date.now() - 15_000);
   let boardOffset = boardFile ? resolveInitialBoardOffset(fleetHome, boardFile, cursorKey, opts) : 0;
 
+  let duplicateWatcherPid = 0;
   if (convId && opts.boardId) {
+    const prevPres = readPresence(fleetHome, convId);
+    if (
+      prevPres
+      && Number.isInteger(prevPres.watcher_pid)
+      && prevPres.watcher_pid > 0
+      && prevPres.watcher_pid !== process.pid
+      && isPidAlive(prevPres.watcher_pid)
+    ) {
+      duplicateWatcherPid = prevPres.watcher_pid;
+    }
     writePresence(fleetHome, convId, {
       board_id: opts.boardId,
       handle: selfHandle,
@@ -184,7 +197,10 @@ function runWatchParsed(parsed) {
       watchers.length = 0;
       persistCursor();
       if (convId && opts.boardId) {
-        writePresence(fleetHome, convId, { watcher_pid: 0 });
+        const curPres = readPresence(fleetHome, convId);
+        if (!curPres || curPres.watcher_pid === process.pid) {
+          writePresence(fleetHome, convId, { watcher_pid: 0 });
+        }
       }
     };
 
@@ -284,6 +300,7 @@ function runWatchParsed(parsed) {
             still_running: stillRunning,
             ...(boardFile ? { board_id: opts.boardId, board_next_offset: boardOffset } : {}),
             ...(hasAlerts ? { board_messages: boardAlerts } : {}),
+            ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
           });
         } else {
           finishWith({
@@ -295,6 +312,7 @@ function runWatchParsed(parsed) {
             watching: targetIds,
             ...(settledSummaries.length > 0 ? { settled: settledSummaries } : {}),
             ...(stillRunning.length > 0 ? { still_running: stillRunning } : {}),
+            ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
           });
         }
       }

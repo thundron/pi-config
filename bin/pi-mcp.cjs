@@ -456,6 +456,9 @@ const TOOL_DEFINITIONS = [
       properties: {
         agent_id: { type: "string", description: "Previously spawned agent_id with a persisted session file." },
         instruction: { type: "string", description: "Follow-up task or revision brief." },
+        board_id: { type: "string", description: "Optional board_id to disambiguate disk-persisted runs after MCP restart." },
+        cwd: { type: "string", description: "Optional workspace path to disambiguate disk-persisted runs." },
+        run_id: { type: "string", description: "Optional exact run_id to resume from disk." },
         timeout_ms: { type: "integer", description: "Optional soft idle-aware timeout in ms (omit by default — 5-min silence watchdog handles true hangs while active work runs freely)." },
         max_turns: { type: "integer", description: "Optional turn cap (omit by default; guardian nudges wrap-up 2 turns before any explicit cap)." },
         max_error_streak: { type: "integer" },
@@ -730,16 +733,19 @@ function createMcpDispatcher(options = {}) {
   let hostWorkspaceRoots = [];
   let seqCounter = 0;
 
-  // Lazy bounded background compression of stale (>48h) mcp-sessions & dead-PID events.jsonl
-  // so startup stays <20ms while fleet disk footprint stays ~10x smaller without losing history.
-  const gcTimer = setTimeout(() => {
+  // Lazy bounded background compression of stale (>48h) mcp-sessions & dead-PID events.jsonl:
+  // initial 15s pass + periodic 10-min idle sweep (15 files/tick) smoothly drains backlog at ~0% CPU.
+  const runStaleCompressionPass = () => {
     const liveSessions = new Set();
     for (const r of agents.values()) {
       if ((r.status === "running" || r.status === "idle") && r.sessionFile) liveSessions.add(r.sessionFile);
     }
-    try { compressStaleFleetFiles(fleetHome, liveSessions, 10); } catch { /* best-effort */ }
-  }, 15_000);
+    try { compressStaleFleetFiles(fleetHome, liveSessions, 15); } catch { /* best-effort */ }
+  };
+  const gcTimer = setTimeout(runStaleCompressionPass, 15_000);
   gcTimer.unref?.();
+  const gcInterval = setInterval(runStaleCompressionPass, 10 * 60_000);
+  gcInterval.unref?.();
 
   function activeSlotSummary() {
     const now = Date.now();
@@ -1343,6 +1349,12 @@ function createMcpDispatcher(options = {}) {
     const sessionFile = st.session_file || mem.session_file;
     const cwd = pick.repoCwd || mem.cwd || ag.cwd;
     const role = st.role || ag.role || mem.role || "worker";
+    if (role === "worker" && !pick.agentDoc && !mem.id) {
+      return {
+        ok: false,
+        error: `Cannot safely resume worker "${pick.agentId}" from disk: guardrail metadata (agent.json/members.json) is missing; spawn fresh instead.`,
+      };
+    }
     const allowWrite = Array.isArray(ag.allowWrite) ? ag.allowWrite : (Array.isArray(mem.allow_write) ? mem.allow_write : []);
     const denyCommands = Array.isArray(ag.denyCommands) ? ag.denyCommands : (Array.isArray(mem.deny_commands) ? mem.deny_commands : []);
     const noCommit = ag.noCommit !== undefined ? Boolean(ag.noCommit) : (mem.no_commit !== undefined ? Boolean(mem.no_commit) : true);
@@ -2502,6 +2514,7 @@ function createMcpDispatcher(options = {}) {
 
   async function shutdown() {
     clearTimeout(gcTimer);
+    clearInterval(gcInterval);
     const kills = [];
     const abortedRecs = [];
     for (const rec of agents.values()) {
