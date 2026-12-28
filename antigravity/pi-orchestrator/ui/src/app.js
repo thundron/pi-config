@@ -935,16 +935,25 @@ function renderBoardLens(forceRebuild = false) {
 	}
 
 	const rpcAgents = agents.filter((a) => a.mode === "rpc" && (a.status === "running" || a.status === "idle"));
-	if (!state.rpcTargetId && rpcAgents.length > 0) state.rpcTargetId = rpcAgents[0].agent_id;
+	const hasRpc = rpcAgents.length > 0;
+	if (!hasRpc && state.composerMode === "rpc") {
+		state.composerMode = "board";
+		state.rpcTargetId = "";
+		document.querySelectorAll(".comp-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.cmode === "board"));
+	}
+	if (hasRpc && !rpcAgents.some((a) => a.agent_id === state.rpcTargetId)) {
+		state.rpcTargetId = rpcAgents[0].agent_id;
+	}
+	$("composerModeGroup")?.classList.toggle("hidden", !hasRpc);
 	const tgtBtn = $("composerTargetBtn");
 	if (tgtBtn) {
 		setText(tgtBtn, state.rpcTargetId ? `${state.rpcTargetId} ▾` : "No live RPC ▾");
-		tgtBtn.classList.toggle("hidden", state.composerMode !== "rpc");
+		tgtBtn.classList.toggle("hidden", !hasRpc || state.composerMode !== "rpc");
 	}
 	const behBtn = $("composerBehaviorBtn");
 	if (behBtn) {
 		setText(behBtn, `${state.rpcBehavior} ▾`);
-		behBtn.classList.toggle("hidden", state.composerMode !== "rpc");
+		behBtn.classList.toggle("hidden", !hasRpc || state.composerMode !== "rpc");
 	}
 }
 

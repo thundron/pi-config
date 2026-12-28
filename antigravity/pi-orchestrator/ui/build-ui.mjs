@@ -800,7 +800,7 @@ const html = `<!doctype html>
       <div id="boardChips" class="board-chips"></div>
       <div id="boardFeed" class="board-feed"></div>
       <div class="composer">
-        <div class="seg-group">
+        <div id="composerModeGroup" class="seg-group hidden">
           <button type="button" class="dock-btn comp-mode-btn active" data-cmode="board">Board</button>
           <button type="button" class="dock-btn comp-mode-btn" data-cmode="rpc">RPC</button>
         </div>
