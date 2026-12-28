@@ -42,6 +42,7 @@ const {
   getFleetHome,
   listDiskBoards,
   listDiskRuns,
+  listPresence,
   readActiveWorkspace,
   readJsonSafe,
   readSwarmMembers: readSwarmMembersOnDisk,
@@ -730,6 +731,7 @@ function createMcpDispatcher(options = {}) {
   const boardSeqCounters = new Map();
   const swarmMeta = { title: "", goal: "" };
   let clientSupportsRoots = false;
+  let mcpClientName = "";
   let hostWorkspaceRoots = [];
   let seqCounter = 0;
 
@@ -929,6 +931,7 @@ function createMcpDispatcher(options = {}) {
       repo_cwd: rec.cwd,
       board_id: rec.boardId,
       session_file: rec.sessionFile,
+      events_path: rec.eventsPath || undefined,
       allow_write: rec.allowWrite && rec.allowWrite.length > 0 ? rec.allowWrite : undefined,
       deny_commands: rec.denyCommands && rec.denyCommands.length > 0 ? rec.denyCommands : undefined,
       no_commit: rec.noCommit || undefined,
@@ -2162,12 +2165,15 @@ function createMcpDispatcher(options = {}) {
       }
       if (knownPaths.has(procCwd)) hostWorkspaces.push(resolve(process.cwd()));
     }
+    const sessions = listPresence(fleetHome, 32);
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
+      ...(mcpClientName ? { mcp_client: mcpClientName } : {}),
       active_board_id: activeBoardId,
       host_workspaces: hostWorkspaces,
       ui_prefs: uiPrefs,
+      sessions,
       meta: {
         title: (activePlan && activePlan.goal && activePlan.goal.title) || swarmMeta.title || workspaceName || "Pi Swarm",
         goal: (activePlan && activePlan.goal && activePlan.goal.line) || swarmMeta.goal || "",
@@ -2294,6 +2300,8 @@ function createMcpDispatcher(options = {}) {
             cwd: stateDoc.cwd || agentDoc.cwd,
             worktree: stateDoc.worktree || agentDoc.worktree,
             branch: stateDoc.branch || agentDoc.branch,
+            session_file: stateDoc.session_file || undefined,
+            events_path: join(aDir, "events.jsonl"),
             allow_write: agentDoc.allowWrite || [],
             turns: stateDoc.turns || 0,
             tool_calls: stateDoc.tool_calls || 0,
@@ -2416,6 +2424,9 @@ function createMcpDispatcher(options = {}) {
 
     if (method === "initialize") {
       clientSupportsRoots = Boolean(params && params.capabilities && params.capabilities.roots);
+      if (params && params.clientInfo && typeof params.clientInfo.name === "string" && params.clientInfo.name.trim()) {
+        mcpClientName = params.clientInfo.name.trim();
+      }
       return {
         jsonrpc: "2.0",
         id,

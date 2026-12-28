@@ -572,7 +572,25 @@ button { cursor: pointer; }
 .post-av-btn { border: none; background: transparent; padding: 0; align-self: flex-start; flex-shrink: 0; }
 .post-body { flex: 1; min-width: 0; }
 .post-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; margin-bottom: 5px; }
-.post-who { display: flex; align-items: baseline; gap: 4px 7px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.post-who { display: flex; align-items: center; gap: 4px 7px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.origin-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 6px; border-radius: 999px;
+  background: rgba(129, 140, 248, 0.11); border: 1px solid rgba(129, 140, 248, 0.28);
+  color: #c7d2fe; font-size: var(--type-badge); font-weight: 500; white-space: nowrap;
+}
+.origin-pill.is-pi {
+  background: rgba(255, 255, 255, 0.04); border-color: var(--border); color: var(--text-3);
+}
+.origin-jump-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  min-width: 22px; height: 20px; padding: 0 5px; border-radius: 6px;
+  border: 1px solid var(--border); background: rgba(255, 255, 255, 0.03);
+  color: var(--text-2); font-size: var(--type-badge); font-weight: 600; line-height: 1;
+  transition: background 120ms, border-color 120ms, color 120ms;
+}
+.origin-jump-btn:hover { background: rgba(96, 165, 250, 0.14); border-color: rgba(96, 165, 250, 0.45); color: var(--blue-pill-fg); }
+.hc-origin { font-size: var(--type-badge); color: #a5b4fc; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .post-sender { font-weight: 600; color: var(--text); }
 .post-kind {
   font-size: var(--type-badge); font-weight: 600; letter-spacing: 0.04em; padding: 0 6px;
@@ -656,7 +674,7 @@ button { cursor: pointer; }
 .dh-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--type-body); font-weight: 700; }
 .dh-name:has(.dh-identity) { display: flex; align-items: center; gap: 6px; }
 .dh-identity { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.dh-name > :is(.status-pill, .d-hist-badge) { flex-shrink: 0; }
+.dh-name > :is(.status-pill, .d-hist-badge, .origin-pill, .origin-jump-btn) { flex-shrink: 0; }
 .dh-sub { font-size: var(--type-meta); font-family: var(--mono); color: var(--text-3); margin-top: 2px; overflow-wrap: anywhere; }
 .drawer-close {
   width: 32px; height: 32px; flex-shrink: 0; border-radius: 7px; border: 1px solid var(--border);

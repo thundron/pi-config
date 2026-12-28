@@ -74,6 +74,7 @@ const state = {
 	// Slide-Over Inspector Drawer state
 	drawerAgentId: "",
 	drawerRunId: "",
+	drawerSession: null,
 	drawerGen: 0,
 	drawerFetching: null,
 	drawerCloseTimer: null,
@@ -322,6 +323,144 @@ async function openFileInHost(filePath, cwd) {
 			showToast(filePath);
 		}
 	}
+}
+
+// ── ORIGIN METADATA PROTOCOL (TOOL-AGNOSTIC JUMP & SESSION SURFACES) ─────────
+
+const ORIGIN_CLIENT_LABELS = {
+	antigravity: "Antigravity",
+	pi: "Pi CLI",
+	"pi-cli": "Pi CLI",
+	"claude-code": "Claude Code",
+	claude: "Claude",
+	cursor: "Cursor",
+	codex: "Codex",
+	vscode: "VS Code",
+	windsurf: "Windsurf",
+};
+
+function formatOriginClient(client) {
+	const raw = String(client || "").trim();
+	if (!raw) return "";
+	const low = raw.toLowerCase();
+	if (ORIGIN_CLIENT_LABELS[low]) return ORIGIN_CLIENT_LABELS[low];
+	return raw.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function getSessionForHandle(handle, boardId = state.selectedBoardId) {
+	const target = String(handle || "").trim().toLowerCase();
+	if (!target || target === "system") return null;
+	const sessions = Array.isArray(state.snapshot?.sessions) ? state.snapshot.sessions : [];
+	const targetBoard = String(boardId || "").trim().toLowerCase();
+	let best = null;
+	let bestScore = -1;
+	for (const s of sessions) {
+		if (!s || String(s.handle || "").trim().toLowerCase() !== target) continue;
+		const boardMatch = targetBoard && String(s.board_id || "").trim().toLowerCase() === targetBoard ? 4 : 0;
+		const activeBonus = s.state === "active" ? 2 : 0;
+		const watcherBonus = s.watcher_alive ? 1 : 0;
+		const score = boardMatch + activeBonus + watcherBonus;
+		const ts = Date.parse(s.updated_at || "") || 0;
+		const bestTs = best ? (Date.parse(best.updated_at || "") || 0) : -1;
+		if (score > bestScore || (score === bestScore && ts > bestTs)) {
+			best = s;
+			bestScore = score;
+		}
+	}
+	return best;
+}
+
+function hasJumpableOrigin(origin) {
+	if (!origin || typeof origin !== "object") return false;
+	return Boolean(
+		(typeof origin.web_url === "string" && /^https?:\/\//i.test(origin.web_url.trim()))
+		|| (typeof origin.transcript_path === "string" && origin.transcript_path.trim())
+		|| (typeof origin.deep_link === "string" && origin.deep_link.trim())
+		|| (typeof origin.session_id === "string" && origin.session_id.trim()),
+	);
+}
+
+function makeOriginPill(origin) {
+	const label = formatOriginClient(origin?.client);
+	if (!label) return null;
+	const pill = document.createElement("span");
+	const low = String(origin.client || "").toLowerCase();
+	pill.className = `origin-pill ${low === "pi" || low === "pi-cli" ? "is-pi" : ""}`.trim();
+	pill.textContent = label;
+	if (origin.session_title) pill.title = `${label}: ${origin.session_title}`;
+	return pill;
+}
+
+async function copyOriginText(text, successMsg) {
+	try {
+		await navigator.clipboard.writeText(text);
+		showToast(successMsg);
+	} catch {
+		showToast(text);
+	}
+}
+
+function openOriginJumpMenu(anchor, handle, origin, fallbackCwd = "") {
+	if (!hasJumpableOrigin(origin)) return;
+	const toolLabel = formatOriginClient(origin.client) || "Tool";
+	const items = [];
+	const webUrl = typeof origin.web_url === "string" ? origin.web_url.trim() : "";
+	const transcriptPath = typeof origin.transcript_path === "string" ? origin.transcript_path.trim() : "";
+	const deepLink = typeof origin.deep_link === "string" ? origin.deep_link.trim() : "";
+	const sessionId = typeof origin.session_id === "string" ? origin.session_id.trim() : "";
+
+	if (/^https?:\/\//i.test(webUrl)) {
+		items.push({ value: "web", label: `Open in ${toolLabel} ↗`, meta: "browser" });
+	}
+	if (transcriptPath) {
+		items.push({ value: "transcript", label: "Open transcript in side pane ↗", meta: transcriptPath.split(/[\\/]/).pop() });
+	}
+	if (deepLink) {
+		const linkLabel = origin.session_title ? `${handle} — ${origin.session_title}` : `@${handle}`;
+		items.push({ value: "copy_md", label: "Copy clickable chat link", meta: `[${linkLabel}](…)` });
+		items.push({ value: "copy_uri", label: "Copy raw session URI", meta: deepLink.length > 26 ? `${deepLink.slice(0, 26)}…` : deepLink });
+	} else if (sessionId) {
+		items.push({ value: "copy_id", label: "Copy session ID", meta: sessionId.slice(0, 14) });
+	}
+	if (items.length === 0) return;
+
+	const header = origin.session_title
+		? `@${handle} · ${toolLabel} (${origin.session_title})`
+		: `@${handle} · ${toolLabel}`;
+	openGlassMenu(anchor, items, async (val) => {
+		if (val === "web") {
+			try {
+				await app.openLink({ url: webUrl });
+			} catch {
+				await copyOriginText(webUrl, `Copied URL: ${webUrl}`);
+			}
+		} else if (val === "transcript") {
+			await openFileInHost(transcriptPath, fallbackCwd);
+		} else if (val === "copy_md") {
+			const md = `[@${handle}](${deepLink})`;
+			await copyOriginText(md, `Copied ${md}`);
+		} else if (val === "copy_uri") {
+			await copyOriginText(deepLink, `Copied ${deepLink}`);
+		} else if (val === "copy_id") {
+			await copyOriginText(sessionId, `Copied session ID ${sessionId}`);
+		}
+	}, { header, align: "left", focus: true });
+}
+
+function makeOriginJumpButton(handle, origin, fallbackCwd = "") {
+	if (!hasJumpableOrigin(origin)) return null;
+	const toolLabel = formatOriginClient(origin.client) || "origin";
+	const btn = document.createElement("button");
+	btn.type = "button";
+	btn.className = "origin-jump-btn";
+	btn.textContent = "↗";
+	btn.title = `Open or copy ${toolLabel} session link for @${handle}`;
+	btn.setAttribute("aria-label", `Jump to @${handle} (${toolLabel})`);
+	btn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		openOriginJumpMenu(btn, handle, origin, fallbackCwd);
+	});
+	return btn;
 }
 
 function agentRecencyMs(a) {
@@ -590,77 +729,117 @@ let lastHoverAgentKey = "";
 
 function showHoverCard(agentOrId, pos) {
 	const agent = typeof agentOrId === "string" ? getAllAgentsById(agentOrId) : agentOrId;
+	const session = !agent && typeof agentOrId === "string" ? getSessionForHandle(agentOrId) : null;
 	const card = $("hoverCard");
 	if (!card) return;
-	if (!agent || !pos) {
+	if ((!agent && !session) || !pos) {
 		lastHoverAgentKey = "";
 		card.classList.add("hidden");
 		return;
 	}
 
-	const key = JSON.stringify([agent.agent_id, agent.run_id, agent.status, agent.role, agent.model,
-		agent.task_title, agent.last_tool, agent.turns, agent.tool_calls, agent.elapsed_ms,
-		agent.cost_usd, agent._focusFile, agent.allow_write]);
-	if (key !== lastHoverAgentKey) {
-		lastHoverAgentKey = key;
-		card.textContent = "";
+	if (session && !agent) {
+		const sKey = JSON.stringify(["session", session.conversation_id, session.handle, session.state, session.watcher_alive, session.origin]);
+		if (sKey !== lastHoverAgentKey) {
+			lastHoverAgentKey = sKey;
+			card.textContent = "";
+			const top = document.createElement("div");
+			top.className = "hc-top";
+			top.appendChild(createAvatarSvg(session.handle, 26));
+			const titles = document.createElement("div");
+			titles.className = "hc-titles";
+			const name = document.createElement("div");
+			name.className = "hc-name";
+			name.textContent = `@${session.handle}`;
+			const meta = document.createElement("div");
+			meta.className = "hc-meta";
+			meta.textContent = `${session.state || "active"} · council session${session.watcher_alive ? " · watcher live" : ""}`;
+			titles.append(name, meta);
+			top.appendChild(titles);
+			card.appendChild(top);
 
-		const top = document.createElement("div");
-		top.className = "hc-top";
-		top.appendChild(createAvatarSvg(agent.agent_id, 26));
-		const titles = document.createElement("div");
-		titles.className = "hc-titles";
-		const name = document.createElement("div");
-		name.className = "hc-name";
-		name.textContent = `@${agent.agent_id}`;
-		const meta = document.createElement("div");
-		meta.className = "hc-meta";
-		meta.textContent = `${agent.status} · ${agent.role || "worker"} · ${agent.model || "auto"}`;
-		titles.append(name, meta);
-		top.appendChild(titles);
-		card.appendChild(top);
-
-		if (agent._focusFile) {
-			const fp = document.createElement("div");
-			fp.className = "hc-scope";
-			fp.textContent = agent._focusFile;
-			card.appendChild(fp);
+			if (session.origin?.client) {
+				const org = document.createElement("div");
+				org.className = "hc-origin";
+				const clientLbl = formatOriginClient(session.origin.client);
+				org.textContent = session.origin.session_title ? `Origin: ${clientLbl} · ${session.origin.session_title}` : `Origin: ${clientLbl}`;
+				card.appendChild(org);
+			}
+			const hint = document.createElement("div");
+			hint.className = "hc-hint";
+			hint.textContent = "Click to inspect session & links";
+			card.appendChild(hint);
 		}
+	} else {
+		const key = JSON.stringify([agent.agent_id, agent.run_id, agent.status, agent.role, agent.model,
+			agent.task_title, agent.last_tool, agent.turns, agent.tool_calls, agent.elapsed_ms,
+			agent.cost_usd, agent._focusFile, agent.allow_write, agent.origin]);
+		if (key !== lastHoverAgentKey) {
+			lastHoverAgentKey = key;
+			card.textContent = "";
 
-		if (agent.task_title && agent.task_title !== agent.agent_id) {
-			const task = document.createElement("div");
-			task.className = "hc-task";
-			task.textContent = agent.task_title;
-			card.appendChild(task);
+			const top = document.createElement("div");
+			top.className = "hc-top";
+			top.appendChild(createAvatarSvg(agent.agent_id, 26));
+			const titles = document.createElement("div");
+			titles.className = "hc-titles";
+			const name = document.createElement("div");
+			name.className = "hc-name";
+			name.textContent = `@${agent.agent_id}`;
+			const meta = document.createElement("div");
+			meta.className = "hc-meta";
+			meta.textContent = `${agent.status} · ${agent.role || "worker"} · ${agent.model || "auto"}`;
+			titles.append(name, meta);
+			top.appendChild(titles);
+			card.appendChild(top);
+
+			const org = document.createElement("div");
+			org.className = "hc-origin";
+			org.textContent = `Origin: ${formatOriginClient(agent.origin?.client || "pi")}`;
+			card.appendChild(org);
+
+			if (agent._focusFile) {
+				const fp = document.createElement("div");
+				fp.className = "hc-scope";
+				fp.textContent = agent._focusFile;
+				card.appendChild(fp);
+			}
+
+			if (agent.task_title && agent.task_title !== agent.agent_id) {
+				const task = document.createElement("div");
+				task.className = "hc-task";
+				task.textContent = agent.task_title;
+				card.appendChild(task);
+			}
+
+			const stats = document.createElement("div");
+			stats.className = "hc-stats";
+			const chips = [
+				agent.last_tool && agent.status === "running" ? agent.last_tool : `${agent.turns || 0} turns`,
+				`${agent.tool_calls || 0} tools`,
+				fmtDur(agent.elapsed_ms),
+				fmtCost(agent.cost_usd),
+			];
+			for (const c of chips) {
+				const s = document.createElement("span");
+				s.className = "hc-chip";
+				s.textContent = c;
+				stats.appendChild(s);
+			}
+			card.appendChild(stats);
+
+			if (!agent._focusFile && Array.isArray(agent.allow_write) && agent.allow_write.length > 0) {
+				const scope = document.createElement("div");
+				scope.className = "hc-scope";
+				scope.textContent = `Owns: ${agent.allow_write.slice(0, 2).join(", ")}${agent.allow_write.length > 2 ? ` +${agent.allow_write.length - 2}` : ""}`;
+				card.appendChild(scope);
+			}
+
+			const hint = document.createElement("div");
+			hint.className = "hc-hint";
+			hint.textContent = "Click to inspect & steer";
+			card.appendChild(hint);
 		}
-
-		const stats = document.createElement("div");
-		stats.className = "hc-stats";
-		const chips = [
-			agent.last_tool && agent.status === "running" ? agent.last_tool : `${agent.turns || 0} turns`,
-			`${agent.tool_calls || 0} tools`,
-			fmtDur(agent.elapsed_ms),
-			fmtCost(agent.cost_usd),
-		];
-		for (const c of chips) {
-			const s = document.createElement("span");
-			s.className = "hc-chip";
-			s.textContent = c;
-			stats.appendChild(s);
-		}
-		card.appendChild(stats);
-
-		if (!agent._focusFile && Array.isArray(agent.allow_write) && agent.allow_write.length > 0) {
-			const scope = document.createElement("div");
-			scope.className = "hc-scope";
-			scope.textContent = `Owns: ${agent.allow_write.slice(0, 2).join(", ")}${agent.allow_write.length > 2 ? ` +${agent.allow_write.length - 2}` : ""}`;
-			card.appendChild(scope);
-		}
-
-		const hint = document.createElement("div");
-		hint.className = "hc-hint";
-		hint.textContent = "Click to inspect & steer";
-		card.appendChild(hint);
 	}
 
 	const vw = window.innerWidth || 960;
@@ -1168,11 +1347,39 @@ let boardNotice = null;
 
 function updatePostAuthorButton(button, authors) {
 	const sender = button.dataset.sender;
-	button.disabled = !authors.get(sender);
+	const author = authors.get(sender);
+	const session = !author ? getSessionForHandle(sender, state.selectedBoardId) : null;
+	button.disabled = !author && !session;
 	button.onclick = button.disabled ? null : () => {
-		const author = getBoardAuthors().get(sender);
-		if (author) openDrawer(author.agent_id, "", author.run_id);
+		const liveAuthor = getBoardAuthors().get(sender);
+		if (liveAuthor) {
+			openDrawer(liveAuthor.agent_id, "", liveAuthor.run_id);
+			return;
+		}
+		const liveSession = getSessionForHandle(sender, state.selectedBoardId);
+		if (liveSession) openSessionDrawer(liveSession);
 	};
+
+	const row = button.closest?.(".post-row");
+	const who = row?.querySelector?.(".post-who");
+	if (who) {
+		who.querySelectorAll(".origin-pill, .origin-jump-btn").forEach((el) => el.remove());
+		const origin = session?.origin || (author ? {
+			client: author.origin?.client || "pi",
+			session_id: author.origin?.session_id || author.run_id || author.agent_id,
+			session_title: author.origin?.session_title,
+			deep_link: author.origin?.deep_link,
+			web_url: author.origin?.web_url,
+			transcript_path: author.origin?.transcript_path || author.events_path || author.session_file || "",
+		} : null);
+		if (origin && sender !== "system") {
+			const anchor = who.querySelector(".post-sender")?.nextSibling || null;
+			const pill = makeOriginPill(origin);
+			if (pill) who.insertBefore(pill, anchor);
+			const jumpBtn = makeOriginJumpButton(session?.handle || author?.agent_id || sender, origin, session?.workspace || author?.cwd || getBoardMessageCwd(sender));
+			if (jumpBtn) who.insertBefore(jumpBtn, anchor);
+		}
+	}
 }
 
 function buildPostRowEl(e, globalIdx, authors) {
@@ -1184,7 +1391,6 @@ function buildPostRowEl(e, globalIdx, authors) {
 	avBtn.dataset.sender = String(e.sender || "coordinator").toLowerCase();
 	avBtn.setAttribute("aria-label", `Inspect @${e.sender || "coordinator"}`);
 	avBtn.appendChild(createAvatarSvg(e.sender || "coordinator", 26));
-	updatePostAuthorButton(avBtn, authors);
 
 	const body = document.createElement("div");
 	body.className = "post-body";
@@ -1234,6 +1440,7 @@ function buildPostRowEl(e, globalIdx, authors) {
 		body.appendChild(toggle);
 	}
 	row.append(avBtn, body);
+	updatePostAuthorButton(avBtn, authors);
 	return row;
 }
 
@@ -1284,7 +1491,8 @@ function renderBoardLens() {
 	const to = state.boardTo.toLowerCase();
 	const key = JSON.stringify([state.boardGen, state.boardRev, state.boardError, from, to, q]);
 	if (!feed) return;
-	const authorsKey = JSON.stringify(Array.from(authors, ([id, a]) => [id, Boolean(a)]));
+	const sessionsSig = (state.snapshot?.sessions || []).map((s) => `${s.handle}:${s.board_id}:${s.state}:${s.origin?.client || ""}:${s.origin?.deep_link || ""}`);
+	const authorsKey = JSON.stringify([Array.from(authors, ([id, a]) => [id, Boolean(a), a?.events_path || a?.session_file || ""]), sessionsSig]);
 	if (authorsKey !== state.boardAuthorsKey) {
 		state.boardAuthorsKey = authorsKey;
 		for (const row of boardRows.values()) updatePostAuthorButton(row.firstElementChild, authors);
@@ -1340,8 +1548,8 @@ function updateDrawerTabs() {
 	});
 }
 
-function openDrawer(agentId, preferredTab = "", runId = "") {
-	if (!agentId || agentId.toLowerCase() === "coordinator") return;
+function openSessionDrawer(session) {
+	if (!session || !session.handle) return;
 	const reqGen = ++state.drawerGen;
 	clearTimeout(state.drawerCloseTimer);
 	state.drawerCloseTimer = null;
@@ -1349,11 +1557,196 @@ function openDrawer(agentId, preferredTab = "", runId = "") {
 	showHoverCard(null, null);
 	closeGlassMenu();
 	setHelpOpen(false);
+
+	state.drawerAgentId = "";
+	state.drawerRunId = "";
+	state.drawerIsHistorical = false;
+	state.drawerSession = session;
+	state.detail = null;
+	state.drawerHeaderKey = "";
+	state.drawerBodyKey = "";
+
+	document.querySelector(".drawer-tabs")?.classList.add("hidden");
+	const footer = $("drawerFooter");
+	setText(footer, "");
+	footer?.classList.add("hidden");
+
+	const bd = $("drawerBackdrop");
+	bd?.classList.remove("hidden");
+	requestAnimationFrame(() => {
+		if (reqGen === state.drawerGen) bd?.classList.add("open");
+	});
+	renderSessionDrawer();
+	if (state.lens === "canvas") syncCanvasLens();
+}
+
+function renderSessionDrawer() {
+	const base = state.drawerSession;
+	if (!base) return;
+	const fresh = getSessionForHandle(base.handle, base.board_id || state.selectedBoardId) || base;
+	state.drawerSession = fresh;
+	const origin = fresh.origin || { client: state.snapshot?.mcp_client || "" };
+
+	const hKey = JSON.stringify(["session", fresh.conversation_id, fresh.handle, fresh.state, fresh.watcher_alive, origin]);
+	if (hKey !== state.drawerHeaderKey) {
+		state.drawerHeaderKey = hKey;
+		const header = $("drawerHeaderInfo");
+		if (header) {
+			header.textContent = "";
+			header.appendChild(createAvatarSvg(fresh.handle, 30));
+			const meta = document.createElement("div");
+			meta.className = "dh-meta";
+			const top = document.createElement("div");
+			top.className = "dh-name";
+			const identity = document.createElement("span");
+			identity.className = "dh-identity";
+			identity.textContent = `@${fresh.handle}`;
+			top.appendChild(identity);
+			const st = document.createElement("span");
+			st.className = `status-pill ${fresh.state === "active" ? "st-running" : "st-done"}`;
+			st.textContent = fresh.state || "active";
+			top.appendChild(st);
+			const pill = makeOriginPill(origin);
+			if (pill) top.appendChild(pill);
+			const jumpBtn = makeOriginJumpButton(fresh.handle, origin, fresh.workspace || "");
+			if (jumpBtn) top.appendChild(jumpBtn);
+			const sub = document.createElement("div");
+			sub.className = "dh-sub";
+			const parts = [
+				"council session",
+				fresh.watcher_alive ? `watcher pid ${fresh.watcher_pid || "live"}` : "watcher offline",
+				fresh.board_id ? `board:${fresh.board_id}` : "",
+			].filter(Boolean);
+			sub.textContent = parts.join(" · ");
+			meta.append(top, sub);
+			header.appendChild(meta);
+		}
+	}
+
+	const myPosts = state.boardEntries
+		.filter((e) => String(e.sender || "").toLowerCase() === String(fresh.handle || "").toLowerCase())
+		.slice(-10)
+		.reverse();
+	const bKey = JSON.stringify(["session-body", hKey, myPosts.map((p) => p.id || p.seq)]);
+	const body = $("drawerBody");
+	if (body && bKey !== state.drawerBodyKey) {
+		state.drawerBodyKey = bKey;
+		body.textContent = "";
+
+		const actions = document.createElement("div");
+		actions.className = "d-toolbar";
+		const mkBtn = (label, fn, cls = "action-btn") => {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = cls;
+			b.textContent = label;
+			b.addEventListener("click", fn);
+			return b;
+		};
+		if (origin.web_url && /^https?:\/\//i.test(origin.web_url)) {
+			actions.appendChild(mkBtn(`Open in ${formatOriginClient(origin.client) || "Tool"} ↗`, async () => {
+				try { await app.openLink({ url: origin.web_url }); } catch { await copyOriginText(origin.web_url, `Copied ${origin.web_url}`); }
+			}, "action-btn primary"));
+		}
+		if (origin.transcript_path) {
+			actions.appendChild(mkBtn("Open transcript ↗", () => openFileInHost(origin.transcript_path, fresh.workspace || ""), "action-btn primary"));
+		}
+		if (origin.deep_link) {
+			actions.appendChild(mkBtn("Copy conversation:// link", () => copyOriginText(`[@${fresh.handle}](${origin.deep_link})`, `Copied [@${fresh.handle}](${origin.deep_link})`)));
+		}
+		actions.appendChild(mkBtn(`Mention @${fresh.handle}`, () => {
+			closeDrawer();
+			switchLens("board");
+			const inp = $("composerInput");
+			if (inp) {
+				const prefix = `@${fresh.handle} `;
+				if (!inp.value.startsWith(prefix)) inp.value = prefix + inp.value;
+				inp.focus();
+				resizeBoardComposer();
+			}
+		}));
+		body.appendChild(actions);
+
+		const kv = document.createElement("div");
+		kv.className = "d-kv";
+		const rows = [
+			["Origin", formatOriginClient(origin.client) || "Unknown"],
+			["Session Title", origin.session_title || "—"],
+			["Session URI", origin.deep_link || origin.session_id || fresh.conversation_id || "—"],
+			["State", fresh.state || "active"],
+			["Watcher", fresh.watcher_alive ? `Live (PID ${fresh.watcher_pid || "?"})` : "Not attached"],
+			["Board", fresh.board_id || "—"],
+			["Workspace", fresh.workspace || "—"],
+			["Updated", fresh.updated_at ? fmtClock(fresh.updated_at) : "—"],
+		];
+		for (const [k, v] of rows) {
+			const r = document.createElement("div");
+			r.className = "d-kv-row";
+			const kEl = document.createElement("span");
+			kEl.className = "d-kv-k";
+			kEl.textContent = k;
+			const vEl = document.createElement("span");
+			vEl.className = "d-kv-v";
+			vEl.textContent = String(v);
+			r.append(kEl, vEl);
+			kv.appendChild(r);
+		}
+		body.appendChild(kv);
+
+		const heading = document.createElement("div");
+		heading.className = "ev-sum";
+		heading.textContent = `Recent Board posts (${myPosts.length})`;
+		body.appendChild(heading);
+
+		if (myPosts.length === 0) {
+			const empty = document.createElement("div");
+			empty.className = "d-empty";
+			empty.textContent = `No recent Board posts from @${fresh.handle}.`;
+			body.appendChild(empty);
+		} else {
+			const list = document.createElement("div");
+			list.className = "d-timeline";
+			for (const p of myPosts) {
+				const row = document.createElement("div");
+				row.className = "ev-row";
+				const sum = document.createElement("div");
+				sum.className = "ev-sum";
+				sum.textContent = `#${p.seq || "?"} · ${fmtClock(p.ts)}${p.mentions?.length ? ` → ${p.mentions.map((m) => `@${m}`).join(" ")}` : ""}`;
+				const det = document.createElement("div");
+				det.className = "d-result-md";
+				renderRichMarkdown(det, p.message || "", { onFileClick: (fp) => openFileInHost(fp, fresh.workspace || "") });
+				row.append(sum, det);
+				list.appendChild(row);
+			}
+			body.appendChild(list);
+		}
+	}
+}
+
+function openDrawer(agentId, preferredTab = "", runId = "") {
+	if (!agentId) return;
 	const known = getAllAgentsById(agentId);
+	if (!known && !runId) {
+		const session = getSessionForHandle(agentId, state.selectedBoardId);
+		if (session) {
+			openSessionDrawer(session);
+			return;
+		}
+		if (agentId.toLowerCase() === "coordinator") return;
+	}
+	if (agentId.toLowerCase() === "coordinator") return;
+	const reqGen = ++state.drawerGen;
+	clearTimeout(state.drawerCloseTimer);
+	state.drawerCloseTimer = null;
+	clearDrawerAbort();
+	showHoverCard(null, null);
+	closeGlassMenu();
+	setHelpOpen(false);
 	const latest = getSnapshotCache().agentsById.get(agentId.toLowerCase());
 	const isHistorical = Boolean(runId && (latest?.from_disk || runId !== latest?.run_id));
 	const smartTab = preferredTab || (isHistorical || !isActiveAgent(runId ? latest : known) ? "result" : "timeline");
 
+	state.drawerSession = null;
 	state.drawerAgentId = agentId;
 	state.drawerRunId = runId || known?.run_id || "";
 	state.drawerIsHistorical = isHistorical;
@@ -1366,6 +1759,7 @@ function openDrawer(agentId, preferredTab = "", runId = "") {
 	state.drawerHeaderKey = "";
 	state.drawerBodyKey = "";
 
+	document.querySelector(".drawer-tabs")?.classList.remove("hidden");
 	const header = $("drawerHeaderInfo");
 	setText(header, `Loading ${agentId}…`);
 	if (isHistorical) header?.appendChild(historicalChip());
@@ -1388,6 +1782,7 @@ function closeDrawer() {
 	const reqGen = ++state.drawerGen;
 	state.drawerAgentId = "";
 	state.drawerRunId = "";
+	state.drawerSession = null;
 	state.detail = null;
 	clearDrawerAbort();
 	clearTimeout(state.drawerCloseTimer);
@@ -1554,6 +1949,10 @@ function ensureDrawerTimeline(body) {
 }
 
 function renderDrawer() {
+	if (state.drawerSession) {
+		renderSessionDrawer();
+		return;
+	}
 	if (!state.drawerAgentId) return;
 	updateDrawerTabs();
 	const d = state.detail;
@@ -1566,8 +1965,13 @@ function renderDrawer() {
 	const showCloseControls = canActOnDrawerAgent(mutableAgent) && isActiveAgent(mutableAgent);
 	if (!showCloseControls) clearDrawerAbort();
 
+	const workerOrigin = a.origin || {
+		client: "pi",
+		session_id: a.run_id || a.agent_id,
+		transcript_path: a.events_path || a.session_file || "",
+	};
 	// Delta-guarded Drawer Header
-	const hKey = `${a.agent_id}|${a.status}|${a.turns}|${a.tool_calls}|${a.cost_usd}|${Math.floor((a.elapsed_ms || 0) / 1000)}|${state.drawerIsHistorical}`;
+	const hKey = `${a.agent_id}|${a.status}|${a.turns}|${a.tool_calls}|${a.cost_usd}|${Math.floor((a.elapsed_ms || 0) / 1000)}|${state.drawerIsHistorical}|${workerOrigin.client || ""}|${workerOrigin.transcript_path || ""}`;
 	if (hKey !== state.drawerHeaderKey) {
 		state.drawerHeaderKey = hKey;
 		const header = $("drawerHeaderInfo");
@@ -1586,6 +1990,10 @@ function renderDrawer() {
 			badge.className = `status-pill st-${a.status || "stopped"}`;
 			badge.textContent = a.status || "stopped";
 			top.appendChild(badge);
+			const oPill = makeOriginPill(workerOrigin);
+			if (oPill) top.appendChild(oPill);
+			const oJump = makeOriginJumpButton(a.agent_id, workerOrigin, a.worktree || a.cwd || "");
+			if (oJump) top.appendChild(oJump);
 			if (state.drawerIsHistorical) top.appendChild(historicalChip());
 			const sub = document.createElement("div");
 			sub.className = "dh-sub";
@@ -2511,7 +2919,7 @@ function wireEvents() {
 			if (menuOpen) closeGlassMenu(true);
 			else if (helpOpen) setHelpOpen(false, true);
 			else if (state.drawerAbortTimer !== null) clearDrawerAbort();
-			else if (state.drawerAgentId) closeDrawer();
+			else if (state.drawerAgentId || state.drawerSession) closeDrawer();
 			else if (state.replayMode) exitReplay();
 			else if (state.tickerExpanded) {
 				state.tickerExpanded = false;
@@ -2520,7 +2928,7 @@ function wireEvents() {
 			ev.preventDefault();
 			return;
 		}
-		if (menuOpen || state.drawerAgentId || ev.target?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+		if (menuOpen || state.drawerAgentId || state.drawerSession || ev.target?.closest?.("input, textarea, select, [contenteditable=true]")) return;
 		if (ev.key === "?") {
 			ev.preventDefault();
 			setHelpOpen(!helpOpen, helpOpen);

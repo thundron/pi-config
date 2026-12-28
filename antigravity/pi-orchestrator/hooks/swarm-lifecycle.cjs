@@ -70,6 +70,32 @@ function deriveSlug(cwd, explicit) {
   return base.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 64) || "default";
 }
 
+function summarizeTitle(raw) {
+  const firstLine = String(raw || "").split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
+  if (!firstLine) return "";
+  return firstLine.length > 56 ? `${firstLine.slice(0, 55)}…` : firstLine;
+}
+
+function buildAntigravityOrigin(payload, existingOrigin) {
+  const convId = typeof payload.conversationId === "string" ? payload.conversationId.trim() : "";
+  const defaultTranscript = convId
+    ? join(homedir(), ".gemini", "antigravity", "brain", convId, ".system_generated", "logs", "transcript.jsonl")
+    : "";
+  const transcriptPath = typeof payload.transcriptPath === "string" && payload.transcriptPath.trim()
+    ? payload.transcriptPath.trim()
+    : (existingOrigin && existingOrigin.transcript_path)
+      || (defaultTranscript && existsSync(defaultTranscript) ? defaultTranscript : undefined);
+  const existingTitle = existingOrigin && typeof existingOrigin.session_title === "string" ? existingOrigin.session_title : "";
+  const sessionTitle = existingTitle || summarizeTitle(payload.lastUserInput);
+  return {
+    client: "antigravity",
+    session_id: convId || (existingOrigin && existingOrigin.session_id) || undefined,
+    ...(sessionTitle ? { session_title: sessionTitle } : {}),
+    ...(convId ? { deep_link: `conversation://${convId}` } : {}),
+    ...(transcriptPath ? { transcript_path: transcriptPath } : {}),
+  };
+}
+
 async function main() {
   const raw = await readStdinBounded();
   if (!raw.trim()) {
@@ -116,6 +142,7 @@ async function main() {
       process.stdout.write("{}\n");
       return;
     }
+    const origin = buildAntigravityOrigin(payload, pres.origin);
     const userReassigned = pres.state === "finished" && Boolean(payload.lastUserInput) && inputHash !== pres.last_user_input_hash;
     if (userReassigned) {
       const handle = (pres.handle || "coordinator").toLowerCase();
@@ -125,6 +152,7 @@ async function main() {
         turn_needs_watch: false,
         workspace: primaryWs || pres.workspace,
         last_user_input_hash: inputHash,
+        origin,
       });
       // Check for unread board posts addressed to this handle or @all since its saved cursor
       const bFile = boardCore.getBoardFilePath(fleetHome, pres.board_id);
@@ -141,8 +169,25 @@ async function main() {
           limit: 16,
         });
         if (filtered.entries.length > 0) {
+          const allPresence = store.listPresence(fleetHome, 32);
+          const originByHandle = new Map();
+          for (const p of allPresence) {
+            const hKey = String(p.handle || "").toLowerCase();
+            if (hKey && p.origin && p.origin.deep_link && !originByHandle.has(hKey)) {
+              originByHandle.set(hKey, p.origin);
+            }
+          }
+          const linkedSenders = [...new Set(filtered.entries.map((e) => String(e.sender || "").trim()).filter(Boolean))]
+            .map((s) => {
+              const o = originByHandle.get(s.toLowerCase());
+              return o && o.deep_link ? `[@${s}](${o.deep_link})` : `\`@${s}\``;
+            })
+            .join(", ");
           const msg = `[pi-swarm] Re-registered as active on board "${pres.board_id}" (handle: @${handle}). ${filtered.entries.length} unread @${handle}/@all post(s) arrived while idle (since offset ${startOff}) — call pi_board_read(board_id="${pres.board_id}", since_offset=${startOff}) if relevant.`;
-          process.stdout.write(`${JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: msg } }] })}\n`);
+          const userMd = `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — ${filtered.entries.length} unread post(s) from ${linkedSenders || "board"}.`;
+          process.stdout.write(`${JSON.stringify({
+            injectSteps: [{ systemMessage: { systemMessage: msg, metadata: { user_markdown: userMd } } }],
+          })}\n`);
           return;
         }
       }
@@ -150,6 +195,7 @@ async function main() {
       store.writePresence(fleetHome, convId, {
         turn_needs_watch: false,
         workspace: primaryWs || pres.workspace,
+        origin,
         ...(inputHash !== pres.last_user_input_hash ? { last_user_input_hash: inputHash } : {}),
       });
     }
@@ -190,6 +236,7 @@ async function main() {
           workspace: ta.cwd || primaryWs || (pres && pres.workspace),
           state: "active",
           fully_idle: false,
+          origin: buildAntigravityOrigin(payload, pres && pres.origin),
           ...(launchedWork ? { turn_needs_watch: true } : {}),
           last_tool_step: Number.isInteger(payload.stepIdx) ? payload.stepIdx : undefined,
         });

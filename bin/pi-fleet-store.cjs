@@ -662,6 +662,39 @@ function readPresence(fleetHome, convId) {
   return readJsonSafe(getPresenceFilePath(fleetHome, convId)) || null;
 }
 
+function listPresence(fleetHome, maxEntries = 32) {
+  const dir = join(fleetHome, "presence");
+  if (!existsSync(dir)) return [];
+  let names = [];
+  try { names = readdirSync(dir); } catch { return []; }
+  const cutoff = Date.now() - 7 * 86400_000;
+  const rows = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const doc = readJsonSafe(join(dir, name));
+    if (!doc || typeof doc !== "object") continue;
+    const updatedMs = Number.isFinite(doc.updated_ms) ? doc.updated_ms : (Date.parse(doc.updated_at || "") || 0);
+    if (updatedMs > 0 && updatedMs < cutoff) continue;
+    const watcherPid = Number.isInteger(doc.watcher_pid) && doc.watcher_pid > 0 ? doc.watcher_pid : 0;
+    const watcherAlive = watcherPid > 0 && isPidAlive(watcherPid);
+    rows.push({
+      conversation_id: doc.conversation_id || name.slice(0, -5),
+      board_id: doc.board_id || undefined,
+      handle: doc.handle || "coordinator",
+      workspace: doc.workspace || undefined,
+      state: doc.state || "active",
+      fully_idle: Boolean(doc.fully_idle),
+      watcher_alive: watcherAlive,
+      updated_at: doc.updated_at || (updatedMs ? new Date(updatedMs).toISOString() : undefined),
+      updated_ms: updatedMs,
+      origin: doc.origin && typeof doc.origin === "object" ? doc.origin : undefined,
+    });
+  }
+  const rank = (r) => (r.state === "active" || r.state === "waiting_bg" || r.watcher_alive ? 1 : 0);
+  rows.sort((a, b) => rank(b) - rank(a) || b.updated_ms - a.updated_ms);
+  return rows.slice(0, maxEntries);
+}
+
 function writePresence(fleetHome, convId, patch) {
   if (!convId) return null;
   const existing = readPresence(fleetHome, convId) || { version: 1, conversation_id: String(convId) };
@@ -864,6 +897,7 @@ module.exports = {
   readBoardCursor,
   writeBoardCursorMonotonic,
   readPresence,
+  listPresence,
   writePresence,
   readActiveWorkspace,
   writeActiveWorkspace,

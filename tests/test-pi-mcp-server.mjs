@@ -883,13 +883,29 @@ try {
 			return JSON.parse(r.stdout.trim());
 		};
 		const cid = "conv-hook-lifecycle-1";
+		const arbiterCid = "conv-arbiter-1";
 		const ws = join(scratch, "Victory");
-		// 1) PostToolUse on pi_board_post registers presence on board "victory" as "side-copilot"
+		const fakeTranscript = join(scratch, "transcript.jsonl");
+		// 1) PostToolUse on pi_board_post registers presence on board "victory" as "side-copilot" (with origin metadata!)
 		assert.deepEqual(runHook({
 			hookEventName: "PostToolUse",
 			conversationId: cid,
+			transcriptPath: fakeTranscript,
 			workspacePaths: [ws],
 			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_post", Arguments: { board_id: "victory", sender: "side-copilot", message: "hello" } } },
+		}), {});
+		const store = require("../bin/pi-fleet-store.cjs");
+		const pAfterReg = store.readPresence(hFleet, cid);
+		assert.equal(pAfterReg.origin?.client, "antigravity");
+		assert.equal(pAfterReg.origin?.session_id, cid);
+		assert.equal(pAfterReg.origin?.deep_link, `conversation://${cid}`);
+		assert.match(pAfterReg.origin?.transcript_path || "", /transcript\.jsonl$/);
+		// Register arbiter session so re-registration user_markdown can emit a clickable [@arbiter](conversation://...) link!
+		assert.deepEqual(runHook({
+			hookEventName: "PostToolUse",
+			conversationId: arbiterCid,
+			workspacePaths: [ws],
+			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_post", Arguments: { board_id: "victory", sender: "arbiter", message: "status" } } },
 		}), {});
 		// 1b) Daemon-only run_command (IsDaemon=true) does NOT trigger a spurious Stop watcher nudge!
 		assert.deepEqual(runHook({
@@ -914,15 +930,36 @@ try {
 		// 4) Stop with fullyIdle=true marks session finished
 		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: true, terminationReason: "NO_TOOL_CALL", continuationActive: false }), { decision: "allow" });
 		// Seed cursor at initial EOF, then append an unread @side-copilot message while finished
-		const store = require("../bin/pi-fleet-store.cjs");
 		store.writeBoardCursorMonotonic(hFleet, `victory--side-copilot--${cid}`, statSync(hBoardFile).size, statSync(hBoardFile).size);
 		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h1", ts: new Date().toISOString(), sender: "arbiter", message: "@side-copilot new task waiting", mentions: ["side-copilot"] })}\n`, { flag: "a" });
-		// 5) User manually re-assigns the finished conversation -> PreInvocation(0) re-registers active + surfaces unread count + records active-workspace.json!
+		// 5) User manually re-assigns the finished conversation -> PreInvocation(0) re-registers active + surfaces unread count + clickable user_markdown + records active-workspace.json!
 		const reReg = runHook({ hookEventName: "PreInvocation", invocationNum: 0, conversationId: cid, workspacePaths: [ws], lastUserInput: "Now investigate shader bug Z" });
 		assert.ok(Array.isArray(reReg.injectSteps) && reReg.injectSteps.length === 1);
 		assert.match(reReg.injectSteps[0].systemMessage.systemMessage, /Re-registered as active on board "victory".*1 unread/);
+		assert.match(reReg.injectSteps[0].systemMessage.metadata?.user_markdown || "", new RegExp(`\\[@arbiter\\]\\(conversation://${arbiterCid}\\)`));
 		assert.equal(store.readActiveWorkspace(hFleet).workspace, ws);
 		assert.equal(store.readPresence(hFleet, cid).state, "active");
+
+		// 6) pi_ui_snapshot exposes mcp_client (from initialize clientInfo) and registered council sessions with origin metadata!
+		const snapDisp = createMcpDispatcher({ fleetHome: hFleet });
+		await snapDisp.handleJsonRpcMessage({
+			id: 1,
+			isNotification: false,
+			method: "initialize",
+			params: { protocolVersion: "2025-11-25", clientInfo: { name: "antigravity", version: "1.0" }, capabilities: {} },
+		});
+		const snapResp = await snapDisp.handleJsonRpcMessage({
+			id: 2,
+			isNotification: false,
+			method: "tools/call",
+			params: { name: "pi_ui_snapshot", arguments: { include_disk_runs: false } },
+		});
+		const sc = snapResp.result.structuredContent;
+		assert.equal(sc.mcp_client, "antigravity");
+		assert.ok(Array.isArray(sc.sessions) && sc.sessions.length >= 2);
+		const copilotSess = sc.sessions.find((s) => s.handle === "side-copilot");
+		assert.equal(copilotSess?.origin?.deep_link, `conversation://${cid}`);
+		await snapDisp.shutdown();
 	}
 
 	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");
