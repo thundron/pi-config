@@ -113,7 +113,10 @@ button { cursor: pointer; }
 .swarm-title {
   font-size: 13.5px; font-weight: 600; letter-spacing: -0.015em;
   color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 3px 6px;
 }
+.swarm-title.is-switchable { cursor: pointer; }
+.swarm-title.is-switchable:hover { background: rgba(255,255,255,0.06); border-color: var(--border); }
 .canvas-goal-caption {
   position: absolute; top: 14px; left: 16px; z-index: 18; max-width: 320px;
   font-size: 11.5px; color: var(--text-3); pointer-events: none;
@@ -647,7 +650,7 @@ const html = `<!doctype html>
   <header class="hud-bar">
     <div class="hud-left">
       <div id="brandLogo" class="brand-logo"></div>
-      <span id="swarmTitle" class="swarm-title">Pi Swarm</span>
+      <button type="button" id="swarmTitle" class="swarm-title">Pi Swarm</button>
     </div>
 
     <nav class="lens-bar" aria-label="Visual Lenses">
@@ -733,7 +736,7 @@ const html = `<!doctype html>
       </div>
 
       <div class="dock-capsule">
-        <button type="button" id="optHideInactive" class="dock-btn" title="Filter to active workers only (off shows all)">Live only</button>
+        <button type="button" id="optHideInactive" class="dock-btn" title="Show recent completed workers on the outer ring">History</button>
       </div>
       <div id="mentionsArcCapsule" class="dock-capsule hidden">
         <button type="button" id="optExpandAll" class="dock-btn active" title="Show fanned-out arrows for @all broadcasts">@all arcs</button>

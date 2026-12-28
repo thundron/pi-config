@@ -631,19 +631,20 @@ export class SpatialCanvasEngine {
 		const e = entry.els;
 
 		entry.g.classList.toggle("is-running", isRun);
-		entry.g.classList.toggle("is-retired", isRetired && hasActivePeers);
+		entry.g.classList.toggle("is-retired", isRetired);
 		entry.g.classList.toggle("is-selected", isSel);
 
 		e.pulse.classList.toggle("hidden", !isRun);
 		e.eq.classList.toggle("hidden", !isRun);
 		e.doneSeal.classList.toggle("hidden", !isDone);
+		e.stDot.classList.toggle("hidden", isDone);
 
 		setAttrIfDiff(e.bg, "fill", isRun ? "#131816" : (isSel ? "#181820" : "#121216"));
 		setAttrIfDiff(e.bg, "stroke", isSel ? "#60a5fa" : (isRun ? "rgba(52,211,153,0.48)" : "rgba(255,255,255,0.09)"));
 		setAttrIfDiff(e.bg, "stroke-width", isSel ? 1.8 : 1.1);
-		setAttrIfDiff(e.topRail, "opacity", isRun || isIdle ? "0.8" : "0.3");
+		setAttrIfDiff(e.topRail, "opacity", isRun || isIdle ? "0.8" : "0.24");
 		setAttrIfDiff(e.stDot, "fill", stColor);
-		setAttrIfDiff(e.nameEl, "fill", isRun || isIdle ? "#f4f4f5" : "#d4d4d8");
+		setAttrIfDiff(e.nameEl, "fill", isRun || isIdle ? "#f4f4f5" : "#a1a1aa");
 
 		const sl = shortStatusLabel(a);
 		setTextIfDiff(e.statEl, sl.length > 20 ? `${sl.slice(0, 19)}…` : sl);
@@ -669,6 +670,7 @@ export class SpatialCanvasEngine {
 			layout,
 			hideInactive,
 			expandAll,
+			replayMode,
 			selectedId,
 		} = opts;
 
@@ -778,12 +780,16 @@ export class SpatialCanvasEngine {
 		// Update Coordinator hex core in place
 		const totalTasks = agents.length;
 		const doneTasks = agents.filter((a) => a.status === "done").length;
-		setAttrIfDiff(this.coordNode.fill, "stroke", activeList.length > 0 ? "rgba(251, 191, 36, 0.58)" : "rgba(255,255,255,0.16)");
+		const isSwarmActive = activeList.length > 0;
+		setAttrIfDiff(this.coordNode.fill, "stroke", isSwarmActive ? "rgba(251, 191, 36, 0.58)" : "rgba(255,255,255,0.16)");
+		setAttrIfDiff(this.coordNode.prog, "stroke", isSwarmActive ? "#4ade80" : "rgba(161, 161, 170, 0.35)");
 		const frac = totalTasks > 0 ? Math.min(1, doneTasks / totalTasks) : 0;
 		setAttrIfDiff(this.coordNode.prog, "stroke-dasharray", `${(this.coordNode.perim * frac).toFixed(1)} ${this.coordNode.perim.toFixed(1)}`);
 		setTextIfDiff(
 			this.coordNode.sub,
-			activeList.length > 0 ? `${activeList.length} live · ${doneTasks}/${totalTasks}` : `${doneTasks}/${totalTasks} done`,
+			isSwarmActive
+				? `${activeList.length} live · ${doneTasks}/${totalTasks}`
+				: (totalTasks > 0 ? `Idle · ${doneTasks}/${totalTasks}` : "Idle"),
 		);
 
 		// Compute target semantic polar positions for visible workers
@@ -899,7 +905,10 @@ export class SpatialCanvasEngine {
 		}
 
 		const activeKeys = new Set();
-		if (activeStep) {
+		// Animate glowing packets ONLY during explicit Time-Travel Replay or genuinely fresh (<20s) live traffic!
+		const stepAgeMs = activeStep && activeStep.ts ? Math.max(0, Date.now() - (Date.parse(activeStep.ts) || 0)) : Infinity;
+		const shouldAnimateStep = Boolean(activeStep && (replayMode || (activeList.length > 0 && stepAgeMs < 20_000)));
+		if (shouldAnimateStep) {
 			const from = String(activeStep.sender || "coordinator").toLowerCase();
 			for (const m of activeStep.mentions || []) {
 				const ml = String(m).toLowerCase();
@@ -940,8 +949,8 @@ export class SpatialCanvasEngine {
 				this.commArcs.set(k, arc);
 			}
 			setAttrIfDiff(arc.path, "d", dStr);
-			setAttrIfDiff(arc.path, "stroke", isHi ? "#60a5fa" : "rgba(96, 165, 250, 0.28)");
-			setAttrIfDiff(arc.path, "stroke-width", isHi ? 2.2 : Math.min(2.6, 1.1 + e.count * 0.35));
+			setAttrIfDiff(arc.path, "stroke", isHi ? "#60a5fa" : "rgba(148, 163, 184, 0.16)");
+			setAttrIfDiff(arc.path, "stroke-width", isHi ? 2.2 : Math.min(2.0, 0.9 + e.count * 0.25));
 			setAttrIfDiff(arc.path, "stroke-dasharray", e.viaAll ? "4 4" : null);
 			setAttrIfDiff(arc.path, "marker-end", isHi ? "url(#orbit-arrow-blue)" : "url(#orbit-arrow-dim)");
 

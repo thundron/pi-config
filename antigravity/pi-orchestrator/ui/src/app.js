@@ -21,9 +21,10 @@ const state = {
 	snapshot: null,
 	lens: "canvas", // "canvas" | "timeline" | "territory" | "board"
 	canvasLayout: "orbit", // "orbit" | "hive" | "mentions"
-	hideInactive: false,
+	hideInactive: true, // Calm idle default (matches regular /swarm); toggle History to show completed outer ring
 	expandAll: true,
 	replayMode: false,
+	selectedWorkspace: "", // "" = All / auto (only switchable when 2+ distinct workspaces exist)
 
 	// Timeline lens controls
 	timelineRange: "wave",
@@ -296,7 +297,13 @@ function agentRecencyMs(a) {
 	return Number.isFinite(t) ? t : 0;
 }
 
-function getAllRuns() {
+function normalizeWorkspaceName(cwd) {
+	if (!cwd) return "";
+	const base = String(cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+	return base.trim();
+}
+
+function getAllRunsUnfiltered() {
 	const snap = state.snapshot;
 	if (!snap) return [];
 	// Merge live_agents + recent_agents + disk_runs so older live MCP servers (whose
@@ -336,6 +343,47 @@ function getAllRuns() {
 	const active = merged.filter((a) => a.status === "running" || a.status === "idle");
 	const settled = merged.filter((a) => a.status !== "running" && a.status !== "idle").slice(0, 40);
 	return [...active, ...settled];
+}
+
+function resolveCanonicalWorkspace(a, baseNames) {
+	const raw = normalizeWorkspaceName(a?.cwd);
+	if (!raw) return "";
+	const low = raw.toLowerCase();
+	// Collapse sibling git worktrees like "Victory-spv-opt" into their base repo "Victory" when present.
+	for (const base of baseNames) {
+		if (low !== base.low && low.startsWith(`${base.low}-`)) return base.label;
+	}
+	return raw;
+}
+
+function getAvailableWorkspaces() {
+	const runs = getAllRunsUnfiltered();
+	const rawMap = new Map();
+	for (const a of runs) {
+		const name = normalizeWorkspaceName(a.cwd);
+		if (!name) continue;
+		const low = name.toLowerCase();
+		if (!rawMap.has(low)) rawMap.set(low, { low, label: name, count: 0, active: 0 });
+	}
+	const baseNames = Array.from(rawMap.values()).sort((a, b) => a.low.length - b.low.length);
+	const grouped = new Map();
+	for (const a of runs) {
+		const label = resolveCanonicalWorkspace(a, baseNames);
+		if (!label) continue;
+		const low = label.toLowerCase();
+		const entry = grouped.get(low) || { id: low, label, count: 0, active: 0 };
+		entry.count += 1;
+		if (a.status === "running" || a.status === "idle") entry.active += 1;
+		grouped.set(low, entry);
+	}
+	return { list: Array.from(grouped.values()), baseNames };
+}
+
+function getAllRuns() {
+	const runs = getAllRunsUnfiltered();
+	if (!state.selectedWorkspace) return runs;
+	const { baseNames } = getAvailableWorkspaces();
+	return runs.filter((a) => resolveCanonicalWorkspace(a, baseNames).toLowerCase() === state.selectedWorkspace);
 }
 
 function getUniqueAgents() {
@@ -477,8 +525,23 @@ function renderHeaderHud() {
 		brand.appendChild(createAvatarSvg("coordinator", 24));
 	}
 
+	const wsInfo = getAvailableWorkspaces();
+	const wsList = wsInfo.list;
+	if (state.selectedWorkspace && !wsList.some((w) => w.id === state.selectedWorkspace)) {
+		state.selectedWorkspace = "";
+	}
+	const selectedWsObj = wsList.find((w) => w.id === state.selectedWorkspace);
+	const singleWsLabel = wsList.length === 1 ? wsList[0].label : "";
+	const baseTitle = selectedWsObj
+		? selectedWsObj.label
+		: (wsList.length >= 2 ? "All workspaces" : (singleWsLabel || displayTitle));
 	const titleEl = $("swarmTitle");
-	if (titleEl) setText(titleEl, displayTitle);
+	if (titleEl) {
+		const switchable = wsList.length >= 2;
+		titleEl.classList.toggle("is-switchable", switchable);
+		setText(titleEl, switchable ? `${baseTitle} ▾` : baseTitle);
+		titleEl.title = switchable ? "Switch workspace swarm" : "";
+	}
 
 	const goalEl = $("canvasGoalCaption");
 	const goalText = (snap.meta?.goal || "").trim();
@@ -562,8 +625,9 @@ function syncCanvasLens() {
 		activeStep,
 		stepsUpToCursor,
 		layout: state.canvasLayout,
-		hideInactive: state.hideInactive,
+		hideInactive: state.replayMode ? false : state.hideInactive,
 		expandAll: state.expandAll,
+		replayMode: state.replayMode,
 		selectedId: state.drawerAgentId,
 	});
 
@@ -602,9 +666,11 @@ function updateCanvasControls(entries, activeStep) {
 			: "No events",
 	);
 
-	// Delta-guarded Comms Ticker
+	// Delta-guarded Comms Ticker (hidden when swarm is calm/idle with History off)
+	const hasLiveWorkers = getUniqueAgents().some((a) => a.status === "running" || a.status === "idle");
 	const ticker = $("commsTicker");
-	const nextTickerKey = !activeStep || state.replayMode ? "hidden" : `${activeStep.id || state.replayIndex}|${activeStep.sender}|${activeStep.ts}`;
+	const showTicker = Boolean(activeStep && !state.replayMode && (hasLiveWorkers || !state.hideInactive));
+	const nextTickerKey = !showTicker ? "hidden" : `${activeStep.id || state.replayIndex}|${activeStep.sender}|${activeStep.ts}`;
 	if (ticker && nextTickerKey !== state.tickerKey) {
 		state.tickerKey = nextTickerKey;
 		if (nextTickerKey === "hidden") {
@@ -690,7 +756,7 @@ function updateCanvasControls(entries, activeStep) {
 	document.querySelectorAll(".layout-btn").forEach((b) => {
 		b.classList.toggle("active", b.dataset.layout === state.canvasLayout);
 	});
-	$("optHideInactive")?.classList.toggle("active", state.hideInactive);
+	$("optHideInactive")?.classList.toggle("active", !state.hideInactive);
 	$("optExpandAll")?.classList.toggle("active", state.expandAll);
 	$("mentionsArcCapsule")?.classList.toggle("hidden", state.canvasLayout !== "mentions");
 }
@@ -1560,6 +1626,28 @@ function wireEvents() {
 	const tlMount = $("timelineMount");
 	tlMount?.addEventListener("pointerenter", () => { state.timelineHovering = true; });
 	tlMount?.addEventListener("pointerleave", () => { state.timelineHovering = false; });
+
+	// Workspace switcher in header (only active when 2+ workspaces exist)
+	$("swarmTitle")?.addEventListener("click", (ev) => {
+		const { list } = getAvailableWorkspaces();
+		if (list.length < 2) return;
+		ev.stopPropagation();
+		const items = [
+			{ value: "", label: "All workspaces", meta: `${list.reduce((s, w) => s + w.count, 0)} runs`, active: !state.selectedWorkspace },
+			...list.map((w) => ({
+				value: w.id,
+				label: w.label,
+				meta: w.active > 0 ? `${w.active} live` : `${w.count} runs`,
+				dot: w.active > 0 ? "green" : "zinc",
+				active: state.selectedWorkspace === w.id,
+			})),
+		];
+		openGlassMenu($("swarmTitle"), items, (v) => {
+			state.selectedWorkspace = v;
+			renderAll(true);
+			canvasEngine?.fitToContent();
+		}, { header: "Workspaces" });
+	});
 
 	// Lens switcher
 	document.querySelectorAll(".lens-btn").forEach((btn) => {
