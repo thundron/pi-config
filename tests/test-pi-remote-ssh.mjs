@@ -70,8 +70,9 @@ test("pi-remote-ssh builds safe Windows & POSIX SSH RPC specs with -R tunnel and
   assert.ok(winSpec.argv.includes("-R"));
   assert.ok(winSpec.argv.includes("127.0.0.1:54321:127.0.0.1:54321"));
   const remoteCmd = winSpec.argv[winSpec.argv.length - 1];
-  assert.match(remoteCmd, /^powershell -NoProfile -NonInteractive -EncodedCommand /);
+  assert.match(remoteCmd, /^powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand /);
   const decodedPs = Buffer.from(remoteCmd.split(" ").pop(), "base64").toString("utf16le");
+  assert.match(decodedPs, /\$ProgressPreference = 'SilentlyContinue'/);
   assert.match(decodedPs, /\$env:PI_BOARD_URL = 'http:\/\/127\.0\.0\.1:54321'/);
   assert.match(decodedPs, /\$env:PI_BOARD_TOKEN = 'tok123'/);
   assert.match(decodedPs, /Set-Location -LiteralPath 'C:\\Users\\annac\\development\\Victory'/);

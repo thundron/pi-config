@@ -108,14 +108,35 @@ export function activeAttentionThreads(agents) {
 	return new Set(agents.filter((a) => a.thread && isActive(a.status)).map(threadKey));
 }
 
-export function isRecentAttention(a, activeThreadSet = new Set(), nowMs = Date.now()) {
-	return isAttention(a.status) && (nowMs - agentRecencyMs(a) <= 30 * 60_000 || activeThreadSet.has(threadKey(a)));
+export function resolvedThreadDoneMs(agents) {
+	// Track the newest successful (`done`) worker timestamp per named thread so an
+	// earlier failed attempt that was already retried and succeeded in the same
+	// thread (e.g. w8a failed -> w8b done) is demoted to History automatically.
+	const map = new Map();
+	for (const a of agents) {
+		if (!a.thread || a.status !== "done") continue;
+		const k = threadKey(a);
+		const t = agentRecencyMs(a);
+		if (t > (map.get(k) || 0)) map.set(k, t);
+	}
+	return map;
+}
+
+export function isRecentAttention(a, activeThreadSet = new Set(), nowMs = Date.now(), resolvedDoneMap = null) {
+	if (!isAttention(a.status)) return false;
+	const tk = threadKey(a);
+	if (activeThreadSet.has(tk)) return true;
+	if (a.thread && resolvedDoneMap && (resolvedDoneMap.get(tk) || 0) > agentRecencyMs(a)) {
+		return false;
+	}
+	return nowMs - agentRecencyMs(a) <= 30 * 60_000;
 }
 
 export function countOlderAttention(agents = []) {
 	const activeThreadSet = activeAttentionThreads(agents);
+	const resolvedDoneMap = resolvedThreadDoneMs(agents);
 	const nowMs = Date.now();
-	return agents.filter((a) => isAttention(a.status) && !isRecentAttention(a, activeThreadSet, nowMs)).length;
+	return agents.filter((a) => isAttention(a.status) && !isRecentAttention(a, activeThreadSet, nowMs, resolvedDoneMap)).length;
 }
 
 function statusStroke(status) {
@@ -255,6 +276,26 @@ function truncateSvgLabel(el, text, charBudget, pixelBudget) {
 		if ((el.getComputedTextLength?.() || 0) <= pixelBudget) break;
 		length--;
 	}
+}
+
+// Middle-ellipsis truncation for agent IDs so distinguishing suffixes (-w8a vs -w8b, -diag)
+// stay readable instead of getting clipped off the right edge.
+function truncateMiddleSvgLabel(el, text, charBudget, pixelBudget) {
+	const chars = Array.from(text);
+	if (chars.length <= charBudget) {
+		setTextIfDiff(el, text);
+		if ((el.getComputedTextLength?.() || 0) <= pixelBudget) return;
+	}
+	let keep = Math.min(chars.length - 1, Math.max(4, charBudget - 1));
+	while (keep >= 4) {
+		const tail = Math.max(3, Math.min(6, Math.floor(keep * 0.42)));
+		const head = Math.max(2, keep - tail);
+		const candidate = `${chars.slice(0, head).join("")}…${chars.slice(chars.length - tail).join("")}`;
+		setTextIfDiff(el, candidate);
+		if ((el.getComputedTextLength?.() || 0) <= pixelBudget) return;
+		keep--;
+	}
+	truncateSvgLabel(el, text, charBudget, pixelBudget);
 }
 
 const OVERLAY_SELECTOR = ".canvas-bottom-bar, .comms-ticker, .canvas-goal-caption, .replay-step-card, #canvasLegend";
@@ -786,7 +827,7 @@ export class SpatialCanvasEngine {
 		const nameKey = `${showMotion}|${isDone}|${a.agent_id}`;
 		if (entry.nameKey !== nameKey) {
 			entry.nameKey = nameKey;
-			truncateSvgLabel(e.nameEl, a.agent_id, showMotion ? 14 : 16, showMotion || isDone ? 108 : 126);
+			truncateMiddleSvgLabel(e.nameEl, a.agent_id, showMotion ? 14 : 17, showMotion || isDone ? 108 : 126);
 		}
 
 		entry.g.classList.toggle("is-running", isRun);
@@ -809,8 +850,10 @@ export class SpatialCanvasEngine {
 		setTextIfDiff(e.statEl, sl.length > 20 ? `${sl.slice(0, 19)}…` : sl);
 		setAttrIfDiff(e.statEl, "fill", statusTextColor(a.status));
 
-		const filesN = Array.isArray(a.allow_write) ? a.allow_write.length : 0;
-		const rawFoot = filesN > 0 ? `${filesN}f · ${shortModel(a.model)}` : shortModel(a.model);
+		const hostTag = a.host ? `@${a.host}` : "";
+		const turnsTag = !hostTag && !isDone && (a.turns || 0) > 0 ? `${a.turns}t` : "";
+		const prefix = hostTag || turnsTag;
+		const rawFoot = prefix ? `${prefix} · ${shortModel(a.model)}` : shortModel(a.model);
 		const duration = fmtDur(a.elapsed_ms);
 		if (entry.footKey !== `${rawFoot}|${duration}`) {
 			entry.footKey = `${rawFoot}|${duration}`;
@@ -874,7 +917,8 @@ export class SpatialCanvasEngine {
 			: null;
 
 		const activeThreadSet = activeAttentionThreads(agents);
-		const liveAttention = (a) => isRecentAttention(a, activeThreadSet, nowMs);
+		const resolvedDoneMap = resolvedThreadDoneMs(agents);
+		const liveAttention = (a) => isRecentAttention(a, activeThreadSet, nowMs, resolvedDoneMap);
 		if (this.layout !== "orbit") {
 			const visible = hideInactive ? agents.filter((a) => isActive(a.status) || liveAttention(a)) : agents;
 			const altKey = JSON.stringify({
@@ -985,6 +1029,13 @@ export class SpatialCanvasEngine {
 			setAttrIfDiff(this.innerRingLbl, "y", labelBaseline(innerPoints, Number(ry)).toFixed(1));
 			setTextIfDiff(this.innerRingLbl, attentionList.length
 				? (activeList.length ? "ACTIVE & ATTENTION" : "NEEDS ATTENTION") : "ACTIVE");
+			setAttrIfDiff(
+				this.innerRingLbl,
+				"fill",
+				attentionList.length
+					? (activeList.length ? "rgba(251, 191, 36, 0.72)" : "rgba(248, 113, 113, 0.78)")
+					: "rgba(52, 211, 153, 0.42)",
+			);
 		}
 		this.outerRingEl.classList.toggle("hidden", outerR <= 0);
 		this.outerRingLbl.classList.toggle("hidden", outerR <= 0);

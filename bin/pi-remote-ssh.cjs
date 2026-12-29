@@ -94,6 +94,7 @@ function encodePsCommand(script) {
 function buildWindowsRemoteRpcCommand({ remoteCwd, envVars, piArgs, remoteSessionRelPath }) {
   const lines = [
     "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
     // Ensure standard Node/npm/Pi paths exist even in non-interactive OpenSSH sessions
     "$extra = @((Join-Path $HOME '.local\\bin'), (Join-Path $env:APPDATA 'npm'), 'C:\\Program Files\\nodejs', (Join-Path $env:LOCALAPPDATA 'Programs\\nodejs'))",
     "$env:PATH = (($extra | Where-Object { $_ -and (Test-Path $_) }) + @($env:PATH)) -join ';'",
@@ -130,7 +131,7 @@ function buildWindowsRemoteRpcCommand({ remoteCwd, envVars, piArgs, remoteSessio
   lines.push("exit 127");
 
   const b64 = encodePsCommand(lines.join("\n"));
-  return `powershell -NoProfile -NonInteractive -EncodedCommand ${b64}`;
+  return `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${b64}`;
 }
 
 function buildPosixRemoteRpcCommand({ remoteCwd, envVars, piArgs, remoteSessionRelPath }) {
@@ -271,6 +272,7 @@ async function probeRemoteGitState({ host, remoteCwd, localHeadSha, timeoutMs = 
   if (winRemote) {
     const ps = [
       "$ErrorActionPreference = 'SilentlyContinue'",
+      "$ProgressPreference = 'SilentlyContinue'",
       `Set-Location -LiteralPath ${psSingleQuote(remoteCwd)}`,
       `$rh = (& git rev-parse HEAD 2>$null | Out-String).Trim()`,
       `& git cat-file -e ${psSingleQuote(`${localHeadSha}^{commit}`)} 2>$null`,
@@ -279,7 +281,7 @@ async function probeRemoteGitState({ host, remoteCwd, localHeadSha, timeoutMs = 
       "Write-Output \"HAS_HEAD=$has\"",
       "exit 0",
     ].join("\n");
-    cmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsCommand(ps)}`;
+    cmd = `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePsCommand(ps)}`;
   } else {
     const sh = [
       `cd ${shSingleQuote(remoteCwd)}`,
@@ -548,6 +550,7 @@ async function collectRemoteGitSummary({
       : "@()";
     const ps = [
       `$ErrorActionPreference = 'SilentlyContinue'`,
+      `$ProgressPreference = 'SilentlyContinue'`,
       `Set-Location -LiteralPath ${psSingleQuote(remoteCwd)}`,
       `$sc = ${scopeExpr}`,
       "Write-Output '<<<PI_STAT>>>'",
@@ -557,7 +560,7 @@ async function collectRemoteGitSummary({
       ...(includePatch ? ["Write-Output '<<<PI_PATCH>>>'", "& git diff HEAD @sc"] : []),
       "exit 0",
     ].join("\n");
-    remoteCmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsCommand(ps)}`;
+    remoteCmd = `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encodePsCommand(ps)}`;
   } else {
     const scopeStr = concreteScopes.length > 0 ? ` -- ${concreteScopes.map(shSingleQuote).join(" ")}` : "";
     const sh = [

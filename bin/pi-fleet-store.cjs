@@ -333,6 +333,8 @@ function listDiskRuns(fleetHome, maxRuns = 24) {
         task_title: extractTaskTitle(instHead, agentIdResolved),
         thread: (stateDoc && stateDoc.thread) || (agentDoc && agentDoc.thread) || undefined,
         cwd: (stateDoc && stateDoc.cwd) || (agentDoc && agentDoc.cwd),
+        host: (stateDoc && stateDoc.host) || (agentDoc && agentDoc.host) || undefined,
+        remote_cwd: (stateDoc && (stateDoc.remote_cwd || stateDoc.remoteCwd)) || (agentDoc && (agentDoc.remote_cwd || agentDoc.remoteCwd)) || undefined,
         repo_cwd: (stateDoc && (stateDoc.repo_cwd || stateDoc.repoCwd)) || (agentDoc && (agentDoc.repo_cwd || agentDoc.repoCwd)) || undefined,
         board_id: (stateDoc && (stateDoc.board_id || stateDoc.boardId)) || (agentDoc && (agentDoc.board_id || agentDoc.boardId)) || undefined,
         worktree: (stateDoc && stateDoc.worktree) || (agentDoc && agentDoc.worktree),

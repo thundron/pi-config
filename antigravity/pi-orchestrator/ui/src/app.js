@@ -13,6 +13,7 @@ import {
 	activeAttentionThreads,
 	countOlderAttention,
 	isRecentAttention,
+	resolvedThreadDoneMs,
 	renderTerritoryView,
 	renderTimelineView,
 } from "./spatial-views.js";
@@ -860,8 +861,9 @@ function showHoverCard(agentOrId, pos) {
 
 function recentAttentionAgents(agents = getUniqueAgents()) {
 	const activeThreads = activeAttentionThreads(agents);
+	const resolvedDone = resolvedThreadDoneMs(agents);
 	const now = Date.now();
-	return agents.filter((a) => isRecentAttention(a, activeThreads, now));
+	return agents.filter((a) => isRecentAttention(a, activeThreads, now, resolvedDone));
 }
 
 function renderHeaderHud() {

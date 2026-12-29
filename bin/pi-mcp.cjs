@@ -2242,6 +2242,37 @@ function createMcpDispatcher(options = {}) {
 
   async function handlePiAbort(rawArgs) {
     const rawId = rawArgs && rawArgs.agent_id;
+    const persistAbortedState = (rec) => {
+      try {
+        if (!rec || !rec.eventsPath) return;
+        const aDir = dirname(rec.eventsPath);
+        const statePath = join(aDir, "state.json");
+        if (existsSync(aDir) && !existsSync(statePath)) {
+          writeFileSync(
+            statePath,
+            `${JSON.stringify({
+              status: "aborted",
+              id: rec.id,
+              run_id: rec.runId,
+              role: rec.role,
+              host: rec.host,
+              remote_cwd: rec.remoteCwd,
+              cwd: rec.cwd,
+              repo_cwd: rec.cwd,
+              board_id: rec.boardId,
+              thread: rec.thread,
+              session_file: rec.sessionFile,
+              wall_ms: Math.max(0, (rec.endedAt || Date.now()) - rec.startedAt),
+              turns: rec.turns || 0,
+              tool_calls: rec.toolCalls || 0,
+              cost_usd: Number((rec.costUsd || 0).toFixed(6)),
+              error: rec.error || "aborted by coordinator",
+            }, null, 2)}\n`,
+            "utf8",
+          );
+        }
+      } catch { /* best-effort */ }
+    };
     const abortDetached = async (w) => {
       const bRes = await sendWorkerBusRpc(w.agent_id, "abort", undefined, 1_500);
       if (bRes.ok) return;
@@ -2254,13 +2285,16 @@ function createMcpDispatcher(options = {}) {
     if (rawId === "all") {
       const aborted = [];
       const kills = [];
+      const abortedRecs = [];
       for (const rec of agents.values()) {
         if (rec.status === "running" || rec.status === "idle") {
           rec.status = "aborted";
+          rec.endedAt = Date.now();
           rec.error = "aborted by coordinator";
           if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
           kills.push(killProcessTreeAsync(rec.child));
           aborted.push(rec.id);
+          abortedRecs.push(rec);
         }
       }
       for (const w of getLiveDetachedDiskWorkers()) {
@@ -2268,6 +2302,7 @@ function createMcpDispatcher(options = {}) {
         kills.push(abortDetached(w));
       }
       await Promise.all(kills);
+      for (const rec of abortedRecs) persistAbortedState(rec);
       return { isError: false, data: { aborted } };
     }
     const idCheck = validateSafeIdentifier(rawId, "agent_id");
@@ -2276,9 +2311,11 @@ function createMcpDispatcher(options = {}) {
     if (rec) {
       if (rec.status === "running" || rec.status === "idle") {
         rec.status = "aborted";
+        rec.endedAt = Date.now();
         rec.error = "aborted by coordinator";
         if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
         await killProcessTreeAsync(rec.child);
+        persistAbortedState(rec);
       }
       return { isError: false, data: { agent_id: rec.id, status: rec.status } };
     }

@@ -591,6 +591,7 @@ async function runSingleChildInvocation({
 
   let rpcClosing = false;
   let rpcIdle = false;
+  let rpcSettledCleanly = false;
   const closeRpcGracefully = () => {
     if (rpcClosing) return;
     rpcClosing = true;
@@ -752,6 +753,7 @@ async function runSingleChildInvocation({
           }
         } else {
           // Default exit-on-idle lifecycle: flush --session cleanly and exit to 0 MiB idle RAM!
+          if (!ev.aborted) rpcSettledCleanly = true;
           closeRpcGracefully();
         }
         return;
@@ -1199,7 +1201,7 @@ async function runSingleChildInvocation({
   }
   busPendingAck.clear();
   if (busConn) {
-    emitBusWorkerUpdate(aborted ? "aborted" : (exitCode === 0 ? "done" : "error"));
+    emitBusWorkerUpdate(aborted ? "aborted" : ((exitCode === 0 || rpcSettledCleanly) ? "done" : "error"));
     try { busConn.close(); } catch { /* ignore */ }
     busConn = null;
   }
@@ -1232,7 +1234,7 @@ async function runSingleChildInvocation({
   } else if (aborted) {
     status = "aborted";
     error = "subagent aborted by parent signal";
-  } else if (exitCode !== 0 || summary.stopReason === "error" || summary.stopReason === "aborted") {
+  } else if ((!rpcSettledCleanly && exitCode !== 0) || summary.stopReason === "error" || summary.stopReason === "aborted") {
     status = "error";
     if (!error) error = stderrTail.trim() || `child exited with status ${exitCode ?? "null"}`;
   }
@@ -1507,7 +1509,27 @@ async function executeSubagentRun(parsed, agentDir, routing) {
         runId,
       });
       if (!syncRes.ok) {
-        console.error(`pi subagent: ${syncRes.error}`);
+        const errPayload = {
+          status: "error",
+          id: agentId,
+          run_id: runId,
+          role: opts.role,
+          host: opts.host,
+          remote_cwd: opts.remoteCwd || baseCwd,
+          cwd: baseCwd,
+          repo_cwd: baseCwd,
+          board_id: (process.env.PI_BOARD_ID || "").trim() || undefined,
+          thread: (process.env.PI_THREAD || "").trim() || undefined,
+          wall_ms: 0,
+          turns: 0,
+          tool_calls: 0,
+          cost_usd: 0,
+          error: syncRes.error,
+          result: "",
+        };
+        try { writeFileSync(join(agentDirOut, "state.json"), `${JSON.stringify(errPayload, null, 2)}\n`); } catch { /* ignore */ }
+        if (opts.streamJson) process.stdout.write(`${JSON.stringify({ type: "result", ...errPayload, ts: Date.now() })}\n`);
+        else console.error(`pi subagent: ${syncRes.error}`);
         return 1;
       }
     }
@@ -1977,6 +1999,8 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     model: activeModel.model,
     thinking: activeModel.thinking,
     role: opts.role,
+    host: opts.host || undefined,
+    remote_cwd: opts.remoteCwd || undefined,
     cwd: effectiveCwd,
     repo_cwd: baseCwd,
     board_id: (process.env.PI_BOARD_ID || "").trim() || undefined,
