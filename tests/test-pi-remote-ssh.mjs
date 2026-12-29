@@ -214,3 +214,25 @@ test("Zig pi-busd HTTP board bridge (/board/post, /board/read, Bearer auth, SSE)
     rmSync(fleetHome, { recursive: true, force: true });
   }
 });
+
+test("resolveIncrementalBundleSpec selects 0-byte no-op, incremental <base>..HEAD, or full fallback", async () => {
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim();
+  const parent = spawnSync("git", ["rev-parse", "HEAD~1"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim();
+
+  // 1. Remote already has HEAD -> 0-byte already_present
+  const p0 = await remoteSsh.resolveIncrementalBundleSpec(REPO_ROOT, head, parent, true);
+  assert.equal(p0.mode, "already_present");
+  const pSame = await remoteSsh.resolveIncrementalBundleSpec(REPO_ROOT, head, head, false);
+  assert.equal(pSame.mode, "already_present");
+
+  // 2. Remote at parent commit -> incremental <parent>..HEAD!
+  const pInc = await remoteSsh.resolveIncrementalBundleSpec(REPO_ROOT, head, parent, false);
+  assert.equal(pInc.mode, "incremental");
+  assert.equal(pInc.baseSha, parent);
+  assert.equal(pInc.revSpec, `${parent}..HEAD`);
+
+  // 3. Unknown remote SHA -> full HEAD streaming fallback
+  const pFull = await remoteSsh.resolveIncrementalBundleSpec(REPO_ROOT, head, "0".repeat(40), false);
+  assert.equal(pFull.mode, "full");
+  assert.equal(pFull.revSpec, "HEAD");
+});

@@ -12,8 +12,9 @@ const { homedir } = require("node:os");
 const { join } = require("node:path");
 
 const SAFE_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
+const HEX_SHA_RE = /^[0-9a-fA-F]{40}$/;
 const GLOB_META_RE = /[*?[]/;
-const DEFAULT_SSH_TIMEOUT_MS = 60_000;
+const DEFAULT_SSH_TIMEOUT_MS = 120_000;
 
 const WIN_SSH_ENV_SCRIPT = [
   "# Sourced automatically via BASH_ENV in Pi worker subshells on Windows so",
@@ -262,9 +263,151 @@ function pipeStreamToSsh(host, remoteCmd, inputBuf, timeoutMs = DEFAULT_SSH_TIME
 }
 
 /**
- * Streams coordinator's current HEAD commit (via `git bundle create - HEAD`)
- * and optional dirty patch (`git diff HEAD`) directly over SSH into `remoteCwd`
- * without requiring remote push credentials or manual `scp`.
+ * Probes remote repo HEAD and whether `localHeadSha` is already present on remote.
+ */
+async function probeRemoteGitState({ host, remoteCwd, localHeadSha, timeoutMs = 15_000 }) {
+  const winRemote = isWindowsRemotePath(remoteCwd);
+  let cmd;
+  if (winRemote) {
+    const ps = [
+      "$ErrorActionPreference = 'SilentlyContinue'",
+      `Set-Location -LiteralPath ${psSingleQuote(remoteCwd)}`,
+      `$rh = (& git rev-parse HEAD 2>$null | Out-String).Trim()`,
+      `& git cat-file -e ${psSingleQuote(`${localHeadSha}^{commit}`)} 2>$null`,
+      "$has = if ($LASTEXITCODE -eq 0) { '1' } else { '0' }",
+      "Write-Output \"REMOTE_HEAD=$rh\"",
+      "Write-Output \"HAS_HEAD=$has\"",
+      "exit 0",
+    ].join("\n");
+    cmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsCommand(ps)}`;
+  } else {
+    const sh = [
+      `cd ${shSingleQuote(remoteCwd)}`,
+      'rh="$(git rev-parse HEAD 2>/dev/null || true)"',
+      `if git cat-file -e ${shSingleQuote(`${localHeadSha}^{commit}`)} 2>/dev/null; then has=1; else has=0; fi`,
+      'printf "REMOTE_HEAD=%s\\nHAS_HEAD=%s\\n" "$rh" "$has"',
+    ].join(" && ");
+    cmd = `sh -c ${shSingleQuote(sh)}`;
+  }
+  const res = await execFilePromise(resolveLocalSshBin(), ["-T", "-o", "BatchMode=yes", host, cmd], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+  });
+  if (!res.ok) return { ok: false, error: res.error || res.stderr.trim() || "remote_probe_failed" };
+  const rhMatch = res.stdout.match(/REMOTE_HEAD=([0-9a-fA-F]{40})/);
+  const hasMatch = res.stdout.match(/HAS_HEAD=([01])/);
+  return {
+    ok: true,
+    remoteHead: rhMatch ? rhMatch[1] : "",
+    hasHead: hasMatch ? hasMatch[1] === "1" : false,
+  };
+}
+
+/**
+ * Computes the minimal bundle rev-spec locally given `localHeadSha` and `remoteHeadSha`.
+ *   - `{ mode: "already_present" }` when remote already has `localHeadSha` (0 bytes!)
+ *   - `{ mode: "incremental", revSpec: "<mergeBase>..HEAD", baseSha }` when shared ancestor exists
+ *   - `{ mode: "full", revSpec: "HEAD" }` only when no shared history exists
+ */
+async function resolveIncrementalBundleSpec(localCwd, localHeadSha, remoteHeadSha, remoteHasHead = false) {
+  if (remoteHasHead || (remoteHeadSha && remoteHeadSha.toLowerCase() === localHeadSha.toLowerCase())) {
+    return { mode: "already_present" };
+  }
+  if (remoteHeadSha && HEX_SHA_RE.test(remoteHeadSha)) {
+    const hasRemoteLocal = await execFilePromise("git", ["cat-file", "-e", `${remoteHeadSha}^{commit}`], {
+      cwd: localCwd,
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    if (hasRemoteLocal.ok) {
+      const mb = await execFilePromise("git", ["merge-base", remoteHeadSha, "HEAD"], {
+        cwd: localCwd,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      const baseSha = mb.ok ? mb.stdout.trim() : "";
+      if (HEX_SHA_RE.test(baseSha)) {
+        if (baseSha.toLowerCase() === localHeadSha.toLowerCase()) {
+          return { mode: "already_present" };
+        }
+        return { mode: "incremental", revSpec: `${baseSha}..HEAD`, baseSha };
+      }
+    }
+  }
+  return { mode: "full", revSpec: "HEAD" };
+}
+
+/**
+ * Streams `git bundle create - <revSpec>` stdout directly into `ssh` stdin
+ * (zero intermediate RAM buffer / zero maxBuffer cap!).
+ */
+function streamGitBundleToSsh({ localCwd, revSpec, host, remoteCmd, timeoutMs = DEFAULT_SSH_TIMEOUT_MS }) {
+  return new Promise((resolveStream) => {
+    const gitProc = spawn("git", ["bundle", "create", "-", revSpec], {
+      cwd: localCwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const sshProc = spawn(resolveLocalSshBin(), ["-T", "-o", "BatchMode=yes", host, remoteCmd], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    let gitStderr = "";
+    let sshStdout = "";
+    let sshStderr = "";
+    let gitCode = null;
+    let sshCode = null;
+    let bytesStreamed = 0;
+    let done = false;
+
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolveStream(res);
+    };
+
+    const timer = setTimeout(() => {
+      try { gitProc.kill("SIGTERM"); } catch { /* ignore */ }
+      try { sshProc.kill("SIGTERM"); } catch { /* ignore */ }
+      finish({ ok: false, bytesStreamed, error: `Streaming git bundle (${revSpec}) timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref?.();
+
+    gitProc.stdout.on("data", (chunk) => { bytesStreamed += chunk.length; });
+    gitProc.stderr.setEncoding("utf8");
+    gitProc.stderr.on("data", (d) => { gitStderr += d; });
+    sshProc.stdout.setEncoding("utf8");
+    sshProc.stderr.setEncoding("utf8");
+    sshProc.stdout.on("data", (d) => { sshStdout += d; });
+    sshProc.stderr.on("data", (d) => { sshStderr += d; });
+
+    sshProc.stdin.on("error", () => { /* remote closed stdin early */ });
+    gitProc.stdout.pipe(sshProc.stdin);
+
+    const maybeDone = () => {
+      if (gitCode === null || sshCode === null) return;
+      if (gitCode !== 0) {
+        finish({ ok: false, bytesStreamed, error: `Local git bundle (${revSpec}) failed (exit ${gitCode}): ${gitStderr.trim()}` });
+      } else if (sshCode !== 0) {
+        finish({ ok: false, bytesStreamed, error: `Remote HEAD sync failed (exit ${sshCode}): ${sshStderr.trim() || sshStdout.trim()}` });
+      } else {
+        finish({ ok: true, bytesStreamed });
+      }
+    };
+
+    gitProc.once("error", (err) => { gitCode = 1; gitStderr += err.message; maybeDone(); });
+    sshProc.once("error", (err) => { sshCode = 1; sshStderr += err.message; maybeDone(); });
+    gitProc.once("close", (c) => { gitCode = c ?? 1; maybeDone(); });
+    sshProc.once("close", (c) => { sshCode = c ?? 1; maybeDone(); });
+  });
+}
+
+/**
+ * Incrementally syncs coordinator's current HEAD commit (0-byte no-op if present,
+ * `<mergeBase>..HEAD` incremental bundle streamed directly over SSH with zero
+ * maxBuffer cap, or full streamed fallback) plus optional dirty patch (`git diff HEAD`).
  */
 async function syncGitHeadToRemote({ host, remoteCwd, localCwd, syncDirty = false, agentId = "worker", runId = "sync", timeoutMs = DEFAULT_SSH_TIMEOUT_MS }) {
   if (!isSafeSshHost(host)) return { ok: false, error: `Invalid SSH host "${String(host)}"` };
@@ -274,50 +417,73 @@ async function syncGitHeadToRemote({ host, remoteCwd, localCwd, syncDirty = fals
   if (!headRes.ok) return { ok: false, error: `Local git rev-parse HEAD failed: ${headRes.stderr || headRes.error}` };
   const headSha = headRes.stdout.trim();
 
-  // Create in-memory bundle of HEAD (bounded: use single commit range or full HEAD bundle)
-  const bundleRes = await execFilePromise("git", ["bundle", "create", "-", "HEAD"], {
-    cwd: localCwd,
-    encoding: "buffer",
-    timeout: timeoutMs,
-  });
-  if (!bundleRes.ok || !Buffer.isBuffer(bundleRes.stdout) || bundleRes.stdout.length === 0) {
-    return { ok: false, error: `Local git bundle failed: ${bundleRes.stderr || bundleRes.error}` };
-  }
+  const probe = await probeRemoteGitState({ host, remoteCwd, localHeadSha: headSha });
+  const plan = await resolveIncrementalBundleSpec(
+    localCwd,
+    headSha,
+    probe.ok ? probe.remoteHead : "",
+    probe.ok ? probe.hasHead : false,
+  );
 
-  const refName = `refs/pi-sync/${runId}-${agentId}`.replace(/[^A-Za-z0-9/_-]/g, "_");
   const winRemote = isWindowsRemotePath(remoteCwd);
-  let remoteSyncCmd;
-  if (winRemote) {
-    const ps = [
-      "$ErrorActionPreference = 'Stop'",
-      `Set-Location -LiteralPath ${psSingleQuote(remoteCwd)}`,
-      "$tmp = Join-Path ([IO.Path]::GetTempPath()) ('pi-sync-' + [Guid]::NewGuid().ToString('N') + '.bundle')",
-      "try {",
-      "  $in = [Console]::OpenStandardInput()",
-      "  $fs = [IO.File]::Create($tmp)",
-      "  try { $in.CopyTo($fs) } finally { $fs.Dispose() }",
-      `  & git fetch --force $tmp HEAD:${refName}`,
-      "  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-      "  & git checkout --detach FETCH_HEAD",
-      "  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-      "} finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }",
-    ].join("\n");
-    remoteSyncCmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsCommand(ps)}`;
-  } else {
-    const sh = [
-      `cd ${shSingleQuote(remoteCwd)}`,
-      'tmp="$(mktemp /tmp/pi-sync-XXXXXX.bundle)"',
-      'trap \'rm -f "$tmp"\' EXIT',
-      'cat > "$tmp"',
-      `git fetch --force "$tmp" HEAD:${refName}`,
-      "git checkout --detach FETCH_HEAD",
-    ].join(" && ");
-    remoteSyncCmd = `sh -c ${shSingleQuote(sh)}`;
-  }
+  let bytesStreamed = 0;
 
-  const syncRes = await pipeStreamToSsh(host, remoteSyncCmd, bundleRes.stdout, timeoutMs);
-  if (!syncRes.ok) {
-    return { ok: false, headSha, error: `Remote HEAD sync failed: ${syncRes.error || syncRes.stderr}` };
+  if (plan.mode === "already_present") {
+    // Only run checkout if remote HEAD is not already at headSha!
+    if (!probe.ok || probe.remoteHead.toLowerCase() !== headSha.toLowerCase()) {
+      const checkoutCmd = winRemote
+        ? `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsCommand(`$ErrorActionPreference='Stop'; Set-Location -LiteralPath ${psSingleQuote(remoteCwd)}; & git checkout --detach ${headSha}; exit $LASTEXITCODE`)}`
+        : `sh -c ${shSingleQuote(`cd ${shSingleQuote(remoteCwd)} && git checkout --detach ${headSha}`)}`;
+      const coRes = await execFilePromise(resolveLocalSshBin(), ["-T", "-o", "BatchMode=yes", host, checkoutCmd], {
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      if (!coRes.ok) {
+        return { ok: false, headSha, mode: plan.mode, error: `Remote checkout ${headSha} failed: ${coRes.stderr || coRes.error}` };
+      }
+    }
+  } else {
+    const refName = `refs/pi-sync/${runId}-${agentId}`.replace(/[^A-Za-z0-9/_-]/g, "_");
+    let remoteSyncCmd;
+    if (winRemote) {
+      const ps = [
+        "$ErrorActionPreference = 'Stop'",
+        `Set-Location -LiteralPath ${psSingleQuote(remoteCwd)}`,
+        "$tmp = Join-Path ([IO.Path]::GetTempPath()) ('pi-sync-' + [Guid]::NewGuid().ToString('N') + '.bundle')",
+        "try {",
+        "  $in = [Console]::OpenStandardInput()",
+        "  $fs = [IO.File]::Create($tmp)",
+        "  try { $in.CopyTo($fs) } finally { $fs.Dispose() }",
+        `  & git fetch --force $tmp HEAD:${refName}`,
+        "  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+        "  & git checkout --detach FETCH_HEAD",
+        "  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+        "} finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }",
+      ].join("\n");
+      remoteSyncCmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePsCommand(ps)}`;
+    } else {
+      const sh = [
+        `cd ${shSingleQuote(remoteCwd)}`,
+        'tmp="$(mktemp /tmp/pi-sync-XXXXXX.bundle)"',
+        'trap \'rm -f "$tmp"\' EXIT',
+        'cat > "$tmp"',
+        `git fetch --force "$tmp" HEAD:${refName}`,
+        "git checkout --detach FETCH_HEAD",
+      ].join(" && ");
+      remoteSyncCmd = `sh -c ${shSingleQuote(sh)}`;
+    }
+
+    const syncRes = await streamGitBundleToSsh({
+      localCwd,
+      revSpec: plan.revSpec,
+      host,
+      remoteCmd: remoteSyncCmd,
+      timeoutMs,
+    });
+    bytesStreamed = syncRes.bytesStreamed || 0;
+    if (!syncRes.ok) {
+      return { ok: false, headSha, mode: plan.mode, bytesStreamed, error: syncRes.error };
+    }
   }
 
   let dirtyApplied = false;
@@ -348,13 +514,13 @@ async function syncGitHeadToRemote({ host, remoteCwd, localCwd, syncDirty = fals
       }
       const ap = await pipeStreamToSsh(host, applyCmd, diffRes.stdout, timeoutMs);
       if (!ap.ok) {
-        return { ok: false, headSha, error: `Remote dirty patch apply failed: ${ap.error || ap.stderr}` };
+        return { ok: false, headSha, mode: plan.mode, bytesStreamed, error: `Remote dirty patch apply failed: ${ap.error || ap.stderr}` };
       }
       dirtyApplied = true;
     }
   }
 
-  return { ok: true, headSha, dirtyApplied };
+  return { ok: true, headSha, mode: plan.mode, bytesStreamed, dirtyApplied };
 }
 
 /**
@@ -449,6 +615,8 @@ module.exports = {
   collectRemoteGitSummary,
   isSafeSshHost,
   isWindowsRemotePath,
+  probeRemoteGitState,
+  resolveIncrementalBundleSpec,
   resolveLocalSshBin,
   syncGitHeadToRemote,
 };
