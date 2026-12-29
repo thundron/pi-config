@@ -37,6 +37,7 @@ try {
 		"pi-subagent.cjs",
 		"pi-subagent-policy.cjs",
 		"pi-bus-client.cjs",
+		"pi-remote-ssh.cjs",
 		"pi-router.cjs",
 		"pi-router-policy.cjs",
 		"pi-router-features.cjs",

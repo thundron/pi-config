@@ -121,6 +121,7 @@ $links = @(
     @("$BinDir\pi-mcp-policy.cjs", "bin/pi-mcp-policy.cjs"),
     @("$BinDir\pi-board-core.cjs", "bin/pi-board-core.cjs"),
     @("$BinDir\pi-bus-client.cjs", "bin/pi-bus-client.cjs"),
+    @("$BinDir\pi-remote-ssh.cjs", "bin/pi-remote-ssh.cjs"),
     @("$BinDir\pi-fleet-store.cjs", "bin/pi-fleet-store.cjs"),
     @("$BinDir\pi-watch.cjs", "bin/pi-watch.cjs"),
     @("$BinDir\pi-watch.cmd", "bin/pi-watch.cmd"),
@@ -129,6 +130,7 @@ $links = @(
     @("$BinDir\pi-router-features.cjs", "bin/pi-router-features.cjs"),
     @("$BinDir\anthropic-prompt.ts", "bin/anthropic-prompt.ts"),
     @("$PiHome\system-prompt.txt", "agent/system-prompt.txt"),
+    @("$PiHome\win-ssh-env.sh", "agent/win-ssh-env.sh"),
     @("$PiHome\model-routing.json", "agent/model-routing.json"),
     @("$PiHome\router-core.wasm", "agent/router-core.wasm"),
     @("$PiHome\router-encoder.json", "agent/router-encoder.json"),
@@ -252,16 +254,29 @@ if ((Test-Path -LiteralPath (Join-Path $busDir "build.zig")) -and $zigCmd) {
                 $needInstall = ($hBuilt -ne $hLive)
             }
             if ($needInstall) {
-                if (Test-Path -LiteralPath $liveBin) {
-                    try { & $liveBin shutdown | Out-Null } catch { }
-                    Start-Sleep -Milliseconds 250
-                }
                 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-                Copy-Item -LiteralPath $builtBin -Destination $liveBin -Force
+                $staleOld = "$liveBin.old"
+                Remove-Item -LiteralPath $staleOld -Force -ErrorAction SilentlyContinue
+                # Atomic zero-race Windows binary swap: rename running .exe out of the way FIRST,
+                # place the new binary at $liveBin BEFORE shutting down the old daemon, so any
+                # live worker auto-reconnecting spawns the NEW binary immediately!
+                if (Test-Path -LiteralPath $liveBin) {
+                    $movedPath = "$liveBin.old.$Timestamp"
+                    Move-Item -LiteralPath $liveBin -Destination $movedPath -Force
+                    Copy-Item -LiteralPath $builtBin -Destination $liveBin -Force
+                    try { & $liveBin shutdown | Out-Null } catch { }
+                    Start-Sleep -Milliseconds 350
+                    Remove-Item -LiteralPath $movedPath -Force -ErrorAction SilentlyContinue
+                } else {
+                    Copy-Item -LiteralPath $builtBin -Destination $liveBin -Force
+                }
                 Write-Host "  installed: $liveBin (ReleaseSmall)"
             } else {
                 Write-Host "  ok:        $liveBin (up to date)"
             }
+            # Clean up any leftover .old.* binaries from previous upgrades
+            Get-ChildItem -Path $BinDir -Filter "pi-busd.exe.old*" -ErrorAction SilentlyContinue |
+                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
             # Ensure pi-busd is warm (atomic single-winner: instant no-op if already running)
             Start-Process -FilePath $liveBin -ArgumentList @("serve") -WindowStyle Hidden
         } else {

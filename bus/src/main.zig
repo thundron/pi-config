@@ -16,6 +16,16 @@ fn triggerListenerStop(ctx_ptr: ?*anyopaque) void {
     ctx.listener.stop();
 }
 
+fn onHttpBoardPost(ctx_ptr: ?*anyopaque, body: []const u8) sse.HttpHandlerResp {
+    const b: *broker_mod.Broker = @ptrCast(@alignCast(ctx_ptr.?));
+    return b.httpBoardPost(body);
+}
+
+fn onHttpBoardRead(ctx_ptr: ?*anyopaque, board_id: []const u8, since_offset: u64, limit: usize) sse.HttpHandlerResp {
+    const b: *broker_mod.Broker = @ptrCast(@alignCast(ctx_ptr.?));
+    return b.httpBoardRead(board_id, since_offset, limit);
+}
+
 const ClientThreadArgs = struct {
     broker: *broker_mod.Broker,
     conn: ipc.Connection,
@@ -169,7 +179,11 @@ pub fn main(init: std.process.Init) !void {
 
     var sse_srv: ?*sse.SseServer = null;
     if (enable_sse) {
-        sse_srv = sse.SseServer.start(allocator, io, &token_hex) catch null;
+        sse_srv = sse.SseServer.start(allocator, io, &token_hex, .{
+            .ctx = broker,
+            .on_board_post = onHttpBoardPost,
+            .on_board_read = onHttpBoardRead,
+        }) catch null;
         broker.sse_server = sse_srv;
     }
     defer if (sse_srv) |s| s.stop();

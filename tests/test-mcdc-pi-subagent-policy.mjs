@@ -262,6 +262,25 @@ const posRun = p.parseSubagentCliArgs(["run", "-m", "gpt-6.2-sol", "do", "work"]
 assert.equal(posRun.action, "run");
 assert.equal(posRun.instruction, "do work");
 
+// Remote SSH run flags (--host, --remote-cwd, --sync-head, --sync-dirty)
+assert.equal(p.parseSubagentCliArgs(["run", "--host"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--host", "-oBad=1", "task"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--remote-cwd"]).action, "error");
+assert.equal(p.parseSubagentCliArgs(["run", "--remote-cwd", "   ", "task"]).action, "error");
+const remoteRun = p.parseSubagentCliArgs([
+	"run",
+	"--host", "annaclara",
+	"--remote-cwd", "C:\\Users\\annac\\development\\Victory",
+	"--sync-head",
+	"--sync-dirty",
+	"run remote gpu test",
+]);
+assert.equal(remoteRun.action, "run");
+assert.equal(remoteRun.opts.host, "annaclara");
+assert.equal(remoteRun.opts.remoteCwd, "C:\\Users\\annac\\development\\Victory");
+assert.equal(remoteRun.opts.syncHead, true);
+assert.equal(remoteRun.opts.syncDirty, true);
+
 // ── 5. resolveSubagentCliModelAndThinking ────────────────────────────────────
 
 assert.deepEqual(

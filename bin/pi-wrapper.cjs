@@ -11,6 +11,8 @@ const { delimiter, dirname, join } = require("node:path");
 const { spawn } = require("node:child_process");
 const { PassThrough, Readable } = require("node:stream");
 const { pathToFileURL } = require("node:url");
+let remoteSsh = null;
+try { remoteSsh = require("./pi-remote-ssh.cjs"); } catch { remoteSsh = null; }
 const {
   MAX_WRAPPER_HOPS,
   classifyStdinHandle,
@@ -284,6 +286,12 @@ async function main() {
   if (!realPi) {
     console.error("pi (wrapper): real binary not found on PATH. Set PI_REAL explicitly.");
     process.exit(127);
+  }
+  if (remoteSsh && process.platform === "win32") {
+    const sshEnv = remoteSsh.applyWindowsSshSubshellEnv(process.env);
+    if (sshEnv.GIT_SSH && !process.env.GIT_SSH) process.env.GIT_SSH = sshEnv.GIT_SSH;
+    if (sshEnv.GIT_SSH_COMMAND && !process.env.GIT_SSH_COMMAND) process.env.GIT_SSH_COMMAND = sshEnv.GIT_SSH_COMMAND;
+    if (sshEnv.BASH_ENV && !process.env.BASH_ENV) process.env.BASH_ENV = sshEnv.BASH_ENV;
   }
 
   installCliHintFooter(rawArgs);

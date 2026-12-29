@@ -28,7 +28,11 @@ const { homedir, tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { pathToFileURL } = require("node:url");
 let createBusConnection = null;
-try { ({ createBusConnection } = require("./pi-bus-client.cjs")); } catch { createBusConnection = null; }
+let connectOrStartBus = null;
+let readBusMeta = null;
+try { ({ createBusConnection, connectOrStart: connectOrStartBus, readBusMeta } = require("./pi-bus-client.cjs")); } catch { createBusConnection = null; }
+let remoteSsh = null;
+try { remoteSsh = require("./pi-remote-ssh.cjs"); } catch { remoteSsh = null; }
 const {
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MODEL_ROUTING,
@@ -391,6 +395,8 @@ async function runSingleChildInvocation({
   sessionFile,
   rpc = false,
   persistent = false,
+  host,
+  remoteCwd,
   onProgress,
   fleetHome,
 }) {
@@ -444,6 +450,8 @@ async function runSingleChildInvocation({
       thinking: resolvedModel.thinking,
       role,
       owner: envOwner,
+      host: host || undefined,
+      remote_cwd: remoteCwd || undefined,
       session_file: sessionFile || undefined,
       cwd: effectiveCwd,
       repo_cwd: resolvedRepoCwd,
@@ -483,31 +491,93 @@ async function runSingleChildInvocation({
   const normalizedAllowWrite = Array.isArray(allowWrite) && allowWrite.length > 0 ? allowWrite : undefined;
   const normalizedDenyCommands = Array.isArray(denyCommands) && denyCommands.length > 0 ? denyCommands : undefined;
 
-  const child = spawn(process.execPath, [wrapperPath, ...childArgv], {
-    cwd: effectiveCwd,
-    stdio: [isRpc || useStdinInstruction ? "pipe" : "ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32",
-    windowsHide: true,
-    env: {
-      ...inheritedEnv,
-      ...(useStdinInstruction ? { PI_STDIN_WAIT: "1" } : {}),
-      PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
+  const baseChildEnv = {
+    ...inheritedEnv,
+    ...(useStdinInstruction ? { PI_STDIN_WAIT: "1" } : {}),
+    PI_NO_SPOOF: process.env.PI_NO_SPOOF ?? "0",
+    PI_GUARDIAN_RUN_ID: runId,
+    PI_GUARDIAN_AGENT_ID: agentId,
+    PI_GUARDIAN_RUN_DIR: runDir,
+    PI_GUARDIAN_AGENT_DIR: agentDirOut,
+    ...(role ? { PI_GUARDIAN_ROLE: role } : {}),
+    ...(noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
+    ...(maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(maxTurns) } : {}),
+    ...(normalizedAllowWrite ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(normalizedAllowWrite) } : {}),
+    ...(normalizedDenyCommands ? { PI_GUARDIAN_DENY_COMMANDS: JSON.stringify(normalizedDenyCommands) } : {}),
+    ...(boardFile ? { PI_BOARD_FILE: boardFile, PI_BOARD_AGENT_ID: process.env.PI_BOARD_AGENT_ID || agentId } : {}),
+    PI_FLEET_RUN_ID: runId,
+    PI_FLEET_AGENT_ID: agentId,
+    PI_FLEET_STATE_DIR: runDir,
+    PI_FLEET_AGENT_DIR: agentDirOut,
+  };
+
+  let child;
+  if (host) {
+    if (!remoteSsh) {
+      throw new Error("pi-remote-ssh.cjs is missing; cannot spawn remote SSH worker");
+    }
+    const fh = fleetHome || getFleetHome();
+    if (connectOrStartBus) {
+      try {
+        const s = await connectOrStartBus(fh, { autoStart: true });
+        if (s) s.destroy();
+      } catch { /* best-effort warm-up for reverse tunnel */ }
+    }
+    const busMeta = readBusMeta ? readBusMeta(fh) : null;
+    const localBusPort = busMeta && Number.isInteger(busMeta.sse_port) ? busMeta.sse_port : 0;
+    const remotePiBaseArgs = [
+      "--mode", "rpc",
+      "--no-context-files",
+      "--no-extensions",
+      "--no-mcp",
+      ...(resolvedModel.provider ? ["--provider", resolvedModel.provider] : []),
+      "--model", resolvedModel.model,
+      ...(resolvedModel.thinking ? ["--thinking", resolvedModel.thinking] : []),
+    ];
+    const remoteEnvVars = {
+      PI_NO_SPOOF: "1",
       PI_GUARDIAN_RUN_ID: runId,
       PI_GUARDIAN_AGENT_ID: agentId,
-      PI_GUARDIAN_RUN_DIR: runDir,
-      PI_GUARDIAN_AGENT_DIR: agentDirOut,
       ...(role ? { PI_GUARDIAN_ROLE: role } : {}),
       ...(noCommit ? { PI_GUARDIAN_NO_COMMIT: "1" } : {}),
       ...(maxTurns !== undefined ? { PI_GUARDIAN_MAX_TURNS: String(maxTurns) } : {}),
       ...(normalizedAllowWrite ? { PI_GUARDIAN_ALLOW_WRITE: JSON.stringify(normalizedAllowWrite) } : {}),
       ...(normalizedDenyCommands ? { PI_GUARDIAN_DENY_COMMANDS: JSON.stringify(normalizedDenyCommands) } : {}),
-      ...(boardFile ? { PI_BOARD_FILE: boardFile, PI_BOARD_AGENT_ID: process.env.PI_BOARD_AGENT_ID || agentId } : {}),
-      PI_FLEET_RUN_ID: runId,
-      PI_FLEET_AGENT_ID: agentId,
-      PI_FLEET_STATE_DIR: runDir,
-      PI_FLEET_AGENT_DIR: agentDirOut,
-    },
-  });
+      ...(envBoardId ? { PI_BOARD_ID: envBoardId } : {}),
+      ...(envOwner ? { PI_BOARD_OWNER: envOwner } : {}),
+      ...(envThread ? { PI_THREAD: envThread } : {}),
+      PI_BOARD_AGENT_ID: process.env.PI_BOARD_AGENT_ID || agentId,
+      ...(process.env.PI_BOARD_START_OFFSET ? { PI_BOARD_START_OFFSET: process.env.PI_BOARD_START_OFFSET } : {}),
+      ...(busMeta && busMeta.auth_token ? { PI_BOARD_TOKEN: busMeta.auth_token } : {}),
+    };
+    const sshSpec = remoteSsh.buildSshRpcSpawnSpec({
+      host,
+      remoteCwd: remoteCwd || effectiveCwd,
+      agentId,
+      piBaseArgs: remotePiBaseArgs,
+      envVars: remoteEnvVars,
+      localBusPort,
+      persistSession: Boolean(sessionFile),
+    });
+    child = spawn(sshSpec.bin, sshSpec.argv, {
+      cwd: existsSync(effectiveCwd) ? effectiveCwd : process.cwd(),
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      env: inheritedEnv,
+    });
+  } else {
+    const localEnv = remoteSsh
+      ? remoteSsh.applyWindowsSshSubshellEnv(baseChildEnv, dirname(dirname(guardianPath)))
+      : baseChildEnv;
+    child = spawn(process.execPath, [wrapperPath, ...childArgv], {
+      cwd: effectiveCwd,
+      stdio: [isRpc || useStdinInstruction ? "pipe" : "ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      env: localEnv,
+    });
+  }
 
   const writeRpcLine = (obj) => {
     if (!isRpc || !child.stdin || child.stdin.destroyed || child.exitCode !== null) return false;
@@ -840,7 +910,8 @@ async function runSingleChildInvocation({
             owner: (process.env.PI_BOARD_OWNER || "coordinator").trim(),
             thread: (process.env.PI_THREAD || "").trim(),
             worker_role: role || "worker",
-            cwd: effectiveCwd,
+            cwd: remoteCwd || effectiveCwd,
+            ...(host ? { host } : {}),
             model: resolvedModel.provider ? `${resolvedModel.provider}/${resolvedModel.model}` : (resolvedModel.model || ""),
             pid: process.pid,
             allow_write: Array.isArray(allowWrite) ? allowWrite : [],
@@ -1420,7 +1491,27 @@ async function executeSubagentRun(parsed, agentDir, routing) {
 
   let worktree;
   let effectiveCwd = baseCwd;
-  if (opts.worktreeRoot) {
+  if (opts.host) {
+    if (opts.syncHead) {
+      if (!remoteSsh) {
+        console.error("pi subagent: pi-remote-ssh.cjs is missing; cannot sync HEAD to remote host");
+        return 1;
+      }
+      onProgress({ type: "stage", id: agentId, message: `syncing git HEAD${opts.syncDirty ? " + dirty diff" : ""} to ${opts.host}:${opts.remoteCwd || baseCwd}` });
+      const syncRes = await remoteSsh.syncGitHeadToRemote({
+        host: opts.host,
+        remoteCwd: opts.remoteCwd || baseCwd,
+        localCwd: baseCwd,
+        syncDirty: Boolean(opts.syncDirty),
+        agentId,
+        runId,
+      });
+      if (!syncRes.ok) {
+        console.error(`pi subagent: ${syncRes.error}`);
+        return 1;
+      }
+    }
+  } else if (opts.worktreeRoot) {
     try {
       worktree = await createEphemeralWorktree(baseCwd, opts.worktreeRoot, runId, agentId, opts.parentRef);
       effectiveCwd = worktree.wtPath;
@@ -1453,8 +1544,10 @@ async function executeSubagentRun(parsed, agentDir, routing) {
     allowWrite: opts.allowWrite,
     denyCommands: opts.denyCommands,
     sessionFile: cascadePlan ? undefined : opts.sessionFile,
-    rpc: opts.rpc,
+    rpc: opts.rpc || Boolean(opts.host),
     persistent: cascadePlan ? false : opts.persistent,
+    host: opts.host,
+    remoteCwd: opts.remoteCwd,
     onProgress,
     fleetHome,
   });

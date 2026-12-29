@@ -58,6 +58,7 @@ pub const LiveWorker = struct {
     role: []u8,
     status: []u8,
     cwd: []u8,
+    host: []u8,
     model: []u8,
     last_tool: []u8,
     allow_write_json: []u8,
@@ -78,6 +79,7 @@ pub const LiveWorker = struct {
         allocator.free(self.role);
         allocator.free(self.status);
         allocator.free(self.cwd);
+        allocator.free(self.host);
         allocator.free(self.model);
         allocator.free(self.last_tool);
         allocator.free(self.allow_write_json);
@@ -665,6 +667,7 @@ pub const Broker = struct {
                 const thread = protocol.getJsonString(obj, "thread") orelse "";
                 const wrole = protocol.getJsonString(obj, "worker_role") orelse "worker";
                 const cwd = protocol.getJsonString(obj, "cwd") orelse "";
+                const host = protocol.getJsonString(obj, "host") orelse "";
                 const model = protocol.getJsonString(obj, "model") orelse "";
                 const wpid = protocol.getJsonInt(obj, "pid") orelse 0;
 
@@ -694,6 +697,7 @@ pub const Broker = struct {
                     .role = self.allocator.dupe(u8, wrole) catch &.{},
                     .status = self.allocator.dupe(u8, "running") catch &.{},
                     .cwd = self.allocator.dupe(u8, cwd) catch &.{},
+                    .host = self.allocator.dupe(u8, host) catch &.{},
                     .model = self.allocator.dupe(u8, model) catch &.{},
                     .last_tool = self.allocator.dupe(u8, "") catch &.{},
                     .allow_write_json = self.allocator.dupe(u8, aw_str) catch &.{},
@@ -842,22 +846,33 @@ pub const Broker = struct {
     }
 
     fn handlePublish(self: *Broker, client: *ClientSession, obj: std.json.ObjectMap, req_id: ?[]const u8) void {
-        const board_id = protocol.getJsonString(obj, "board_id") orelse {
-            self.sendError(client, req_id, "missing_board_id");
+        const res = self.publishObject(obj) catch |err| {
+            self.sendError(client, req_id, @errorName(err));
             return;
         };
-        if (!protocol.isSafeSlug(board_id)) {
-            self.sendError(client, req_id, "invalid_board_id");
-            return;
+        var ack: std.ArrayList(u8) = .empty;
+        defer ack.deinit(self.allocator);
+        ack.appendSlice(self.allocator, "{\"type\":\"ack\",\"ok\":true") catch return;
+        if (req_id) |rid| {
+            ack.appendSlice(self.allocator, ",\"req_id\":") catch return;
+            protocol.appendJsonString(&ack, self.allocator, rid) catch return;
         }
-        const entry_val = obj.get("entry") orelse {
-            self.sendError(client, req_id, "missing_entry");
-            return;
-        };
-        if (entry_val != .object) {
-            self.sendError(client, req_id, "entry_must_be_object");
-            return;
-        }
+        var abuf: [96]u8 = undefined;
+        const ameta = std.fmt.bufPrint(&abuf, ",\"seq\":{d},\"offset\":{d}}}", .{ res.seq, res.offset }) catch return;
+        ack.appendSlice(self.allocator, ameta) catch return;
+        client.conn.writeLine(ack.items) catch {};
+    }
+
+    pub const PublishResult = struct {
+        seq: i64,
+        offset: u64,
+    };
+
+    pub fn publishObject(self: *Broker, obj: std.json.ObjectMap) !PublishResult {
+        const board_id = protocol.getJsonString(obj, "board_id") orelse return error.missing_board_id;
+        if (!protocol.isSafeSlug(board_id)) return error.invalid_board_id;
+        const entry_val = obj.get("entry") orelse return error.missing_entry;
+        if (entry_val != .object) return error.entry_must_be_object;
         const eobj = entry_val.object;
         const sender = protocol.getJsonString(eobj, "sender") orelse "coordinator";
         const kind = protocol.getJsonString(eobj, "kind") orelse "message";
@@ -867,7 +882,6 @@ pub const Broker = struct {
         var ts_buf: [32]u8 = undefined;
         const ts = protocol.getJsonString(eobj, "ts") orelse protocol.formatIsoUtc(&ts_buf, now);
 
-        // Collect mentions list for fast subscriber matching.
         var mentions_list: std.ArrayList([]const u8) = .empty;
         defer mentions_list.deinit(self.allocator);
         if (eobj.get("mentions")) |mv| {
@@ -878,7 +892,6 @@ pub const Broker = struct {
             }
         }
 
-        // Assign monotonic seq + append durably to WAL under broker lock.
         var entry_line: std.ArrayList(u8) = .empty;
         defer entry_line.deinit(self.allocator);
         var notify_targets: std.ArrayList(*ClientSession) = .empty;
@@ -886,18 +899,16 @@ pub const Broker = struct {
         var direct_workers: std.ArrayList(*ClientSession) = .empty;
         defer direct_workers.deinit(self.allocator);
 
-        self.mu.lock(self.io) catch return;
+        self.mu.lock(self.io) catch return error.lock_failed;
         const bs = self.ensureBoardLocked(board_id) catch {
             self.mu.unlock(self.io);
-            self.sendError(client, req_id, "board_init_failed");
-            return;
+            return error.board_init_failed;
         };
         const seq = bs.max_seq + 1;
 
-        // Build canonical JSON line preserving all fields from entry + authoritative seq & ts.
         entry_line.append(self.allocator, '{') catch {
             self.mu.unlock(self.io);
-            return;
+            return error.out_of_memory;
         };
         var first = true;
         var has_seq = false;
@@ -936,14 +947,12 @@ pub const Broker = struct {
 
         const new_offset = wal.appendBoardLine(self.allocator, self.io, self.fleet_home, board_id, entry_line.items) catch {
             self.mu.unlock(self.io);
-            self.sendError(client, req_id, "wal_append_failed");
-            return;
+            return error.wal_append_failed;
         };
         bs.max_seq = seq;
         bs.file_size = new_offset;
         bs.pushRing(self.allocator, entry_line.items) catch {};
 
-        // Track lock claims/releases in-memory.
         if (eobj.get("facts")) |fv| {
             if (fv == .object) {
                 if (fv.object.get("lock")) |lv| {
@@ -958,7 +967,6 @@ pub const Broker = struct {
 
         const urgent = protocol.isUrgentEntry(kind, message, sender);
 
-        // Match subscribers + live workers directly mentioned!
         var cit = self.clients.valueIterator();
         while (cit.next()) |other_ptr| {
             const other = other_ptr.*;
@@ -967,14 +975,12 @@ pub const Broker = struct {
                     notify_targets.append(self.allocator, other) catch {};
                 }
             }
-            // Direct push to live workers mentioned by @<worker_id> (or @all if non-silent)!
             if (std.mem.eql(u8, other.role, "worker")) {
                 if (other.agent_id) |waid| {
                     if (!std.ascii.eqlIgnoreCase(sender, waid)) {
                         const direct_hit = listContainsIgnoreCase(mentions_list.items, waid);
                         const all_hit = !silent and listContainsIgnoreCase(mentions_list.items, "all");
                         if (direct_hit or all_hit or urgent) {
-                            // Only push if board matches (or worker has no board filter).
                             if (other.board_id == null or std.mem.eql(u8, other.board_id.?, board_id)) {
                                 direct_workers.append(self.allocator, other) catch {};
                             }
@@ -985,38 +991,67 @@ pub const Broker = struct {
         }
         self.mu.unlock(self.io);
 
-        // Build fan-out event frame
         var ev_out: std.ArrayList(u8) = .empty;
         defer ev_out.deinit(self.allocator);
-        ev_out.appendSlice(self.allocator, "{\"type\":\"event\",\"board_id\":") catch return;
-        protocol.appendJsonString(&ev_out, self.allocator, board_id) catch return;
+        ev_out.appendSlice(self.allocator, "{\"type\":\"event\",\"board_id\":") catch return .{ .seq = seq, .offset = new_offset };
+        protocol.appendJsonString(&ev_out, self.allocator, board_id) catch return .{ .seq = seq, .offset = new_offset };
         var obuf: [96]u8 = undefined;
         const meta = std.fmt.bufPrint(&obuf, ",\"seq\":{d},\"offset\":{d},\"urgent\":{s},\"entry\":", .{
             seq,
             new_offset,
             if (urgent) "true" else "false",
-        }) catch return;
-        ev_out.appendSlice(self.allocator, meta) catch return;
-        ev_out.appendSlice(self.allocator, entry_line.items) catch return;
-        ev_out.append(self.allocator, '}') catch return;
+        }) catch return .{ .seq = seq, .offset = new_offset };
+        ev_out.appendSlice(self.allocator, meta) catch return .{ .seq = seq, .offset = new_offset };
+        ev_out.appendSlice(self.allocator, entry_line.items) catch return .{ .seq = seq, .offset = new_offset };
+        ev_out.append(self.allocator, '}') catch return .{ .seq = seq, .offset = new_offset };
 
-        // Ack publisher first
-        var ack: std.ArrayList(u8) = .empty;
-        defer ack.deinit(self.allocator);
-        ack.appendSlice(self.allocator, "{\"type\":\"ack\",\"ok\":true") catch return;
-        if (req_id) |rid| {
-            ack.appendSlice(self.allocator, ",\"req_id\":") catch return;
-            protocol.appendJsonString(&ack, self.allocator, rid) catch return;
-        }
-        var abuf: [96]u8 = undefined;
-        const ameta = std.fmt.bufPrint(&abuf, ",\"seq\":{d},\"offset\":{d}}}", .{ seq, new_offset }) catch return;
-        ack.appendSlice(self.allocator, ameta) catch return;
-        client.conn.writeLine(ack.items) catch {};
-
-        // Fan out to subscribers, live workers, and SSE!
         for (notify_targets.items) |t| t.conn.writeLine(ev_out.items) catch {};
         for (direct_workers.items) |w| w.conn.writeLine(ev_out.items) catch {};
         if (self.sse_server) |s| s.broadcast("board_event", board_id, ev_out.items);
+
+        return .{ .seq = seq, .offset = new_offset };
+    }
+
+    pub fn httpBoardPost(self: *Broker, body: []const u8) sse.HttpHandlerResp {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
+            return .{ .status = 400, .body = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"invalid_json\"}\n") catch &.{} };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{ .status = 400, .body = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"expected_object\"}\n") catch &.{} };
+        }
+        const res = self.publishObject(parsed.value.object) catch |err| {
+            const msg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch return .{ .status = 500, .body = &.{} };
+            return .{ .status = 400, .body = msg };
+        };
+        const out = std.fmt.allocPrint(self.allocator, "{{\"ok\":true,\"seq\":{d},\"offset\":{d}}}\n", .{ res.seq, res.offset }) catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = out };
+    }
+
+    pub fn httpBoardRead(self: *Broker, board_id: []const u8, since_offset: u64, limit: usize) sse.HttpHandlerResp {
+        var range = wal.readBoardRange(self.allocator, self.io, self.fleet_home, board_id, since_offset) catch {
+            return .{ .status = 500, .body = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"read_failed\"}\n") catch &.{} };
+        };
+        defer range.deinit(self.allocator);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "{\"ok\":true,\"board_id\":") catch return .{ .status = 500, .body = &.{} };
+        protocol.appendJsonString(&out, self.allocator, board_id) catch return .{ .status = 500, .body = &.{} };
+        var obuf: [96]u8 = undefined;
+        const start_idx: usize = if (range.lines.items.len > limit) range.lines.items.len - limit else 0;
+        const truncated = start_idx > 0;
+        const meta = std.fmt.bufPrint(&obuf, ",\"next_offset\":{d},\"truncated\":{s},\"entries\":[", .{
+            range.next_offset,
+            if (truncated) "true" else "false",
+        }) catch return .{ .status = 500, .body = &.{} };
+        out.appendSlice(self.allocator, meta) catch return .{ .status = 500, .body = &.{} };
+        for (range.lines.items[start_idx..], 0..) |line, idx| {
+            if (idx > 0) out.append(self.allocator, ',') catch return .{ .status = 500, .body = &.{} };
+            out.appendSlice(self.allocator, line) catch return .{ .status = 500, .body = &.{} };
+        }
+        out.appendSlice(self.allocator, "]}\n") catch return .{ .status = 500, .body = &.{} };
+        return .{ .status = 200, .body = out.toOwnedSlice(self.allocator) catch &.{} };
     }
 
     fn handleSubscribe(self: *Broker, client: *ClientSession, obj: std.json.ObjectMap, req_id: ?[]const u8) void {
@@ -1218,6 +1253,10 @@ pub const Broker = struct {
             protocol.appendJsonString(&out, self.allocator, w.status) catch {};
             out.appendSlice(self.allocator, ",\"cwd\":") catch {};
             protocol.appendJsonString(&out, self.allocator, w.cwd) catch {};
+            if (w.host.len > 0) {
+                out.appendSlice(self.allocator, ",\"host\":") catch {};
+                protocol.appendJsonString(&out, self.allocator, w.host) catch {};
+            }
             out.appendSlice(self.allocator, ",\"model\":") catch {};
             protocol.appendJsonString(&out, self.allocator, w.model) catch {};
             out.appendSlice(self.allocator, ",\"last_tool\":") catch {};

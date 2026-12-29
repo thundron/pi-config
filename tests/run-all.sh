@@ -44,7 +44,11 @@ run_quick_suite() {
   run_step "pi subagent policy MC/DC"    "$JS_RUNTIME" tests/test-mcdc-pi-subagent-policy.mjs
   run_step "pi mcp policy MC/DC"         "$JS_RUNTIME" tests/test-mcdc-pi-mcp-policy.mjs
   run_step "board store MC/DC"           "$JS_RUNTIME" tests/test-mcdc-board-store.mjs
+  if command -v zig >/dev/null 2>&1; then
+    run_step "pi-busd zig unit + cross"  bash -c 'cd bus && zig build test && zig build check-all'
+  fi
   run_step "pi-busd zig integration"     "$JS_RUNTIME" --test tests/test-pi-busd.mjs
+  run_step "pi remote ssh & http board"  "$JS_RUNTIME" --test tests/test-pi-remote-ssh.mjs
   run_step "pi mcp server e2e"           "$JS_RUNTIME" tests/test-pi-mcp-server.mjs
   run_step "pi router policy MC/DC"      "$JS_RUNTIME" tests/test-mcdc-pi-router-policy.mjs
   run_step "pi router runtime"           "$JS_RUNTIME" tests/test-pi-router.mjs

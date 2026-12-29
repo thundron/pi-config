@@ -42,6 +42,7 @@ const VALID_SEND_BEHAVIORS = new Set(["steer", "follow_up", "prompt"]);
 const VALID_UI_ACTIONS = new Set([
   "board_post", "send_input", "resume", "abort", "abort_all", "close", "close_all", "set_workspace",
 ]);
+const SAFE_SSH_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@:-]{0,127}$/;
 const UI_RESOURCE_URI = "ui://pi-orchestrator/app.html";
 const UI_RESOURCE_MIME = "text/html;profile=mcp-app";
 const IMAGE_PATH_RE = /(?:[A-Za-z]:[\\/][^\s"'`<>|]+|\/[^\s"'`<>|]+)\.(?:png|jpe?g|webp)\b/gi;
@@ -290,6 +291,9 @@ function validateAllowWriteOverlap(candidate, activeWorkers, deps) {
     if (existing.role !== "worker" || existing.worktreeRoot || existing.allowWrite.length === 0) {
       continue;
     }
+    if (String(candidate.host || "").toLowerCase() !== String(existing.host || "").toLowerCase()) {
+      continue;
+    }
     const existNorms = existing.allowWrite.map((raw) => ({
       raw,
       ...normalizePathForOverlap(raw, existing.cwd, deps),
@@ -375,6 +379,24 @@ function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURREN
 
   const cwd = parseOptionalNonEmptyString(rawArgs.cwd, "cwd");
   if (!cwd.ok) return cwd;
+  let host;
+  if (rawArgs.host !== undefined) {
+    if (typeof rawArgs.host !== "string" || !SAFE_SSH_HOST_RE.test(rawArgs.host.trim())) {
+      return { ok: false, error: "host must be a safe SSH host alias (letters/digits/._@:-, cannot start with -)" };
+    }
+    host = rawArgs.host.trim();
+  }
+  const remoteCwd = parseOptionalNonEmptyString(rawArgs.remote_cwd, "remote_cwd");
+  if (!remoteCwd.ok) return remoteCwd;
+  if (remoteCwd.value !== undefined && !host) {
+    return { ok: false, error: "remote_cwd requires host" };
+  }
+  let resourceLock;
+  if (rawArgs.resource_lock !== undefined) {
+    const lockCheck = validateSafeIdentifier(rawArgs.resource_lock, "resource_lock");
+    if (!lockCheck.ok) return lockCheck;
+    resourceLock = lockCheck.value;
+  }
   const thread = parseOptionalNonEmptyString(rawArgs.thread, "thread");
   if (!thread.ok) return thread;
   const worktreeRoot = parseOptionalNonEmptyString(rawArgs.worktree_root, "worktree_root");
@@ -403,6 +425,12 @@ function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURREN
   if (!persistSession.ok) return persistSession;
   const persistent = parseOptionalBool(rawArgs.persistent, "persistent", false);
   if (!persistent.ok) return persistent;
+  const syncHead = parseOptionalBool(rawArgs.sync_head, "sync_head", false);
+  if (!syncHead.ok) return syncHead;
+  const syncDirty = parseOptionalBool(rawArgs.sync_dirty, "sync_dirty", false);
+  if (!syncDirty.ok) return syncDirty;
+  const returnPatch = parseOptionalBool(rawArgs.return_patch, "return_patch", Boolean(host && role === "worker"));
+  if (!returnPatch.ok) return returnPatch;
 
   const timeoutMs = parseOptionalBoundedInt(rawArgs.timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, "timeout_ms");
   if (!timeoutMs.ok) return timeoutMs;
@@ -430,6 +458,9 @@ function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURREN
       provider: provider.value,
       thinking,
       cwd: cwd.value,
+      host,
+      remoteCwd: remoteCwd.value,
+      resourceLock,
       thread: thread.value,
       worktreeRoot: worktreeRoot.value,
       parentRef: parentRef.value,
@@ -443,6 +474,9 @@ function validatePiSpawnArgs(rawArgs, activeCount, maxConcurrent = MAX_CONCURREN
       fallbackOnAbstain: fallbackOnAbstain.value,
       persistSession: persistSession.value,
       persistent: persistent.value,
+      syncHead: syncHead.value,
+      syncDirty: syncDirty.value,
+      returnPatch: returnPatch.value,
       timeoutMs: timeoutMs.value,
       maxTurns: maxTurns.value,
       maxErrorStreak: maxErrorStreak.value,
@@ -532,6 +566,10 @@ function buildSubagentCliArgsFromSpawn(spec, instructionFilePath, sessionFilePat
   if (spec.provider) argv.push("--provider", spec.provider);
   if (spec.thinking) argv.push("--thinking", spec.thinking);
   if (spec.cwd) argv.push("--cwd", spec.cwd);
+  if (spec.host) argv.push("--host", spec.host);
+  if (spec.remoteCwd) argv.push("--remote-cwd", spec.remoteCwd);
+  if (spec.syncHead) argv.push("--sync-head");
+  if (spec.syncDirty) argv.push("--sync-dirty");
   if (spec.worktreeRoot) argv.push("--worktree-root", spec.worktreeRoot);
   if (spec.parentRef) argv.push("--parent-ref", spec.parentRef);
   if (spec.retainWorktree) argv.push("--retain-worktree");

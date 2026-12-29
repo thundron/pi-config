@@ -6,6 +6,7 @@
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 const SAFE_ROLE_RE = /^[A-Za-z0-9_-]+$/;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 86_400_000;
@@ -430,6 +431,34 @@ function parseRunSubcommand(rest) {
       if (taken.error) return { action: "error", message: taken.error };
       opts.worktreeRoot = taken.value;
       i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--host") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!SAFE_SSH_HOST_RE.test(taken.value.trim())) {
+        return { action: "error", message: `Invalid --host "${taken.value}"` };
+      }
+      opts.host = taken.value.trim();
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--remote-cwd") {
+      const taken = takeFlagValue(rest, i, arg);
+      if (taken.error) return { action: "error", message: taken.error };
+      if (!taken.value.trim()) {
+        return { action: "error", message: "Invalid --remote-cwd: must not be empty" };
+      }
+      opts.remoteCwd = taken.value.trim();
+      i = taken.nextIndex;
+      continue;
+    }
+    if (arg === "--sync-head") {
+      opts.syncHead = true;
+      continue;
+    }
+    if (arg === "--sync-dirty") {
+      opts.syncDirty = true;
       continue;
     }
     if (arg === "--parent-ref") {

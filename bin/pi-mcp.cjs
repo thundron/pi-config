@@ -41,6 +41,7 @@ const {
   connectOrStart: connectOrStartBus,
   readBusMeta,
 } = require("./pi-bus-client.cjs");
+const { collectRemoteGitSummary } = require("./pi-remote-ssh.cjs");
 const {
   compressStaleFleetFiles,
   ensureSessionDecompressed,
@@ -238,6 +239,15 @@ async function collectScopedGitSummary(rec, includePatch = false) {
   // Skip git diff attribution when a worker never executed a single turn or tool (e.g., auth_error / immediate spawn error).
   if ((rec.turns || 0) === 0 && (rec.toolCalls || 0) === 0 && rec.status !== "running" && rec.status !== "idle") {
     return undefined;
+  }
+  if (rec.host) {
+    return collectRemoteGitSummary({
+      host: rec.host,
+      remoteCwd: rec.remoteCwd || rec.cwd,
+      allowWrite: rec.allowWrite,
+      includePatch: Boolean(includePatch || rec.returnPatch),
+      maxPatchChars: MAX_DIFF_PATCH_CHARS,
+    });
   }
   const targetCwd = rec.worktree || rec.cwd;
   if (!targetCwd || !existsSync(targetCwd)) return undefined;
@@ -447,6 +457,12 @@ const TOOL_DEFINITIONS = [
         id: { type: "string", description: "Optional short label (1-64 chars: A-Za-z0-9._-)." },
         role: { type: "string", enum: ["explorer", "worker", "awaiter"], description: "explorer (read-only), worker (edit/write/bash), or awaiter (read/bash)." },
         cwd: { type: "string", description: "Working directory (defaults to MCP server cwd)." },
+        host: { type: "string", description: 'Optional SSH host alias (e.g. "annaclara") to run the Pi RPC worker remotely over ssh -o BatchMode=yes with an automatic -R board relay tunnel.' },
+        remote_cwd: { type: "string", description: "Working directory on the remote SSH host (requires host; e.g. C:\\Users\\annac\\development\\Victory)." },
+        sync_head: { type: "boolean", description: "When host is set, stream local git HEAD via git bundle over SSH into remote_cwd before starting the worker." },
+        sync_dirty: { type: "boolean", description: "When host and sync_head are set, also apply the coordinator's local uncommitted diff to remote_cwd." },
+        return_patch: { type: "boolean", description: "When host is set, collect git.diff_stat and git.patch over SSH in pi_result on settlement (defaults to true for remote workers)." },
+        resource_lock: { type: "string", description: 'Optional shared resource lock name (e.g. "gpu" or "annaclara-gpu") auto-claimed on spawn and auto-released on settlement.' },
         model: { type: "string", description: 'Model spec ("auto", "gpt-6.2-sol:medium", "anthropic/claude-opus-5-5:high", etc.; default: "auto").' },
         provider: { type: "string", description: "Optional provider override (e.g. openai-codex, anthropic)." },
         thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
@@ -1019,6 +1035,16 @@ function createMcpDispatcher(options = {}) {
   function postWorkerSettlementToBoard(rec) {
     if (!rec || !rec.boardId) return;
     upsertSwarmMember(rec.boardId, rec);
+    if (rec.resourceLock && !rec._resourceLockReleased) {
+      rec._resourceLockReleased = true;
+      void publishBoardEntryAsync(rec.boardId, {
+        sender: rec.id,
+        kind: "status",
+        silent: true,
+        facts: { lock: { resource: rec.resourceLock, action: "release" } },
+        message: `FREE ${rec.resourceLock} (${rec.status})`,
+      }).catch(() => {});
+    }
     const owner = rec.owner || "coordinator";
     const boardFile = getBoardFilePath(fleetHome, rec.boardId);
     if (hasWorkerPostedSince(boardFile, rec.id, owner, rec.boardStartOffset || 0)) return;
@@ -1073,7 +1099,8 @@ function createMcpDispatcher(options = {}) {
       out.push({
         id: rec.id,
         role: rec.role,
-        cwd: rec.cwd,
+        host: rec.host,
+        cwd: rec.remoteCwd || rec.cwd,
         worktreeRoot: rec.worktreeRoot,
         allowWrite: rec.allowWrite || [],
       });
@@ -1104,6 +1131,9 @@ function createMcpDispatcher(options = {}) {
       task_title: rec.taskTitle || rec.id,
       thread: rec.thread || rec.boardId || rec.role || "General",
       owner: rec.owner || undefined,
+      host: rec.host || undefined,
+      remote_cwd: rec.remoteCwd || undefined,
+      resource_lock: rec.resourceLock || undefined,
       cwd: rec.cwd,
       repo_cwd: rec.cwd,
       board_id: rec.boardId,
@@ -1198,6 +1228,10 @@ function createMcpDispatcher(options = {}) {
       provider: spec.provider,
       thinking: spec.thinking,
       cwd: baseCwd,
+      host: spec.host,
+      remoteCwd: spec.remoteCwd,
+      returnPatch: Boolean(spec.returnPatch),
+      resourceLock: spec.resourceLock,
       worktreeRoot: spec.worktreeRoot,
       parentRef: spec.parentRef,
       retainWorktree: spec.retainWorktree,
@@ -1428,6 +1462,15 @@ function createMcpDispatcher(options = {}) {
     if (spec.boardId) {
       upsertSwarmMember(spec.boardId, rec);
       upsertSwarmPlan(spec.boardId, { agentId, taskTitle: rec.taskTitle, thread: rec.thread });
+      if (spec.resourceLock) {
+        void publishBoardEntryAsync(spec.boardId, {
+          sender: agentId,
+          kind: "status",
+          silent: true,
+          facts: { lock: { resource: spec.resourceLock, action: "claim" } },
+          message: `CLAIM ${spec.resourceLock}${spec.host ? ` on ${spec.host}` : ""}`,
+        }).catch(() => {});
+      }
     }
     return rec;
   }
@@ -1457,7 +1500,8 @@ function createMcpDispatcher(options = {}) {
     const overlap = validateAllowWriteOverlap(
       {
         role: spec.role,
-        cwd: baseCwd,
+        host: spec.host,
+        cwd: spec.remoteCwd || baseCwd,
         worktreeRoot: spec.worktreeRoot,
         allowWrite: spec.allowWrite,
       },
@@ -1497,6 +1541,8 @@ function createMcpDispatcher(options = {}) {
         role: spec.role,
         model: spec.model,
         cwd: baseCwd,
+        ...(spec.host ? { host: spec.host, remote_cwd: spec.remoteCwd || baseCwd } : {}),
+        ...(spec.resourceLock ? { resource_lock: spec.resourceLock } : {}),
         board_id: spec.boardId,
         owner: spec.owner,
         session_file: sessionFile,
@@ -1558,6 +1604,9 @@ function createMcpDispatcher(options = {}) {
         persistent: false,
         sessionFile,
         cwd,
+        host: ag.host || mem.host || undefined,
+        remoteCwd: ag.remote_cwd || mem.remote_cwd || undefined,
+        returnPatch: Boolean(ag.host || mem.host) && role === "worker",
         boardId,
         thread: st.thread || ag.thread || mem.thread || role,
         owner: mem.owner || "coordinator",
@@ -1639,6 +1688,10 @@ function createMcpDispatcher(options = {}) {
       provider: prev.provider,
       thinking: prev.thinking,
       cwd: prev.cwd,
+      host: prev.host,
+      remoteCwd: prev.remoteCwd,
+      returnPatch: prev.returnPatch,
+      resourceLock: prev.resourceLock,
       worktreeRoot: prev.worktreeRoot,
       parentRef: prev.parentRef,
       retainWorktree: prev.retainWorktree,
@@ -2480,6 +2533,7 @@ function createMcpDispatcher(options = {}) {
             status: bw.status || "running",
             role: bw.role || "worker",
             owner: bw.owner || "coordinator",
+            ...(bw.host ? { host: bw.host } : {}),
             model: bw.model || "",
             task_title: bw.id,
             thread: bw.thread || bw.role || "General",

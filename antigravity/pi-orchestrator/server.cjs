@@ -20,6 +20,7 @@ const HOT_SWAP_MODULES = [
   "pi-mcp-policy.cjs",
   "pi-board-core.cjs",
   "pi-bus-client.cjs",
+  "pi-remote-ssh.cjs",
   "pi-fleet-store.cjs",
   "pi-subagent-policy.cjs",
   "pi-subagent.cjs",

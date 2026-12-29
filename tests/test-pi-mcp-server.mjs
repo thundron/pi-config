@@ -1380,7 +1380,7 @@ try {
 		const hotFleet = join(scratch, "fleet-hot-swap");
 		mkdirSync(hotBin, { recursive: true });
 		for (const fname of [
-			"pi-mcp.cjs", "pi-mcp-policy.cjs", "pi-board-core.cjs", "pi-bus-client.cjs", "pi-fleet-store.cjs",
+			"pi-mcp.cjs", "pi-mcp-policy.cjs", "pi-board-core.cjs", "pi-bus-client.cjs", "pi-remote-ssh.cjs", "pi-fleet-store.cjs",
 			"pi-subagent-policy.cjs", "pi-subagent.cjs", "pi-router.cjs", "pi-router-policy.cjs", "pi-router-features.cjs",
 		]) {
 			copyFileSync(resolve(repoRoot, "bin", fname), join(hotBin, fname));

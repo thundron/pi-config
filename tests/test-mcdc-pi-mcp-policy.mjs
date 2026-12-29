@@ -222,6 +222,14 @@ assert.equal(p.validatePiSpawnArgs({ instruction: "hi", skip_recon: 1 }, 0).ok, 
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", fallback_on_abstain: 1 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", persist_session: "yes" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", persistent: 1 }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", host: 123 }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", host: "-oProxyCommand=bad" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", remote_cwd: "   " }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", remote_cwd: "C:\\repo" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", resource_lock: "../bad" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", sync_head: "yes" }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", sync_dirty: 1 }, 0).ok, false);
+assert.equal(p.validatePiSpawnArgs({ instruction: "hi", return_patch: "yes" }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", timeout_ms: 10 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", max_turns: 0 }, 0).ok, false);
 assert.equal(p.validatePiSpawnArgs({ instruction: "hi", max_error_streak: 0 }, 0).ok, false);
@@ -249,6 +257,12 @@ const fullSpawn = p.validatePiSpawnArgs(
 		provider: "openai-codex",
 		thinking: "medium",
 		cwd: "/repo",
+		host: "annaclara",
+		remote_cwd: "C:\\Users\\annac\\development\\Victory",
+		resource_lock: "annaclara-gpu",
+		sync_head: true,
+		sync_dirty: true,
+		return_patch: true,
 		thread: "Wave 1",
 		worktree_root: "/wt",
 		parent_ref: "main",
@@ -274,6 +288,35 @@ const fullArgv = p.buildSubagentCliArgsFromSpawn(fullSpawn.spec, "/tmp/inst.md",
 assert.ok(fullArgv.includes("--rpc") && fullArgv.includes("--persistent"));
 assert.ok(fullArgv.includes("--session") && fullArgv.includes("/tmp/sess.jsonl"));
 assert.ok(fullArgv.includes("--deny-cmd") && fullArgv.includes("cargo"));
+assert.ok(fullArgv.includes("--host") && fullArgv.includes("annaclara"));
+assert.ok(fullArgv.includes("--remote-cwd") && fullArgv.includes("C:\\Users\\annac\\development\\Victory"));
+assert.ok(fullArgv.includes("--sync-head") && fullArgv.includes("--sync-dirty"));
+
+// Remote host explorer default return_patch=false vs worker default return_patch=true
+const remoteExplorer = p.validatePiSpawnArgs({ instruction: "read", host: "annaclara", role: "explorer" }, 0);
+assert.equal(remoteExplorer.ok, true);
+assert.equal(remoteExplorer.spec.returnPatch, false);
+const remoteWorker = p.validatePiSpawnArgs({ instruction: "edit", host: "annaclara", role: "worker" }, 0);
+assert.equal(remoteWorker.ok, true);
+assert.equal(remoteWorker.spec.returnPatch, true);
+
+// Host-scoped allow_write overlap: different hosts do NOT collide, same host DOES collide
+assert.equal(
+	p.validateAllowWriteOverlap(
+		{ role: "worker", host: "annaclara", cwd: "/repo", allowWrite: ["src/a.ts"] },
+		[{ id: "w-local", role: "worker", cwd: "/repo", allowWrite: ["src/a.ts"] }],
+		{ realpathSync: (x) => x, caseInsensitive: false },
+	).ok,
+	true,
+);
+assert.equal(
+	p.validateAllowWriteOverlap(
+		{ role: "worker", host: "annaclara", cwd: "/repo", allowWrite: ["src/a.ts"] },
+		[{ id: "w-remote", role: "worker", host: "annaclara", cwd: "/repo", allowWrite: ["src/a.ts"] }],
+		{ realpathSync: (x) => x, caseInsensitive: false },
+	).ok,
+	false,
+);
 
 // validatePiResumeArgs
 assert.equal(p.validatePiResumeArgs(null, 0).ok, false);
