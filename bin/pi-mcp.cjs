@@ -45,8 +45,10 @@ const {
   getFleetHome,
   listDiskBoards,
   listDiskRuns,
+  listLiveWorkersFromDisk,
   listPresence,
   readActiveWorkspace,
+  readBoardCursor,
   readJsonSafe,
   readPresence,
   readSwarmMembers: readSwarmMembersOnDisk,
@@ -55,8 +57,10 @@ const {
   readUiPrefs,
   readWorkerEventsRange,
   resolveHostSessionEnv,
+  sendWorkerIpcCommand,
   upsertSwarmMember: upsertSwarmMemberOnDisk,
   upsertSwarmPlan: upsertSwarmPlanOnDisk,
+  writeBoardCursorMonotonic,
   writePresence,
   writeUiPrefs,
 } = require("./pi-fleet-store.cjs");
@@ -111,6 +115,27 @@ const GIT_DIFF_TIMEOUT_MS = 5_000;
 const RPC_ACK_TIMEOUT_MS = 30_000;
 const BOARD_POLL_FALLBACK_MS = 500;
 const GLOB_META_RE = /[*?[]/;
+
+function killPidTreeAsync(pid) {
+  return new Promise((resolveKill) => {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      resolveKill();
+      return;
+    }
+    if (process.platform === "win32") {
+      execFile(
+        "taskkill",
+        ["/PID", String(pid), "/T", "/F"],
+        { windowsHide: true, timeout: 5_000 },
+        () => resolveKill(),
+      );
+      return;
+    }
+    try { process.kill(-pid, "SIGTERM"); resolveKill(); return; } catch { /* fall through */ }
+    try { process.kill(pid, "SIGTERM"); } catch { /* already exited */ }
+    resolveKill();
+  });
+}
 
 function killProcessTreeAsync(child) {
   return new Promise((resolveKill) => {
@@ -773,13 +798,34 @@ function createMcpDispatcher(options = {}) {
     ? options.maxConcurrentAgents
     : (Number.isInteger(parsedEnvMax) && parsedEnvMax >= 0 ? parsedEnvMax : MAX_CONCURRENT_AGENTS);
   const agents = new Map();
-  const coordinatorBoardCursors = new Map();
   const boardSeqCounters = new Map();
-  const swarmMeta = { title: "", goal: "" };
-  let clientSupportsRoots = false;
-  let mcpClientName = "";
-  let hostWorkspaceRoots = [];
+  const initState = options.initialSessionState && typeof options.initialSessionState === "object"
+    ? options.initialSessionState
+    : {};
+  const swarmMeta = {
+    title: typeof initState.swarmTitle === "string" ? initState.swarmTitle : "",
+    goal: typeof initState.swarmGoal === "string" ? initState.swarmGoal : "",
+  };
+  let clientSupportsRoots = Boolean(initState.clientSupportsRoots);
+  let mcpClientName = typeof initState.mcpClientName === "string" ? initState.mcpClientName : "";
+  let hostWorkspaceRoots = Array.isArray(initState.hostWorkspaceRoots) ? [...initState.hostWorkspaceRoots] : [];
   let seqCounter = 0;
+
+  function getMcpBoardCursorKey(boardId) {
+    const env = resolveHostSessionEnv(process.env);
+    const handle = env.handle || "coordinator";
+    return env.sessionId ? `${boardId}--${handle}--${env.sessionId}` : `${boardId}--${handle}`;
+  }
+
+  function exportSessionState() {
+    return {
+      mcpClientName,
+      clientSupportsRoots,
+      hostWorkspaceRoots: [...hostWorkspaceRoots],
+      swarmTitle: swarmMeta.title,
+      swarmGoal: swarmMeta.goal,
+    };
+  }
 
   // Lazy bounded background compression of stale (>48h) mcp-sessions & dead-PID events.jsonl:
   // initial 15s pass + periodic 10-min idle sweep (15 files/tick) smoothly drains backlog at ~0% CPU.
@@ -938,13 +984,24 @@ function createMcpDispatcher(options = {}) {
 
   function defaultSpawnSubagentProcess(cliArgs, opts) {
     const wrapperPath = join(__dirname, "pi-wrapper.cjs");
-    return spawn(process.execPath, [wrapperPath, "subagent", ...cliArgs], {
+    const child = spawn(process.execPath, [wrapperPath, "subagent", ...cliArgs], {
       cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
+      detached: true,
       windowsHide: true,
-      env: opts.env,
+      env: { ...opts.env, PI_DETACHED_IPC: "1" },
     });
+    child._piDetached = true;
+    child.unref?.();
+    return child;
+  }
+
+  function getLiveDetachedDiskWorkers() {
+    const memActive = new Set();
+    for (const rec of agents.values()) {
+      if (rec.status === "running" || rec.status === "idle") memActive.add(rec.id.toLowerCase());
+    }
+    return listLiveWorkersFromDisk(fleetHome).filter((w) => !memActive.has(w.agent_id.toLowerCase()));
   }
 
   function countActiveAgents() {
@@ -952,20 +1009,33 @@ function createMcpDispatcher(options = {}) {
     for (const rec of agents.values()) {
       if (rec.status === "running" || rec.status === "idle") n += 1;
     }
+    n += getLiveDetachedDiskWorkers().length;
     return n;
   }
 
   function activeWorkersForOverlap(excludeAgentId) {
     const out = [];
+    const seen = new Set();
     for (const rec of agents.values()) {
       if (rec.id === excludeAgentId) continue;
       if (rec.status !== "running" && rec.status !== "idle") continue;
+      seen.add(rec.id.toLowerCase());
       out.push({
         id: rec.id,
         role: rec.role,
         cwd: rec.cwd,
         worktreeRoot: rec.worktreeRoot,
         allowWrite: rec.allowWrite || [],
+      });
+    }
+    for (const w of getLiveDetachedDiskWorkers()) {
+      if (w.agent_id === excludeAgentId || seen.has(w.agent_id.toLowerCase())) continue;
+      out.push({
+        id: w.agent_id,
+        role: w.role,
+        cwd: w.cwd || process.cwd(),
+        worktreeRoot: w.worktree_root,
+        allowWrite: w.allow_write || [],
       });
     }
     return out;
@@ -1064,6 +1134,8 @@ function createMcpDispatcher(options = {}) {
 
     const rec = {
       id: agentId,
+      detached: Boolean(child && child._piDetached),
+      ipcEndpoint: undefined,
       persistent: Boolean(spec.persistent),
       runId: undefined,
       status: "running",
@@ -1200,6 +1272,7 @@ function createMcpDispatcher(options = {}) {
         rec.runId = ev.run_id || rec.runId;
         rec.resolvedModel = ev.model || rec.resolvedModel;
         rec.eventsPath = ev.events_path || rec.eventsPath;
+        rec.ipcEndpoint = ev.ipc_endpoint || rec.ipcEndpoint;
         rec.worktree = ev.worktree || rec.worktree;
         pushEvent({ type: "start", model: rec.resolvedModel, ts: Date.now() });
       } else if (ev.type === "stream") {
@@ -1573,6 +1646,30 @@ function createMcpDispatcher(options = {}) {
       };
     }
 
+    // Live detached worker on disk (survives server.cjs hot-swap / restart): deliver over per-worker IPC socket!
+    const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === agentId.toLowerCase());
+    if (liveDisk && liveDisk.ipc_endpoint) {
+      const isStreaming = liveDisk.status === "running";
+      const cmd = buildRpcSendCommand(behavior, message, `send-${Date.now().toString(36)}`, isStreaming);
+      const ipcRes = await sendWorkerIpcCommand(liveDisk.ipc_endpoint, cmd, RPC_ACK_TIMEOUT_MS);
+      if (!ipcRes.ok || !ipcRes.response || ipcRes.response.success === false) {
+        return {
+          isError: true,
+          data: { agent_id: liveDisk.agent_id, error: (ipcRes.response && ipcRes.response.error) || ipcRes.error || "Detached worker IPC failed" },
+        };
+      }
+      return {
+        isError: false,
+        data: {
+          agent_id: liveDisk.agent_id,
+          status: liveDisk.status,
+          command: cmd.type,
+          detached_ipc: true,
+          disposition: ipcRes.response.data && ipcRes.response.data.disposition ? ipcRes.response.data.disposition : undefined,
+        },
+      };
+    }
+
     // Dormant / settled worker (0 MiB idle RAM): seamlessly revive via cached --session!
     const activeBoards = listDiskBoards(fleetHome);
     let cand = rec
@@ -1609,7 +1706,7 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
-  function handlePiClose(rawArgs) {
+  async function handlePiClose(rawArgs) {
     const rawId = rawArgs && rawArgs.agent_id;
     if (rawId === "all") {
       const closed = [];
@@ -1619,17 +1716,33 @@ function createMcpDispatcher(options = {}) {
           closed.push(rec.id);
         }
       }
+      const diskCloses = [];
+      for (const w of getLiveDetachedDiskWorkers()) {
+        if (w.ipc_endpoint) {
+          closed.push(w.agent_id);
+          diskCloses.push(sendWorkerIpcCommand(w.ipc_endpoint, { type: "close" }, 3_000));
+        }
+      }
+      if (diskCloses.length > 0) await Promise.all(diskCloses);
       return { isError: false, data: { closing: closed } };
     }
     const idCheck = validateSafeIdentifier(rawId, "agent_id");
     if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
     const rec = agents.get(idCheck.value);
-    if (!rec) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
-    if (!rec.rpc || (rec.status !== "running" && rec.status !== "idle")) {
-      return { isError: false, data: { agent_id: rec.id, status: rec.status } };
+    if (rec) {
+      if (!rec.rpc || (rec.status !== "running" && rec.status !== "idle")) {
+        return { isError: false, data: { agent_id: rec.id, status: rec.status } };
+      }
+      rec.rpc.closeGracefully();
+      return { isError: false, data: { agent_id: rec.id, status: "closing" } };
     }
-    rec.rpc.closeGracefully();
-    return { isError: false, data: { agent_id: rec.id, status: "closing" } };
+    const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === idCheck.value.toLowerCase());
+    if (liveDisk && liveDisk.ipc_endpoint) {
+      const ipcRes = await sendWorkerIpcCommand(liveDisk.ipc_endpoint, { type: "close" }, 3_000);
+      if (!ipcRes.ok) return { isError: true, data: { error: ipcRes.error } };
+      return { isError: false, data: { agent_id: liveDisk.agent_id, status: "closing", detached_ipc: true } };
+    }
+    return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
   }
 
   async function handlePiWait(rawArgs) {
@@ -1673,28 +1786,29 @@ function createMcpDispatcher(options = {}) {
       (mode === "all" && stillPending.length > 0) ||
       (targets.length === 0 && Boolean(boardId));
 
-    // Resolve effective board cursor: explicit board_since_offset wins, else
-    // coordinator's remembered cursor for this board, else current file EOF
-    // (preventing immediate 1ms wakeups on stale historical messages).
+    // Resolve effective board cursor using the shared persistent monotonic disk cursor
+    // (zero in-memory Map drift across server restarts or hot-swaps).
     const boardFile = boardId ? getBoardFilePath(fleetHome, boardId) : null;
+    const cursorKey = boardId ? getMcpBoardCursorKey(boardId) : "";
     let effectiveBoardOffset = 0;
     if (boardFile) {
+      let fileSize = 0;
+      try { fileSize = existsSync(boardFile) ? statSync(boardFile).size : 0; } catch { fileSize = 0; }
       if (boardSinceOffset !== undefined) {
         effectiveBoardOffset = boardSinceOffset;
-      } else if (coordinatorBoardCursors.has(boardId)) {
-        effectiveBoardOffset = coordinatorBoardCursors.get(boardId);
       } else {
-        try {
-          effectiveBoardOffset = existsSync(boardFile) ? statSync(boardFile).size : 0;
-        } catch {
-          effectiveBoardOffset = 0;
+        const saved = readBoardCursor(fleetHome, cursorKey);
+        if (saved) {
+          effectiveBoardOffset = saved.offset > fileSize ? 0 : saved.offset;
+        } else {
+          effectiveBoardOffset = fileSize;
+          writeBoardCursorMonotonic(fleetHome, cursorKey, fileSize, fileSize);
         }
-        coordinatorBoardCursors.set(boardId, effectiveBoardOffset);
       }
       const pre = readBoardRange(boardFile, effectiveBoardOffset);
       if (pre.nextOffset > effectiveBoardOffset) {
         effectiveBoardOffset = pre.nextOffset;
-        coordinatorBoardCursors.set(boardId, pre.nextOffset);
+        writeBoardCursorMonotonic(fleetHome, cursorKey, pre.nextOffset, fileSize);
       }
       const filtered = filterBoardEntries(pre.entries, { mention: "coordinator", limit: 16 });
       const fromWorkers = filtered.entries.filter((e) => e.sender.toLowerCase() !== "coordinator");
@@ -1743,7 +1857,9 @@ function createMcpDispatcher(options = {}) {
               const delta = readBoardRange(boardFile, curOffset);
               if (delta.nextOffset <= curOffset) return;
               curOffset = delta.nextOffset;
-              coordinatorBoardCursors.set(boardId, delta.nextOffset);
+              let sz = delta.nextOffset;
+              try { sz = existsSync(boardFile) ? statSync(boardFile).size : sz; } catch { /* ignore */ }
+              writeBoardCursorMonotonic(fleetHome, cursorKey, delta.nextOffset, sz);
               const filtered = filterBoardEntries(delta.entries, { mention: "coordinator", limit: 16 });
               const fromWorkers = filtered.entries.filter((e) => e.sender.toLowerCase() !== "coordinator");
               if (fromWorkers.length > 0) {
@@ -1792,7 +1908,7 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
-  function handlePiStatus(rawArgs) {
+  async function handlePiStatus(rawArgs) {
     const idCheck = validateSafeIdentifier(rawArgs && rawArgs.agent_id, "agent_id");
     if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
     const rec = agents.get(idCheck.value);
@@ -1803,6 +1919,38 @@ function createMcpDispatcher(options = {}) {
           ...summarizeAgent(rec, false),
           events_path: rec.eventsPath,
           recent_events: rec.recentEvents,
+        },
+      };
+    }
+    // Check live detached workers on disk (with optional fast IPC probe for fresh live counters)
+    const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === idCheck.value.toLowerCase());
+    if (liveDisk) {
+      let liveMeta = null;
+      if (liveDisk.ipc_endpoint) {
+        const probe = await sendWorkerIpcCommand(liveDisk.ipc_endpoint, { type: "status" }, 800);
+        if (probe.ok && probe.response && probe.response.success && probe.response.data) {
+          liveMeta = probe.response.data;
+        }
+      }
+      return {
+        isError: false,
+        data: {
+          agent_id: liveDisk.agent_id,
+          run_id: liveDisk.run_id,
+          detached_ipc: true,
+          status: (liveMeta && liveMeta.status) || liveDisk.status,
+          role: liveDisk.role,
+          owner: liveDisk.owner,
+          model: liveDisk.model,
+          cwd: liveDisk.cwd,
+          repo_cwd: liveDisk.repo_cwd,
+          board_id: liveDisk.board_id,
+          turns: (liveMeta && liveMeta.turns) ?? liveDisk.turns,
+          tool_calls: (liveMeta && liveMeta.tool_calls) ?? liveDisk.tool_calls,
+          cost_usd: (liveMeta && liveMeta.cost_usd) ?? liveDisk.cost_usd,
+          elapsed_ms: (liveMeta && liveMeta.wall_ms) ?? Math.max(0, Date.now() - liveDisk.started_at_ms),
+          last_tool: liveDisk.last_tool,
+          events_path: liveDisk.events_path,
         },
       };
     }
@@ -1846,6 +1994,29 @@ function createMcpDispatcher(options = {}) {
     for (const rec of agents.values()) {
       if (filter && rec.status !== filter) continue;
       list.push(summarizeAgent(rec, false));
+    }
+    for (const w of getLiveDetachedDiskWorkers()) {
+      if (filter && w.status !== filter) continue;
+      list.push({
+        agent_id: w.agent_id,
+        run_id: w.run_id,
+        mode: w.mode,
+        persistent: w.persistent,
+        status: w.status,
+        role: w.role,
+        owner: w.owner,
+        model: w.model,
+        thread: w.thread,
+        cwd: w.cwd,
+        repo_cwd: w.repo_cwd,
+        board_id: w.board_id,
+        events_path: w.events_path,
+        turns: w.turns,
+        tool_calls: w.tool_calls,
+        cost_usd: w.cost_usd,
+        last_tool: w.last_tool,
+        detached_ipc: true,
+      });
     }
     return {
       isError: false,
@@ -1921,6 +2092,13 @@ function createMcpDispatcher(options = {}) {
 
   async function handlePiAbort(rawArgs) {
     const rawId = rawArgs && rawArgs.agent_id;
+    const abortDetached = async (w) => {
+      if (w.ipc_endpoint) {
+        const res = await sendWorkerIpcCommand(w.ipc_endpoint, { type: "abort" }, 2_000);
+        if (res.ok) return;
+      }
+      await killPidTreeAsync(w.supervisor_pid || w.pid);
+    };
     if (rawId === "all") {
       const aborted = [];
       const kills = [];
@@ -1933,20 +2111,31 @@ function createMcpDispatcher(options = {}) {
           aborted.push(rec.id);
         }
       }
+      for (const w of getLiveDetachedDiskWorkers()) {
+        aborted.push(w.agent_id);
+        kills.push(abortDetached(w));
+      }
       await Promise.all(kills);
       return { isError: false, data: { aborted } };
     }
     const idCheck = validateSafeIdentifier(rawId, "agent_id");
     if (!idCheck.ok) return { isError: true, data: { error: idCheck.error } };
     const rec = agents.get(idCheck.value);
-    if (!rec) return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
-    if (rec.status === "running" || rec.status === "idle") {
-      rec.status = "aborted";
-      rec.error = "aborted by coordinator";
-      if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
-      await killProcessTreeAsync(rec.child);
+    if (rec) {
+      if (rec.status === "running" || rec.status === "idle") {
+        rec.status = "aborted";
+        rec.error = "aborted by coordinator";
+        if (rec.boardId) upsertSwarmMember(rec.boardId, rec);
+        await killProcessTreeAsync(rec.child);
+      }
+      return { isError: false, data: { agent_id: rec.id, status: rec.status } };
     }
-    return { isError: false, data: { agent_id: rec.id, status: rec.status } };
+    const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === idCheck.value.toLowerCase());
+    if (liveDisk) {
+      await abortDetached(liveDisk);
+      return { isError: false, data: { agent_id: liveDisk.agent_id, status: "aborted", detached_ipc: true } };
+    }
+    return { isError: true, data: { error: `Unknown agent_id "${idCheck.value}"` } };
   }
 
   function collectWakeCandidates(boardId) {
@@ -2101,8 +2290,9 @@ function createMcpDispatcher(options = {}) {
     const { boardId, sinceOffset, limit, mention, format } = checked.spec;
     const boardFile = getBoardFilePath(fleetHome, boardId);
     const range = readBoardRange(boardFile, sinceOffset);
-    const prevCur = coordinatorBoardCursors.get(boardId) || 0;
-    if (range.nextOffset > prevCur) coordinatorBoardCursors.set(boardId, range.nextOffset);
+    let fileSize = range.nextOffset;
+    try { fileSize = existsSync(boardFile) ? statSync(boardFile).size : fileSize; } catch { /* ignore */ }
+    writeBoardCursorMonotonic(fleetHome, getMcpBoardCursorKey(boardId), range.nextOffset, fileSize);
     const filtered = filterBoardEntries(range.entries, { limit, mention });
     const payload = {
       board_id: boardId,
@@ -2171,6 +2361,38 @@ function createMcpDispatcher(options = {}) {
 
   function buildUiSnapshot(includeDiskRuns = true) {
     const liveAgents = Array.from(agents.values()).map((r) => summarizeAgent(r, false));
+    for (const w of getLiveDetachedDiskWorkers()) {
+      liveAgents.push({
+        agent_id: w.agent_id,
+        run_id: w.run_id,
+        mode: w.mode,
+        persistent: w.persistent,
+        status: w.status,
+        role: w.role,
+        owner: w.owner,
+        model: w.model,
+        task_title: w.agent_id,
+        thread: w.thread,
+        cwd: w.cwd,
+        repo_cwd: w.repo_cwd,
+        board_id: w.board_id,
+        session_file: w.session_file,
+        events_path: w.events_path,
+        allow_write: w.allow_write.length > 0 ? w.allow_write : undefined,
+        deny_commands: w.deny_commands.length > 0 ? w.deny_commands : undefined,
+        no_commit: w.no_commit || undefined,
+        worktree: w.worktree,
+        branch: w.branch,
+        started_at: new Date(w.started_at_ms).toISOString(),
+        updated_at: new Date().toISOString(),
+        elapsed_ms: Math.max(0, Date.now() - w.started_at_ms),
+        turns: w.turns,
+        tool_calls: w.tool_calls,
+        cost_usd: w.cost_usd,
+        last_tool: w.last_tool,
+        detached_ipc: true,
+      });
+    }
     let runningCount = 0;
     let idleCount = 0;
     let settledCount = 0;
@@ -2482,8 +2704,8 @@ function createMcpDispatcher(options = {}) {
     else if (action === "resume") res = handlePiResume(params);
     else if (action === "abort") res = await handlePiAbort({ agent_id: params.agent_id });
     else if (action === "abort_all") res = await handlePiAbort({ agent_id: "all" });
-    else if (action === "close") res = handlePiClose({ agent_id: params.agent_id });
-    else res = handlePiClose({ agent_id: "all" });
+    else if (action === "close") res = await handlePiClose({ agent_id: params.agent_id });
+    else res = await handlePiClose({ agent_id: "all" });
     if (res.isError) return res;
     return {
       isError: false,
@@ -2535,7 +2757,7 @@ function createMcpDispatcher(options = {}) {
         id,
         result: {
           protocolVersion: negotiateProtocolVersion(params.protocolVersion),
-          capabilities: { tools: {}, resources: {} },
+          capabilities: { tools: { listChanged: true }, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         },
       };
@@ -2626,20 +2848,29 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
-  async function shutdown() {
+  async function shutdown(shutdownOpts = {}) {
     clearTimeout(gcTimer);
     clearInterval(gcInterval);
+    const preserveWorkers = Boolean(shutdownOpts && shutdownOpts.preserveWorkers);
     const kills = [];
     const abortedRecs = [];
     for (const rec of agents.values()) {
+      const keepAlive = preserveWorkers || Boolean(rec.detached);
       if (rec.status === "running" || rec.status === "idle") {
+        if (keepAlive) {
+          // Detach listeners and let detached OS workers keep running uninterrupted across hot-swaps/restarts!
+          try { rec.child?.stdout?.removeAllListeners("data"); } catch { /* ignore */ }
+          try { rec.child?.stderr?.removeAllListeners("data"); } catch { /* ignore */ }
+          try { rec.child?.unref?.(); } catch { /* ignore */ }
+          continue;
+        }
         rec.status = "aborted";
         rec.error = "MCP server shutting down";
         rec.endedAt = Date.now();
         abortedRecs.push(rec);
         kills.push(killProcessTreeAsync(rec.child));
       }
-      if (rec.instFile) {
+      if (!keepAlive && rec.instFile) {
         try {
           unlinkSync(rec.instFile);
         } catch {
@@ -2685,7 +2916,7 @@ function createMcpDispatcher(options = {}) {
     }
   }
 
-  return { handleJsonRpcMessage, shutdown, agents };
+  return { handleJsonRpcMessage, shutdown, agents, exportSessionState, isServerStale };
 }
 
 function runMcpServer(options = {}) {

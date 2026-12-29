@@ -19,6 +19,7 @@ const {
   writeFileSync,
 } = require("node:fs");
 const { homedir } = require("node:os");
+const { createConnection } = require("node:net");
 const { join } = require("node:path");
 const zlib = require("node:zlib");
 const {
@@ -870,6 +871,117 @@ function findDiskRunsForAgent(fleetHome, agentId, filter = {}) {
   return matches;
 }
 
+function sendWorkerIpcCommand(endpoint, cmd, timeoutMs = 4_000) {
+  return new Promise((resolveIpc) => {
+    if (typeof endpoint !== "string" || !endpoint.trim() || !cmd || typeof cmd !== "object") {
+      resolveIpc({ ok: false, error: "Missing worker IPC endpoint or command" });
+      return;
+    }
+    const reqId = typeof cmd.id === "string" && cmd.id ? cmd.id : `ipc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const payload = { ...cmd, id: reqId };
+    let settled = false;
+    let buf = "";
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolveIpc(result);
+    };
+    const sock = createConnection(endpoint);
+    sock.setEncoding("utf8");
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: `Worker IPC "${payload.type}" timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref?.();
+
+    sock.on("connect", () => {
+      try {
+        sock.write(`${JSON.stringify(payload)}\n`, "utf8");
+      } catch (err) {
+        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          try {
+            const resp = JSON.parse(line);
+            finish({ ok: true, response: resp });
+            return;
+          } catch {
+            /* ignore malformed line */
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+    sock.on("error", (err) => {
+      finish({ ok: false, error: err && err.code ? `IPC ${err.code}` : (err instanceof Error ? err.message : String(err)) });
+    });
+    sock.on("close", () => {
+      if (!settled) finish({ ok: false, error: "Worker IPC closed before response" });
+    });
+  });
+}
+
+function listLiveWorkersFromDisk(fleetHome) {
+  const runsDir = join(fleetHome, "runs");
+  const latest = scanLatestAgentRuns(runsDir, 0);
+  const out = [];
+  for (const [agentId, entry] of latest.entries()) {
+    const ag = readJsonSafe(join(entry.agentDir, "agent.json")) || {};
+    const supPid = Number.isInteger(ag.supervisor_pid) ? ag.supervisor_pid : 0;
+    const supAlive = supPid > 0 && isPidAlive(supPid) && isWorkerDirRecentlyActive(entry.agentDir, entry.mtimeMs);
+    const st = entry.stateDoc || null;
+    const isIdlePersistent = Boolean(st && st.status === "idle" && (entry.alive || supAlive));
+    const isRunning = Boolean((!st && (entry.alive || supAlive)));
+    if (!isRunning && !isIdlePersistent) continue;
+    const eventsPath = join(entry.agentDir, "events.jsonl");
+    const peek = peekRunningEventsTail(eventsPath);
+    const modelStr = ag.provider
+      ? `${ag.provider}/${ag.model || ""}${ag.thinking ? `:${ag.thinking}` : ""}`
+      : (ag.model || undefined);
+    out.push({
+      agent_id: ag.id || agentId,
+      run_id: ag.runId || entry.runId,
+      status: isIdlePersistent ? "idle" : "running",
+      mode: ag.mode || "rpc",
+      persistent: Boolean(ag.persistent) || undefined,
+      role: ag.role || "worker",
+      owner: ag.owner || undefined,
+      model: modelStr,
+      board_id: ag.board_id || undefined,
+      thread: ag.thread || ag.role || "General",
+      cwd: ag.cwd || ag.repo_cwd || undefined,
+      repo_cwd: ag.repo_cwd || ag.cwd || undefined,
+      worktree: ag.worktree || undefined,
+      worktree_root: ag.worktreeRoot || undefined,
+      branch: ag.branch || undefined,
+      allow_write: Array.isArray(ag.allowWrite) ? ag.allowWrite : [],
+      deny_commands: Array.isArray(ag.denyCommands) ? ag.denyCommands : [],
+      no_commit: Boolean(ag.noCommit),
+      session_file: ag.session_file || undefined,
+      events_path: eventsPath,
+      agent_dir: entry.agentDir,
+      pid: entry.pid || supPid || 0,
+      supervisor_pid: supPid || 0,
+      ipc_endpoint: typeof ag.ipc_endpoint === "string" && ag.ipc_endpoint ? ag.ipc_endpoint : undefined,
+      turns: (st && st.turns) || 0,
+      tool_calls: (st && st.tool_calls) || 0,
+      cost_usd: (st && st.cost_usd) || 0,
+      last_tool: peek.lastTool || undefined,
+      started_at_ms: entry.mtimeMs || Date.now(),
+      detached_from_disk: true,
+    });
+  }
+  return out;
+}
+
 function resolveHostSessionEnv(env = process.env) {
   const e = env && typeof env === "object" ? env : {};
   const clean = (v) => (typeof v === "string" ? v.trim() : "");
@@ -922,6 +1034,8 @@ module.exports = {
   readWorkerEventsRange,
   peekRunningEventsTail,
   listDiskRuns,
+  listLiveWorkersFromDisk,
+  sendWorkerIpcCommand,
   scanLatestAgentRuns,
   findDiskRunsForAgent,
   listDiskBoards,

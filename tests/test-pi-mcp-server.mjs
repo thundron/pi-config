@@ -138,7 +138,7 @@ try {
 		method: "initialize",
 		params: { protocolVersion: "2025-03-26" },
 	});
-	assert.deepEqual(initResp.result.capabilities, { tools: {}, resources: {} });
+	assert.deepEqual(initResp.result.capabilities, { tools: { listChanged: true }, resources: {} });
 
 	const resList = await dispatcher.handleJsonRpcMessage({ id: 100, isNotification: false, method: "resources/list", params: {} });
 	assert.equal(resList.result.resources[0].uri, "ui://pi-orchestrator/app.html");
@@ -1231,6 +1231,207 @@ try {
 		assert.equal(compactRead.result.structuredContent.entries.length, 5);
 
 		await protoDisp.shutdown();
+	}
+
+	// 18. Detached Worker Local IPC Plane across MCP Restart (list, status, allow_write overlap, send_input, ui_snapshot, close, abort)
+	{
+		const { createServer } = await import("node:net");
+		const dFleet = join(scratch, "fleet-detached-ipc");
+		const dRepo = join(scratch, "detached-repo");
+		mkdirSync(join(dRepo, "src"), { recursive: true });
+		writeFileSync(join(dRepo, "src", "owned.rs"), "fn main() {}\n");
+		const runId = "cli-detach-1";
+		const agentId = "detached-w1";
+		const aDir = join(dFleet, "runs", runId, "agents", agentId);
+		mkdirSync(aDir, { recursive: true });
+		const ipcEndpoint = process.platform === "win32"
+			? `\\\\.\\pipe\\pi-agent-test-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+			: join(aDir, "rpc.sock");
+
+		const receivedCmds = [];
+		const ipcSrv = createServer((sock) => {
+			sock.setEncoding("utf8");
+			let buf = "";
+			sock.on("data", (chunk) => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\n")) !== -1) {
+					const raw = buf.slice(0, nl).trim();
+					buf = buf.slice(nl + 1);
+					if (!raw) continue;
+					const cmd = JSON.parse(raw);
+					receivedCmds.push(cmd);
+					if (cmd.type === "status") {
+						sock.write(`${JSON.stringify({ id: cmd.id, type: "response", success: true, data: { id: agentId, run_id: runId, status: "running", turns: 3, tool_calls: 7, cost_usd: 0.012, wall_ms: 4200 } })}\n`);
+					} else if (cmd.type === "steer") {
+						sock.write(`${JSON.stringify({ id: cmd.id, type: "response", success: true, data: { disposition: "queued" } })}\n`);
+					} else {
+						sock.write(`${JSON.stringify({ id: cmd.id, type: "response", success: true, data: { command: cmd.type } })}\n`);
+					}
+				}
+			});
+		});
+		await new Promise((r) => ipcSrv.listen(ipcEndpoint, r));
+		writeFileSync(join(aDir, "pi.pid"), `${process.pid}\n`);
+		writeFileSync(join(aDir, "events.jsonl"), `${JSON.stringify({ type: "tool_execution_start", toolName: "read", args: { path: "src/owned.rs" } })}\n`);
+		writeFileSync(join(aDir, "agent.json"), JSON.stringify({
+			id: agentId,
+			runId,
+			supervisor_pid: process.pid,
+			ipc_endpoint: ipcEndpoint,
+			mode: "rpc",
+			role: "worker",
+			owner: "side-copilot",
+			cwd: dRepo,
+			repo_cwd: dRepo,
+			board_id: "detached-b",
+			thread: "wave-v2",
+			allowWrite: ["src/owned.rs"],
+			noCommit: true,
+		}));
+
+		// Brand-new dispatcher with EMPTY in-memory agents Map!
+		const freshDisp = createMcpDispatcher({ fleetHome: dFleet });
+		const callFresh = async (name, args) => {
+			const resp = await freshDisp.handleJsonRpcMessage({
+				id: 1,
+				isNotification: false,
+				method: "tools/call",
+				params: { name, arguments: args },
+			});
+			return { isError: Boolean(resp.result.isError), data: JSON.parse(resp.result.content[0].text), sc: resp.result.structuredContent };
+		};
+
+		const listed = await callFresh("pi_list", {});
+		assert.equal(listed.data.active_agents, 1);
+		assert.equal(listed.data.agents.some((a) => a.agent_id === agentId && a.detached_ipc === true), true);
+
+		const st = await callFresh("pi_status", { agent_id: agentId });
+		assert.equal(st.isError, false);
+		assert.equal(st.data.detached_ipc, true);
+		assert.equal(st.data.turns, 3);
+		assert.equal(st.data.tool_calls, 7);
+
+		// Overlap protection MUST reject spawning a conflicting worker against the detached disk worker!
+		const overlapRes = await callFresh("pi_spawn", {
+			id: "overlap-detached",
+			role: "worker",
+			cwd: dRepo,
+			allow_write: ["src/owned.rs"],
+			instruction: "should conflict",
+		});
+		assert.equal(overlapRes.isError, true);
+		assert.equal(overlapRes.data.conflict_agent_id, agentId);
+
+		// pi_send_input steers the detached worker over its live IPC pipe!
+		const steerRes = await callFresh("pi_send_input", { agent_id: agentId, message: "check edge case", behavior: "steer" });
+		assert.equal(steerRes.isError, false);
+		assert.equal(steerRes.data.detached_ipc, true);
+		assert.equal(steerRes.data.command, "steer");
+
+		// pi_ui_snapshot includes live detached workers
+		const snapResp = await freshDisp.handleJsonRpcMessage({
+			id: 2,
+			isNotification: false,
+			method: "tools/call",
+			params: { name: "pi_ui_snapshot", arguments: { include_disk_runs: false } },
+		});
+		assert.equal(snapResp.result.structuredContent.live_agents.some((a) => a.agent_id === agentId && a.detached_ipc === true), true);
+
+		// pi_close and pi_abort route cleanly over IPC
+		const closeRes = await callFresh("pi_close", { agent_id: agentId });
+		assert.equal(closeRes.isError, false);
+		assert.equal(closeRes.data.detached_ipc, true);
+		const abortRes = await callFresh("pi_abort", { agent_id: agentId });
+		assert.equal(abortRes.isError, false);
+		assert.equal(abortRes.data.detached_ipc, true);
+		assert.deepEqual(receivedCmds.map((c) => c.type), ["status", "steer", "close", "abort"]);
+
+		// Unified disk cursor check across two fresh dispatchers (zero RAM cursor reset!)
+		await callFresh("pi_board_post", { board_id: "cur-b", sender: "w1", message: "@coordinator msg1" });
+		const rd1 = await callFresh("pi_board_read", { board_id: "cur-b" });
+		assert.equal(rd1.data.entries.length, 1);
+		const freshDisp2 = createMcpDispatcher({ fleetHome: dFleet });
+		const waitNoStale = await freshDisp2.handleJsonRpcMessage({
+			id: 3,
+			isNotification: false,
+			method: "tools/call",
+			params: { name: "pi_wait", arguments: { board_id: "cur-b", timeout_ms: 120 } },
+		});
+		assert.equal(JSON.parse(waitNoStale.result.content[0].text).outcome, "timeout");
+		await freshDisp2.shutdown();
+		await freshDisp.shutdown();
+		await new Promise((r) => ipcSrv.close(r));
+	}
+
+	// 19. Permanent server.cjs Atomic Hot-Swap + Syntax-Error Rollback + notifications/tools/list_changed
+	{
+		const { copyFileSync, utimesSync } = await import("node:fs");
+		const { createHotSwapServer } = require(resolve(repoRoot, "antigravity/pi-orchestrator/server.cjs"));
+		const hotBin = join(scratch, "hot-bin");
+		const hotFleet = join(scratch, "fleet-hot-swap");
+		mkdirSync(hotBin, { recursive: true });
+		for (const fname of [
+			"pi-mcp.cjs", "pi-mcp-policy.cjs", "pi-board-core.cjs", "pi-fleet-store.cjs",
+			"pi-subagent-policy.cjs", "pi-subagent.cjs", "pi-router.cjs", "pi-router-policy.cjs", "pi-router-features.cjs",
+		]) {
+			copyFileSync(resolve(repoRoot, "bin", fname), join(hotBin, fname));
+		}
+		const tempMcp = join(hotBin, "pi-mcp.cjs");
+		const inStream = new PassThrough();
+		const outStream = new PassThrough();
+		const outLines = [];
+		let outBuf = "";
+		outStream.on("data", (chunk) => {
+			outBuf += chunk.toString("utf8");
+			let nl;
+			while ((nl = outBuf.indexOf("\n")) !== -1) {
+				const l = outBuf.slice(0, nl).trim();
+				outBuf = outBuf.slice(nl + 1);
+				if (l) outLines.push(JSON.parse(l));
+			}
+		});
+		const srv = createHotSwapServer({
+			mcpPath: tempMcp,
+			fleetHome: hotFleet,
+			agentDir: resolve(repoRoot, "agent"),
+			stdin: inStream,
+			stdout: outStream,
+			checkIntervalMs: 0,
+			swapBackoffMs: 0,
+		});
+		const waitLines = async (count) => {
+			for (let i = 0; i < 60 && outLines.length < count; i++) await new Promise((r) => setTimeout(r, 25));
+		};
+		// 1) Initialize and verify listChanged capability
+		inStream.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: "cursor", version: "1.0" }, capabilities: {} } })}\n`);
+		await waitLines(1);
+		assert.equal(outLines[0].result.capabilities.tools.listChanged, true);
+
+		// 2) Update pi-mcp.cjs on disk (future mtime) -> next request hot-swaps atomically, emits list_changed, and preserves mcp_client="cursor"!
+		const origCode = readFileSync(tempMcp, "utf8");
+		writeFileSync(tempMcp, `${origCode}\n// hot-swapped-v2\n`, "utf8");
+		const futureTime = new Date(Date.now() + 5000);
+		utimesSync(tempMcp, futureTime, futureTime);
+		inStream.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pi_ui_snapshot", arguments: { include_disk_runs: false } } })}\n`);
+		await waitLines(3);
+		assert.equal(srv.getSwapCount(), 1);
+		assert.equal(outLines.some((m) => m.method === "notifications/tools/list_changed"), true);
+		const snapMsg = outLines.find((m) => m.id === 2);
+		assert.equal(snapMsg.result.structuredContent.mcp_client, "cursor");
+
+		// 3) Corrupt pi-mcp.cjs with a syntax error -> atomic rollback keeps serving ping cleanly!
+		writeFileSync(tempMcp, "const broken = {{{;", "utf8");
+		const futureTime2 = new Date(Date.now() + 10000);
+		utimesSync(tempMcp, futureTime2, futureTime2);
+		inStream.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" })}\n`);
+		await waitLines(4);
+		assert.equal(srv.getSwapCount(), 1);
+		const pingMsg = outLines.find((m) => m.id === 3);
+		assert.deepEqual(pingMsg.result, {});
+
+		inStream.end();
+		assert.equal(await srv.exitPromise, 0);
 	}
 
 	console.log("✓ pi-mcp Wave 1 & Wave 2 e2e + pi-watch + unified swarm & dormant @mention wakeup passed");

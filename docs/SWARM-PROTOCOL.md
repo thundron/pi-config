@@ -138,11 +138,16 @@ pi-watch
 
 ---
 
-## 6. MCP Server Interface (`bin/pi-mcp.cjs`)
+## 6. Stateless Control Plane & Detached Worker IPC (`server.cjs` + `pi-mcp.cjs` + `pi-subagent.cjs`)
 
-Any MCP client connects to `bin/pi-mcp.cjs` over stdio JSON-RPC 2.0 (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, plus optional MCP App UI `pi_open_ui` / `pi_ui_snapshot` / `pi_ui_worker_detail` / `pi_ui_board_tail` / `pi_ui_action`).
+Any MCP client connects to `server.cjs` (which wraps `bin/pi-mcp.cjs`) over stdio JSON-RPC 2.0 (`pi_spawn`, `pi_resume`, `pi_send_input`, `pi_close`, `pi_wait`, `pi_status`, `pi_list`, `pi_result`, `pi_abort`, `pi_board_post`, `pi_board_read`, `pi_route`, `pi_models`, plus optional MCP App UI `pi_open_ui` / `pi_ui_snapshot` / `pi_ui_worker_detail` / `pi_ui_board_tail` / `pi_ui_action`).
+
+### Decoupled Lifecycles (Zero-Downtime Self-Heal)
+- **Detached Worker Plane (`pi-subagent.cjs`):** Every MCP-spawned worker runs detached (`detached: true`, `PI_DETACHED_IPC=1`) and binds a local IPC endpoint recorded in `agent.json` (`\\.\pipe\pi-agent-<run_id>-<agent_id>` on Windows, `rpc.sock` mode `0600` on POSIX). Workers survive MCP server hot-swaps, plugin toggles, and host restarts, and can be inspected/steered/aborted/closed (`status`, `steer`, `follow_up`, `prompt`, `close`, `abort`) by **any** frontend.
+- **Hot-Swappable Control Plane (`server.cjs`):** Keeps the host stdio pipe permanently open while watching backend module `mtimeMs`. Whenever `bin/pi-mcp.cjs` (or policy/store/router modules) updates on disk and `inFlightCalls === 0`, `server.cjs` atomically test-loads the fresh dispatcher (rolling back on syntax/load errors), preserves `initialize` session state, leaves detached workers running, and emits MCP `notifications/tools/list_changed`.
+- **Single Disk Cursor Truth:** `pi_wait`, `pi_board_read`, `pi-watch.cjs`, and `swarm-lifecycle.cjs` all share `~/.pi/fleet/cursors/` with zero in-memory cursor drift.
 
 Frontend adapters need only:
-1. Connect to `bin/pi-mcp.cjs` via MCP (or spawn `bin/pi-watch.cjs --stream`),
+1. Connect to `server.cjs` / `bin/pi-mcp.cjs` via MCP (or spawn `bin/pi-watch.cjs --stream`),
 2. Pass `owner: "<handle>"` when spawning workers from non-coordinator sessions,
 3. Optionally write `presence/<session_id>.json` (with `origin`) and `active-workspace.json` from host lifecycle hooks.

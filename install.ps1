@@ -230,15 +230,16 @@ if (Test-Path -LiteralPath $AgyConfigDir) {
 Write-Host "`n[copies - pi rewrites these]"
 Install-SettingsCopy "$PiHome\settings.json" "agent/settings.json"
 
-# Warn clearly if a live Antigravity MCP server.cjs process predates updated backend code on disk.
+# Warn clearly only if a live server.cjs predates an updated server.cjs bootstrapper itself
+# (backend bin\pi-mcp.cjs updates hot-swap automatically in-process!).
 try {
-    $mcpFile = Join-Path $RepoRoot "bin\pi-mcp.cjs"
-    if (Test-Path -LiteralPath $mcpFile) {
-        $mcpMtime = (Get-Item -LiteralPath $mcpFile).LastWriteTime
+    $shellFile = Join-Path $RepoRoot "antigravity\pi-orchestrator\server.cjs"
+    if (Test-Path -LiteralPath $shellFile) {
+        $shellMtime = (Get-Item -LiteralPath $shellFile).LastWriteTime
         $staleServers = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match 'pi-orchestrator[\\/]server\.cjs|pi-mcp\.cjs' -and $_.CreationDate -lt $mcpMtime })
+            Where-Object { $_.CommandLine -match 'pi-orchestrator[\\/]server\.cjs' -and $_.CreationDate -lt $shellMtime })
         foreach ($proc in $staleServers) {
-            Write-Warning "LIVE MCP SERVER STALE: PID $($proc.ProcessId) started $($proc.CreationDate.ToString('yyyy-MM-dd HH:mm:ss')) (older than bin\pi-mcp.cjs). Reload pi-orchestrator in MCP Servers once active workers settle."
+            Write-Warning "LIVE SERVER SHELL STALE: PID $($proc.ProcessId) started $($proc.CreationDate.ToString('yyyy-MM-dd HH:mm:ss')) (older than server.cjs). Toggle Plugins -> pi-orchestrator off/on once to enable automatic in-process hot-swapping."
         }
     }
 } catch { }

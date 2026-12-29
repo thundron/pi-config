@@ -10,6 +10,7 @@ const { execFile, spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -21,6 +22,7 @@ const {
   unlinkSync,
   writeFileSync,
 } = require("node:fs");
+const { createServer } = require("node:net");
 const zlib = require("node:zlib");
 const { homedir, tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
@@ -306,10 +308,17 @@ function extractToolDetail(args) {
 
 function createProgressEmitter({ streamJson, quiet }) {
   const writeStderr = !quiet && !streamJson;
+  const safeWrite = (stream, text) => {
+    try {
+      if (stream && !stream.destroyed && stream.writable) stream.write(text);
+    } catch {
+      /* detached parent may have closed pipe */
+    }
+  };
   return (ev) => {
     if (!ev || typeof ev !== "object") return;
     if (streamJson) {
-      process.stdout.write(`${JSON.stringify({ ...ev, ts: Date.now() })}\n`);
+      safeWrite(process.stdout, `${JSON.stringify({ ...ev, ts: Date.now() })}\n`);
       return;
     }
     if (!writeStderr) return;
@@ -326,22 +335,26 @@ function createProgressEmitter({ streamJson, quiet }) {
         ev.worktree ? `worktree=${ev.worktree}` : "",
         ev.events_path ? `events=${ev.events_path}` : "",
       ].filter(Boolean);
-      process.stderr.write(`${tag} ${parts.join(" ")}\n`);
+      safeWrite(process.stderr, `${tag} ${parts.join(" ")}\n`);
     } else if (ev.type === "tool_start") {
-      process.stderr.write(
+      safeWrite(
+        process.stderr,
         `${tag} tool #${ev.tool_calls} ${ev.tool}${ev.detail ? ` ${ev.detail}` : ""}\n`,
       );
     } else if (ev.type === "tool_end" && ev.is_error) {
-      process.stderr.write(
+      safeWrite(
+        process.stderr,
         `${tag} tool_error ${ev.tool}${ev.error_streak ? ` (streak=${ev.error_streak})` : ""}\n`,
       );
     } else if (ev.type === "turn") {
       const turnLabel = ev.max_turns ? `${ev.turn}/${ev.max_turns}` : String(ev.turn);
-      process.stderr.write(
+      safeWrite(
+        process.stderr,
         `${tag} turn ${turnLabel} tools=${ev.tool_calls} cost=$${Number(ev.cost_usd || 0).toFixed(4)} wall=${formatDuration(ev.wall_ms || 0)}\n`,
       );
     } else if (ev.type === "verify") {
-      process.stderr.write(
+      safeWrite(
+        process.stderr,
         `${tag} verify ${ev.ok ? "ok" : `failed (exit ${ev.exit_code})`} wall=${formatDuration(ev.wall_ms || 0)}\n`,
       );
     } else if (ev.type === "stage") {
@@ -401,6 +414,18 @@ async function runSingleChildInvocation({
   const resolvedRepoCwd = repoCwd || (process.env.PI_REPO_CWD || "").trim() || effectiveCwd;
   const envBoardId = (process.env.PI_BOARD_ID || "").trim() || undefined;
   const envThread = (process.env.PI_THREAD || "").trim() || undefined;
+  const envOwner = (process.env.PI_BOARD_OWNER || "").trim() || undefined;
+  const detachedIpc = process.env.PI_DETACHED_IPC === "1";
+  if (detachedIpc) {
+    process.stdout?.on?.("error", () => {});
+    process.stderr?.on?.("error", () => {});
+  }
+  const safeIpcToken = (s) => String(s || "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48);
+  const ipcEndpoint = isRpc
+    ? (process.platform === "win32"
+      ? `\\\\.\\pipe\\pi-agent-${safeIpcToken(runId)}-${safeIpcToken(agentId)}`
+      : join(agentDirOut, "rpc.sock"))
+    : undefined;
 
   writeFileSync(join(agentDirOut, "instruction.md"), `${instruction}\n`);
   writeFileSync(
@@ -408,12 +433,16 @@ async function runSingleChildInvocation({
     `${JSON.stringify({
       id: agentId,
       runId,
+      supervisor_pid: process.pid,
+      ipc_endpoint: ipcEndpoint,
       mode: isRpc ? "rpc" : "oneshot",
       persistent: isPersistent || undefined,
       provider: resolvedModel.provider,
       model: resolvedModel.model,
       thinking: resolvedModel.thinking,
       role,
+      owner: envOwner,
+      session_file: sessionFile || undefined,
       cwd: effectiveCwd,
       repo_cwd: resolvedRepoCwd,
       board_id: envBoardId,
@@ -531,6 +560,7 @@ async function runSingleChildInvocation({
       max_turns: maxTurns,
       allow_write: normalizedAllowWrite,
       events_path: eventsPath,
+      ipc_endpoint: ipcEndpoint,
     });
   }
 
@@ -587,6 +617,13 @@ async function runSingleChildInvocation({
         return;
       }
       if (ev.type === "response") {
+        if (typeof ev.id === "string" && ipcPendingAck.has(ev.id)) {
+          const sock = ipcPendingAck.get(ev.id);
+          ipcPendingAck.delete(ev.id);
+          try {
+            if (sock && !sock.destroyed && sock.writable) sock.write(`${JSON.stringify(ev)}\n`);
+          } catch { /* ignore */ }
+        }
         if (onProgress) onProgress({ type: "rpc_response", id: agentId, response: ev });
         return;
       }
@@ -750,6 +787,98 @@ async function runSingleChildInvocation({
   const signals = process.platform === "win32" ? ["SIGINT", "SIGBREAK", "SIGTERM"] : ["SIGINT", "SIGTERM"];
   for (const sig of signals) process.on(sig, onParentSignal);
 
+  // Per-worker local IPC server (Windows Named Pipe / Unix domain socket) so ANY
+  // restarted server.cjs, Pi CLI, or external IDE frontend can steer/prompt/status/close/abort
+  // this detached worker seamlessly even after its original spawner restarts.
+  const ipcPendingAck = new Map();
+  let ipcServer = null;
+  if (isRpc && ipcEndpoint) {
+    if (process.platform !== "win32") {
+      try { if (existsSync(ipcEndpoint)) unlinkSync(ipcEndpoint); } catch { /* ignore */ }
+    }
+    try {
+      ipcServer = createServer((socket) => {
+        socket.setEncoding("utf8");
+        let sockBuf = "";
+        const sendReply = (obj) => {
+          try {
+            if (!socket.destroyed && socket.writable) socket.write(`${JSON.stringify(obj)}\n`);
+          } catch { /* ignore */ }
+        };
+        const cleanupSockPending = () => {
+          for (const [k, s] of ipcPendingAck.entries()) {
+            if (s === socket) ipcPendingAck.delete(k);
+          }
+        };
+        socket.on("close", cleanupSockPending);
+        socket.on("error", cleanupSockPending);
+        socket.on("data", (chunk) => {
+          sockBuf += chunk;
+          let nl = sockBuf.indexOf("\n");
+          while (nl !== -1) {
+            const raw = sockBuf.slice(0, nl).trim();
+            sockBuf = sockBuf.slice(nl + 1);
+            if (raw) {
+              let cmd;
+              try { cmd = JSON.parse(raw); } catch { cmd = null; }
+              if (cmd && typeof cmd === "object" && typeof cmd.type === "string") {
+                const reqId = typeof cmd.id === "string" && cmd.id ? cmd.id : `ipc-${Date.now().toString(36)}`;
+                if (cmd.type === "status") {
+                  sendReply({
+                    id: reqId,
+                    type: "response",
+                    success: true,
+                    data: {
+                      id: agentId,
+                      run_id: runId,
+                      status: rpcIdle ? "idle" : "running",
+                      persistent: isPersistent || undefined,
+                      turns: liveTurns,
+                      tool_calls: liveToolCalls,
+                      cost_usd: Number(liveCostUsd.toFixed(6)),
+                      stream_chars: liveStreamChars,
+                      wall_ms: Date.now() - startedAt,
+                      ipc_endpoint: ipcEndpoint,
+                    },
+                  });
+                } else if (cmd.type === "close") {
+                  closeRpcGracefully();
+                  sendReply({ id: reqId, type: "response", success: true, data: { command: "close", status: "closing" } });
+                } else if (cmd.type === "abort") {
+                  onParentSignal();
+                  sendReply({ id: reqId, type: "response", success: true, data: { command: "abort", status: "aborted" } });
+                } else if (cmd.type === "steer" || cmd.type === "follow_up" || cmd.type === "prompt") {
+                  if (cmd.type === "prompt") {
+                    rpcIdle = false;
+                    lastActivityAt = Date.now();
+                  }
+                  ipcPendingAck.set(reqId, socket);
+                  if (!writeRpcLine({ ...cmd, id: reqId })) {
+                    ipcPendingAck.delete(reqId);
+                    sendReply({ id: reqId, type: "response", success: false, error: "Worker RPC stdin is closed" });
+                  }
+                } else {
+                  sendReply({ id: reqId, type: "response", success: false, error: `Unknown IPC command "${cmd.type}"` });
+                }
+              }
+            }
+            nl = sockBuf.indexOf("\n");
+          }
+          if (sockBuf.length > MAX_STDOUT_LINE_BYTES) sockBuf = "";
+        });
+      });
+      ipcServer.on("error", () => { /* best-effort IPC bind */ });
+      ipcServer.listen(ipcEndpoint, () => {
+        if (process.platform !== "win32") {
+          try { chmodSync(ipcEndpoint, 0o600); } catch { /* ignore */ }
+        }
+      });
+      ipcServer.unref?.();
+    } catch {
+      ipcServer = null;
+    }
+  }
+
   // Parent stdin JSONL command bridge (enables live steer/follow_up/prompt/abort/close on ANY RPC worker)
   let parentStdinBuf = "";
   let onParentStdinData = null;
@@ -781,7 +910,7 @@ async function runSingleChildInvocation({
       if (parentStdinBuf.length > MAX_STDOUT_LINE_BYTES) parentStdinBuf = "";
     };
     onParentStdinEnd = () => {
-      if (isPersistent) closeRpcGracefully();
+      if (isPersistent && !detachedIpc) closeRpcGracefully();
     };
     process.stdin.on("data", onParentStdinData);
     process.stdin.on("end", onParentStdinEnd);
@@ -854,6 +983,20 @@ async function runSingleChildInvocation({
   if (onParentStdinData && process.stdin) process.stdin.off("data", onParentStdinData);
   if (onParentStdinEnd && process.stdin) process.stdin.off("end", onParentStdinEnd);
   if (isRpc && process.stdin && !process.stdin.isTTY) process.stdin.pause();
+  for (const [reqId, sock] of ipcPendingAck.entries()) {
+    try {
+      if (sock && !sock.destroyed && sock.writable) {
+        sock.write(`${JSON.stringify({ id: reqId, type: "response", success: false, error: "Worker exited" })}\n`);
+      }
+    } catch { /* ignore */ }
+  }
+  ipcPendingAck.clear();
+  if (ipcServer) {
+    try { ipcServer.close(); } catch { /* ignore */ }
+    if (process.platform !== "win32" && ipcEndpoint) {
+      try { if (existsSync(ipcEndpoint)) unlinkSync(ipcEndpoint); } catch { /* ignore */ }
+    }
+  }
 
   if (lineBuffer.trim()) {
     try { appendFileSync(eventsPath, `${lineBuffer}\n`); } catch { /* best-effort */ }

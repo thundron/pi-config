@@ -974,8 +974,8 @@ function renderHeaderHud() {
 		if (showReload) {
 			setText(mismatchPill, verMismatch ? `v${srvVer} ↻` : "Update ↻");
 			mismatchPill.title = verMismatch
-				? `UI is v${APP_VERSION}, running MCP server is v${srvVer}. Reload pi-orchestrator_pi in MCP Servers when active workers finish.`
-				: "pi-mcp.cjs was updated on disk since this MCP server started. Reload pi-orchestrator_pi in MCP Servers when active workers finish.";
+				? `UI is v${APP_VERSION}, running MCP server is v${srvVer}. Toggle Plugins → pi-orchestrator off/on to reload.`
+				: "pi-mcp.cjs updated on disk (auto hot-swaps when idle, or toggle Plugins → pi-orchestrator off/on).";
 		}
 	}
 
