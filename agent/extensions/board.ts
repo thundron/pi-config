@@ -26,12 +26,16 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	MAX_BOARD_READ_LIMIT,
+	checkBoardStyleHint,
 	clampBoardOffset,
 	extractMentions,
 	filterBoardEntries,
 	formatBoardEntry,
 	formatBoardInbox,
+	inferBoardKind,
+	inferLockFromMessage,
 	parseBoardBuffer,
+	sanitizeBoardFacts,
 	validateBoardMessage,
 	type BoardEntry,
 } from "./lib/board-store.ts";
@@ -43,15 +47,39 @@ const BoardPostParams = Type.Object({
 	message: Type.String({
 		minLength: 1,
 		maxLength: 8192,
-		description: "Concise update, question, handoff, or @mention (@owner, @all, @worker-id) for the shared board.",
+		description:
+			"Concise, space-separated telegraphic update, question, handoff, or @mention (@owner, @all, @worker-id). Omit greetings, markdown headers, snake_case gluing, and V-WIRE text prefixes.",
 	}),
 	kind: Type.Optional(
 		Type.Union(
 			[Type.Literal("message"), Type.Literal("status"), Type.Literal("blocker"), Type.Literal("handoff")],
 			{
 				description:
-					'Message semantics: "status" for routine progress (silent — does not interrupt parked watchers), "blocker" for urgent questions/blocks that must wake your owner immediately, "handoff" for peer handoffs, or "message" (default).',
+					'Message semantics: "status" for routine progress (silent — does not interrupt parked watchers), "blocker" for urgent questions/blocks that must wake your owner immediately, "handoff" for peer handoffs, or "message" (default). Auto-inferred from [BLOCKED]/[HANDOFF]/lock tokens when omitted.',
 			},
+		),
+	),
+	facts: Type.Optional(
+		Type.Object(
+			{
+				sha: Type.Optional(Type.String({ description: "Short or full git commit SHA." })),
+				tests: Type.Optional(Type.String({ description: 'Concise test summary (e.g. "42/42 pass").' })),
+				files: Type.Optional(
+					Type.Array(Type.String(), { maxItems: 16, description: 'Relevant file[:line] refs (e.g. ["foo.rs:120"]).' }),
+				),
+				metrics: Type.Optional(
+					Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()]), {
+						description: "Up to 16 scalar key-value metrics.",
+					}),
+				),
+				lock: Type.Optional(
+					Type.Object({
+						resource: Type.String({ description: 'Shared resource ID (e.g. "gpu", "remote_9600").' }),
+						action: Type.Union([Type.Literal("claim"), Type.Literal("release")]),
+					}),
+				),
+			},
+			{ description: "Optional structured facts (sha, tests, files, metrics, lock) rendered compactly for peers and as chips in UIs." },
 		),
 	),
 });
@@ -161,6 +189,7 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			`  - Always address your parent/owner as \`@${boardOwner}\` (NOT \`@coordinator\` unless your owner is \`@coordinator\`).`,
 			`  - Use \`kind: "status"\` for routine progress updates so you do not interrupt parked watchers mid-wave.`,
 			`  - Use \`kind: "blocker"\` only when you are blocked or need an immediate decision from \`@${boardOwner}\`.`,
+			`  - Board style: write terse, space-separated telegraphic English (no greetings, no markdown headers, no snake_case word-gluing, no V-WIRE text prefixes); put commit SHAs, file:line refs, test ratios, metrics, and locks in \`facts\`.`,
 			"  New non-silent messages addressed to you or `@all` are automatically pushed between turns.",
 			"</shared_board>",
 		].join("\n");
@@ -196,15 +225,21 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		description: `Post an update, finding, handoff, or blocker to the shared swarm board (address your owner as @${boardOwner}; use kind="status" for routine progress, kind="blocker" for urgent interrupts).`,
 		parameters: BoardPostParams,
 		async execute(_toolCallId, params) {
-			const rawParams = (params ?? {}) as { message?: unknown; kind?: unknown };
+			const rawParams = (params ?? {}) as { message?: unknown; kind?: unknown; facts?: unknown };
 			const checked = validateBoardMessage(rawParams.message);
 			if (!checked.ok) {
 				throw new Error(checked.error);
 			}
-			const kind =
-				rawParams.kind === "status" || rawParams.kind === "blocker" || rawParams.kind === "handoff"
+			const explicitKind =
+				rawParams.kind === "status" || rawParams.kind === "blocker" || rawParams.kind === "handoff" || rawParams.kind === "message"
 					? rawParams.kind
-					: "message";
+					: undefined;
+			let facts = sanitizeBoardFacts(rawParams.facts);
+			if (!facts?.lock) {
+				const inferredLock = inferLockFromMessage(checked.value);
+				if (inferredLock) facts = { ...(facts ?? {}), lock: inferredLock };
+			}
+			const kind = inferBoardKind(checked.value, explicitKind, Boolean(facts?.lock));
 			const silent = kind === "status";
 			mkdirSync(dirname(boardFile), { recursive: true });
 			const id = `msg-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -214,14 +249,21 @@ export default function boardExtension(pi: ExtensionAPI): void {
 				sender: agentId,
 				kind,
 				...(silent ? { silent: true } : {}),
+				...(facts ? { facts } : {}),
 				message: checked.value,
 				mentions: extractMentions(checked.value),
 			};
 			// Lock-free atomic append (O(1) — zero pre-read race).
 			appendFileSync(boardFile, `${JSON.stringify(record)}\n`, "utf8");
 			const entry: BoardEntry = { ...record, offset: 0 };
+			const styleHint = checkBoardStyleHint(checked.value, Boolean(facts));
 			return {
-				content: [{ type: "text", text: `Posted to board (${id}, kind=${kind}): @${agentId}: ${checked.value}` }],
+				content: [
+					{
+						type: "text",
+						text: `Posted to board (${id}, kind=${kind}): @${agentId}: ${checked.value}${styleHint ? `\n${styleHint}` : ""}`,
+					},
+				],
 				details: entry,
 			};
 		},

@@ -607,6 +607,35 @@ button { cursor: pointer; }
 .post-time { font-size: var(--type-meta); font-family: var(--mono); color: var(--text-3); white-space: nowrap; }
 .post-content { color: #d4d4d8; font-size: var(--type-body); line-height: 1.55; overflow-wrap: anywhere; }
 .post-content.is-clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.post-facts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.fact-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  padding: 2px 7px; border-radius: 6px; font-size: var(--type-badge); font-family: var(--mono);
+  background: rgba(255,255,255,0.035); border: 1px solid var(--border); color: var(--text-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fact-sha { color: #c7d2fe; border-color: rgba(129,140,248,0.32); background: rgba(99,102,241,0.10); cursor: pointer; }
+.fact-sha:hover { border-color: rgba(129,140,248,0.6); color: #e0e7ff; }
+.fact-pass { color: #86efac; border-color: rgba(74,222,128,0.38); background: rgba(74,222,128,0.10); }
+.fact-fail { color: #fca5a5; border-color: rgba(248,113,113,0.45); background: rgba(248,113,113,0.12); }
+.fact-file { color: var(--blue-pill-fg); border-color: rgba(96,165,250,0.30); background: rgba(59,130,246,0.08); cursor: pointer; }
+.fact-file:hover { border-color: rgba(96,165,250,0.6); background: rgba(59,130,246,0.16); }
+.fact-lock-claim { color: #fcd34d; border-color: rgba(251,191,36,0.42); background: rgba(251,191,36,0.10); font-weight: 600; }
+.fact-lock-release { color: #94a3b8; border-color: rgba(148,163,184,0.28); background: rgba(148,163,184,0.08); }
+.fact-metric { color: var(--text-2); }
+.board-locks-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 6px 10px; margin-bottom: 8px; border-radius: 9px;
+  background: rgba(251,191,36,0.06); border: 1px solid rgba(251,191,36,0.26);
+}
+.locks-bar-lbl { font-size: var(--type-badge); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #fcd34d; margin-right: 2px; }
+.lock-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px;
+  background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.38);
+  color: #fde68a; font-size: var(--type-badge); font-family: var(--mono); font-weight: 600; cursor: pointer;
+}
+.lock-pill:hover { border-color: rgba(251,191,36,0.7); background: rgba(251,191,36,0.2); }
+.lock-dot { width: 6px; height: 6px; border-radius: 50%; background: #fbbf24; box-shadow: 0 0 6px rgba(251,191,36,0.7); }
 .post-toggle {
   margin-top: 6px; padding: 3px 7px; border: 1px solid transparent; border-radius: 6px;
   background: transparent; color: var(--blue-pill-fg); font-size: var(--type-meta); font-weight: 600;
@@ -1058,6 +1087,7 @@ const html = `<!doctype html>
         <button type="button" id="boardToBtn" class="filter-pill-btn">To anyone ▾</button>
         <label class="follow-lbl"><input type="checkbox" id="boardFollow" checked /> Follow</label>
       </div>
+      <div id="boardLocksBar" class="board-locks-bar hidden"></div>
       <div id="boardChips" class="board-chips"></div>
       <div id="boardFeed" class="board-feed"></div>
       <button type="button" id="boardJumpNew" class="board-jump-new hidden">↓ New messages</button>

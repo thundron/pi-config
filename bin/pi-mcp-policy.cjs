@@ -14,6 +14,8 @@ const {
   DEFAULT_UI_BOARD_READ_LIMIT,
   VALID_BOARD_KINDS,
   extractBoardMentions,
+  validateBoardFacts,
+  inferBoardMetadata,
   parseBoardBuffer,
   filterBoardEntries,
 } = require("./pi-board-core.cjs");
@@ -653,13 +655,20 @@ function validateBoardPostArgs(rawArgs) {
     return { ok: false, error: `message exceeds maximum of ${MAX_BOARD_MESSAGE_BYTES} UTF-8 bytes` };
   }
 
-  let kind = "message";
+  let explicitKind;
   if (rawArgs.kind !== undefined) {
     if (typeof rawArgs.kind !== "string" || !VALID_POST_KINDS.has(rawArgs.kind)) {
       return { ok: false, error: 'kind must be one of "message", "status", "blocker", or "handoff"' };
     }
-    kind = rawArgs.kind;
+    explicitKind = rawArgs.kind;
   }
+
+  const factsCheck = validateBoardFacts(rawArgs.facts);
+  if (!factsCheck.ok) return factsCheck;
+
+  const inferred = inferBoardMetadata(textCheck.value, explicitKind, factsCheck.value);
+  const kind = inferred.kind;
+  const facts = inferred.facts;
 
   const silent = parseOptionalBool(rawArgs.silent, "silent", false);
   if (!silent.ok) return silent;
@@ -672,6 +681,7 @@ function validateBoardPostArgs(rawArgs) {
       message: textCheck.value,
       kind,
       silent: silent.value || kind === "status",
+      ...(facts ? { facts } : {}),
     },
   };
 }
@@ -696,6 +706,14 @@ function validateBoardReadArgs(rawArgs) {
     mention = mentionCheck.value;
   }
 
+  let format = "json";
+  if (rawArgs.format !== undefined) {
+    if (rawArgs.format !== "json" && rawArgs.format !== "compact") {
+      return { ok: false, error: 'format must be "json" or "compact"' };
+    }
+    format = rawArgs.format;
+  }
+
   return {
     ok: true,
     spec: {
@@ -703,6 +721,7 @@ function validateBoardReadArgs(rawArgs) {
       sinceOffset: offsetCheck.value === undefined ? 0 : offsetCheck.value,
       limit: limitCheck.value === undefined ? DEFAULT_BOARD_READ_LIMIT : limitCheck.value,
       mention,
+      format,
     },
   };
 }

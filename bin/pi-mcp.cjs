@@ -30,6 +30,9 @@ const { homedir } = require("node:os");
 const { dirname, extname, isAbsolute, join, relative, resolve } = require("node:path");
 const { fileURLToPath } = require("node:url");
 const {
+  checkBoardStyleHint,
+  computeActiveLocks,
+  formatBoardEntryCompact,
   getBoardFilePath,
   readBoardRange,
 } = require("./pi-board-core.cjs");
@@ -575,22 +578,40 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "pi_board_post",
-    description: "Lock-free O(1) append of a message to a shared swarm board readable by all participants sharing board_id. Use kind='status' (or silent=true) for informational FYIs so parked watchers are not woken unnecessarily; use kind='blocker' for urgent interrupts. Owner/coordinator/user 'message' posts mentioning a dormant settled @worker automatically revive its cached --session (0 MiB idle RAM).",
+    description: "Lock-free O(1) append of a message to a shared swarm board readable by all participants sharing board_id. Write terse, space-separated telegraphic English (no greetings, no markdown headers, no snake_case word-gluing, no V-WIRE text prefixes) and put machine facts (sha, files, tests, metrics, lock) in 'facts'. Use kind='status' (or silent=true) for informational FYIs so parked watchers are not woken unnecessarily; use kind='blocker' for urgent interrupts. Owner/coordinator/user 'message' posts mentioning a dormant settled @worker automatically revive its cached --session (0 MiB idle RAM).",
     inputSchema: {
       type: "object",
       required: ["board_id", "message"],
       properties: {
         board_id: { type: "string" },
         sender: { type: "string", description: 'Sender handle (default: "coordinator").' },
-        message: { type: "string" },
-        kind: { type: "string", enum: ["message", "status", "blocker", "handoff"], description: 'Message semantics: "message" (default), "status" (informational FYI, never wakes watchers), "blocker" (urgent interrupt), "handoff".' },
+        message: { type: "string", description: "Concise, space-separated telegraphic update (keep full English for user replies; omit greetings, headers, and protocol prefixes here)." },
+        kind: { type: "string", enum: ["message", "status", "blocker", "handoff"], description: 'Message semantics: "message" (default), "status" (informational FYI, never wakes watchers), "blocker" (urgent interrupt), "handoff". Auto-inferred from [BLOCKED]/[HANDOFF]/lock tokens if omitted.' },
         silent: { type: "boolean", description: "If true, records the post on the board & UI without waking parked watchers or auto-waking dormant workers (automatically true when kind='status')." },
+        facts: {
+          type: "object",
+          description: "Optional structured machine metadata rendered compactly for agents and as visual chips/lock state in UIs.",
+          properties: {
+            sha: { type: "string", description: "Short or full commit SHA." },
+            tests: { type: "string", description: 'Concise test result (e.g. "1388/1388 pass").' },
+            files: { type: "array", items: { type: "string" }, description: 'Relevant file[:line] references (max 16, e.g. ["alu.rs:3470"]).' },
+            metrics: { type: "object", description: "Up to 16 scalar key-value metrics (string/number/boolean)." },
+            lock: {
+              type: "object",
+              required: ["resource", "action"],
+              properties: {
+                resource: { type: "string", description: 'Shared resource ID (e.g. "gpu", "remote_9600").' },
+                action: { type: "string", enum: ["claim", "release"] },
+              },
+            },
+          },
+        },
       },
     },
   },
   {
     name: "pi_board_read",
-    description: "O(Δ) byte-offset read of a shared swarm board starting from since_offset (returns next_offset). Matches @all when filtering by mention.",
+    description: "O(Δ) byte-offset read of a shared swarm board starting from since_offset (returns next_offset). Matches @all when filtering by mention. Pass format='compact' for token-efficient single-line wire output (saves ~40-60% read tokens).",
     inputSchema: {
       type: "object",
       required: ["board_id"],
@@ -599,6 +620,7 @@ const TOOL_DEFINITIONS = [
         since_offset: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1, maximum: MAX_BOARD_READ_LIMIT, description: `Max entries (default ${DEFAULT_BOARD_READ_LIMIT}).` },
         mention: { type: "string" },
+        format: { type: "string", enum: ["json", "compact"], description: 'Output format: "json" (default, full structured entries) or "compact" (dense space-separated one-line-per-entry wire text + structuredContent).' },
       },
     },
   },
@@ -825,7 +847,7 @@ function createMcpDispatcher(options = {}) {
     return next;
   }
 
-  function appendBoardEntry(boardId, { sender, message, kind = "message", silent = false }) {
+  function appendBoardEntry(boardId, { sender, message, kind = "message", silent = false, facts = undefined }) {
     const boardFile = getBoardFilePath(fleetHome, boardId);
     mkdirSync(dirname(boardFile), { recursive: true });
     const seq = nextBoardSeq(boardId, boardFile);
@@ -837,6 +859,7 @@ function createMcpDispatcher(options = {}) {
       sender,
       kind,
       ...(isSilent ? { silent: true } : {}),
+      ...(facts ? { facts } : {}),
       message,
       mentions: extractBoardMentions(message),
     };
@@ -1989,8 +2012,9 @@ function createMcpDispatcher(options = {}) {
   function handlePiBoardPost(rawArgs) {
     const checked = validateBoardPostArgs(rawArgs);
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
-    const { boardId, sender, message, kind, silent } = checked.spec;
-    const { entry } = appendBoardEntry(boardId, { sender, message, kind, silent });
+    const { boardId, sender, message, kind, silent, facts } = checked.spec;
+    const { entry } = appendBoardEntry(boardId, { sender, message, kind, silent, facts });
+    const styleHint = checkBoardStyleHint(message, facts);
 
     // Host-agnostic presence registration for non-Antigravity MCP clients (Cursor, Claude Code, VS Code, OpenCode, Pi)
     // when a per-session ID env var is available and no richer host hook already populated origin.
@@ -2046,6 +2070,7 @@ function createMcpDispatcher(options = {}) {
       data: {
         board_id: boardId,
         entry,
+        ...(styleHint ? { style_hint: styleHint } : {}),
         ...(autoWoken.length > 0 ? { auto_woken: autoWoken } : {}),
         ...(autoBlocked.length > 0 ? { auto_wake_blocked: autoBlocked } : {}),
       },
@@ -2055,20 +2080,33 @@ function createMcpDispatcher(options = {}) {
   function handlePiBoardRead(rawArgs) {
     const checked = validateBoardReadArgs(rawArgs);
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
-    const { boardId, sinceOffset, limit, mention } = checked.spec;
+    const { boardId, sinceOffset, limit, mention, format } = checked.spec;
     const boardFile = getBoardFilePath(fleetHome, boardId);
     const range = readBoardRange(boardFile, sinceOffset);
     const prevCur = coordinatorBoardCursors.get(boardId) || 0;
     if (range.nextOffset > prevCur) coordinatorBoardCursors.set(boardId, range.nextOffset);
     const filtered = filterBoardEntries(range.entries, { limit, mention });
+    const payload = {
+      board_id: boardId,
+      next_offset: range.nextOffset,
+      truncated: filtered.truncated,
+      entries: filtered.entries,
+    };
+    if (format === "compact") {
+      const header = `board=${boardId} next_offset=${range.nextOffset} count=${filtered.entries.length}${filtered.truncated ? " truncated=true" : ""}`;
+      const body = filtered.entries.length > 0
+        ? `${header}\n${filtered.entries.map(formatBoardEntryCompact).join("\n")}`
+        : header;
+      return {
+        isError: false,
+        text: body,
+        structuredContent: { ...payload, format: "compact" },
+        data: { ...payload, format: "compact", text: body },
+      };
+    }
     return {
       isError: false,
-      data: {
-        board_id: boardId,
-        next_offset: range.nextOffset,
-        truncated: filtered.truncated,
-        entries: filtered.entries,
-      },
+      data: payload,
     };
   }
 
@@ -2390,6 +2428,7 @@ function createMcpDispatcher(options = {}) {
       }
     }
     const artifacts = loadImageArtifacts(allImgs, 4);
+    const activeLocks = sinceOffset === 0 ? computeActiveLocks(range.entries) : undefined;
     return {
       isError: false,
       text: `${filtered.entries.length} board entry(ies)`,
@@ -2398,6 +2437,7 @@ function createMcpDispatcher(options = {}) {
         next_offset: range.nextOffset,
         truncated: filtered.truncated,
         entries: filtered.entries,
+        ...(activeLocks ? { active_locks: activeLocks } : {}),
         artifacts,
       },
     };

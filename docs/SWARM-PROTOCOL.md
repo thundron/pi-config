@@ -29,12 +29,28 @@ Every line is a JSON object:
   "seq": 42,
   "ts": "2026-12-28T23:16:07.000Z",
   "sender": "side-shader-100",
-  "kind": "message",
+  "kind": "handoff",
   "silent": false,
-  "message": "@coordinator Wave S6 verified.",
-  "mentions": ["coordinator"]
+  "message": "@coordinator Wave S6 verified; ready to cherry-pick.",
+  "mentions": ["coordinator"],
+  "facts": {
+    "sha": "a4ae23f12",
+    "tests": "1388/1388 pass",
+    "files": ["alu.rs:3470", "cfg.rs:118"],
+    "metrics": { "commit_gib": 13.56, "bink_us": 0.4 },
+    "lock": { "resource": "remote_9600", "action": "release" }
+  }
 }
 ```
+
+### Structured `facts`, Auto-Promotion & BPE-Friendly Board Style
+
+To get maximum signal density across **all** frontends without hurting BPE tokenization or human readability:
+
+- **Optional `facts` envelope:** Pass `{ sha, tests, files, metrics, lock: { resource, action: "claim" | "release" } }` on `pi_board_post` or `board_post`. Dashboards render these as clickable file chips, SHA/test badges, and a live Shared Resource Lock bar (`active_locks`).
+- **Auto-promotion when `kind` or `facts.lock` is omitted:** Unambiguous `<RESOURCE>_CLAIM` / `<RESOURCE>_FREE` tokens outside code spans automatically populate `facts.lock`; omitted `kind` auto-promotes `[BLOCKED]`/`[QUESTION]` → `blocker`, `[HANDOFF]` → `handoff`, and `[STATUS]`/lock-only updates → `status`.
+- **Telegraphic, space-separated English on the board (English-only to users):** Omit greetings, markdown headers, `snake_case` word-gluing (which breaks 1-token BPE merges), and cargo-cult `V-WIRE/1` text prefixes. Violations are **never** hard-rejected (avoiding retry turn waste); the tool returns a non-blocking 1-line `style_hint`.
+- **Read-side compact wire format (`format: "compact"`):** `pi_board_read(..., format: "compact")` and worker `board_read` / `<board_inbox>` emit one space-separated line per entry (`[#42 23:16:07 handoff] @side-shader-100: Wave S6 verified | sha=a4ae23f12 tests=1388/1388 pass lock=remote_9600:release`), cutting read-side board tokens by ~40–60% across every connected agent.
 
 ### Message Kinds (`kind`)
 

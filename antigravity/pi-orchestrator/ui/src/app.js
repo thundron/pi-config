@@ -60,6 +60,7 @@ const state = {
 	boardRev: 0,
 	boardOffset: 0,
 	boardEntries: [],
+	boardLocks: new Map(),
 	boardError: "",
 	boardSearch: "",
 	boardFrom: "",
@@ -99,6 +100,7 @@ const state = {
 	boardRenderedKey: "",
 	boardAuthorsKey: "",
 	boardChipsKey: "",
+	boardLocksKey: "",
 	drawerHeaderKey: "",
 	drawerBodyKey: "",
 	timelineKey: "",
@@ -1382,6 +1384,146 @@ function updatePostAuthorButton(button, authors) {
 	}
 }
 
+function inferLockFactFromEntry(entry) {
+	if (entry?.facts?.lock?.resource && entry?.facts?.lock?.action) return entry.facts.lock;
+	const clean = String(entry?.message || "").replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]+`/g, " ");
+	const re = /\b([A-Z][A-Z0-9_]{1,39})_(CLAIM|FREE|RELEASE)\b/g;
+	const byRes = new Map();
+	let m = re.exec(clean);
+	while (m !== null) {
+		const res = m[1].toLowerCase();
+		const act = m[2].toUpperCase() === "CLAIM" ? "claim" : "release";
+		if (!byRes.has(res)) byRes.set(res, new Set());
+		byRes.get(res).add(act);
+		m = re.exec(clean);
+	}
+	if (byRes.size !== 1) return null;
+	const [[resource, actions]] = byRes.entries();
+	if (actions.size !== 1) return null;
+	return { resource, action: Array.from(actions)[0] };
+}
+
+function foldBoardLocks(entries, resetFromLocks = null) {
+	if (Array.isArray(resetFromLocks)) {
+		state.boardLocks = new Map();
+		for (const lk of resetFromLocks) {
+			if (lk?.resource) state.boardLocks.set(String(lk.resource).toLowerCase(), lk);
+		}
+		return;
+	}
+	for (const e of entries) {
+		const lock = inferLockFactFromEntry(e);
+		if (!lock) continue;
+		const key = lock.resource.toLowerCase();
+		if (lock.action === "claim") {
+			state.boardLocks.set(key, {
+				resource: key,
+				holder: String(e.sender || "coordinator"),
+				ts: e.ts || "",
+				seq: e.seq,
+			});
+		} else if (lock.action === "release") {
+			state.boardLocks.delete(key);
+		}
+	}
+}
+
+function renderBoardLocksBar(authors) {
+	const bar = $("boardLocksBar");
+	if (!bar) return;
+	const locks = Array.from(state.boardLocks.values());
+	const locksKey = JSON.stringify(locks.map((l) => [l.resource, l.holder, l.ts]));
+	if (locksKey === state.boardLocksKey) return;
+	state.boardLocksKey = locksKey;
+	if (locks.length === 0) {
+		bar.classList.add("hidden");
+		bar.textContent = "";
+		return;
+	}
+	bar.classList.remove("hidden");
+	bar.textContent = "";
+	const lbl = document.createElement("span");
+	lbl.className = "locks-bar-lbl";
+	lbl.textContent = "Active locks";
+	bar.appendChild(lbl);
+	for (const lk of locks) {
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "lock-pill";
+		btn.title = `Held by @${lk.holder}${lk.ts ? ` since ${fmtClock(lk.ts)}` : ""} — click to inspect`;
+		const dot = document.createElement("span");
+		dot.className = "lock-dot";
+		dot.setAttribute("aria-hidden", "true");
+		const txt = document.createElement("span");
+		txt.textContent = `${lk.resource.toUpperCase()} · @${lk.holder}`;
+		btn.append(dot, txt);
+		btn.addEventListener("click", () => {
+			const h = String(lk.holder || "").toLowerCase();
+			const liveAuthor = authors.get(h);
+			if (liveAuthor) openDrawer(liveAuthor.agent_id, "", liveAuthor.run_id);
+			else {
+				const sess = getSessionForHandle(h, state.selectedBoardId);
+				if (sess) openSessionDrawer(sess);
+			}
+		});
+		bar.appendChild(btn);
+	}
+}
+
+function buildFactsChipsEl(facts, sender) {
+	if (!facts || typeof facts !== "object") return null;
+	const wrap = document.createElement("div");
+	wrap.className = "post-facts";
+	if (facts.sha) {
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "fact-chip fact-sha";
+		btn.title = "Copy commit SHA";
+		btn.textContent = `sha ${facts.sha}`;
+		btn.addEventListener("click", () => {
+			void navigator.clipboard?.writeText?.(facts.sha).then(() => showToast(`Copied ${facts.sha}`)).catch(() => {});
+		});
+		wrap.appendChild(btn);
+	}
+	if (facts.tests) {
+		const pill = document.createElement("span");
+		const low = String(facts.tests).toLowerCase();
+		const isFail = /\bfail|\berr/i.test(low) && !/\b0\s*fail|\b0\s*err/i.test(low);
+		const isPass = !isFail && /\bpass|\bok\b/i.test(low);
+		pill.className = `fact-chip ${isFail ? "fact-fail" : isPass ? "fact-pass" : "fact-meta"}`;
+		pill.textContent = facts.tests;
+		wrap.appendChild(pill);
+	}
+	if (facts.lock && facts.lock.resource && facts.lock.action) {
+		const pill = document.createElement("span");
+		const claimed = facts.lock.action === "claim";
+		pill.className = `fact-chip ${claimed ? "fact-lock-claim" : "fact-lock-release"}`;
+		pill.textContent = `${facts.lock.resource.toUpperCase()} ${claimed ? "claimed" : "released"}`;
+		wrap.appendChild(pill);
+	}
+	if (Array.isArray(facts.files)) {
+		const cwd = getBoardMessageCwd(sender);
+		for (const fp of facts.files.slice(0, 8)) {
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "fact-chip fact-file";
+			btn.title = `Open ${fp}`;
+			btn.textContent = fp;
+			btn.addEventListener("click", () => openFileInHost(fp.replace(/:\d+(?:-\d+)?$/, ""), cwd));
+			wrap.appendChild(btn);
+		}
+	}
+	if (facts.metrics && typeof facts.metrics === "object") {
+		for (const [k, v] of Object.entries(facts.metrics).slice(0, 8)) {
+			const pill = document.createElement("span");
+			pill.className = "fact-chip fact-metric";
+			pill.textContent = `${k}=${v}`;
+			wrap.appendChild(pill);
+		}
+	}
+	return wrap.childElementCount > 0 ? wrap : null;
+}
+
 function buildPostRowEl(e, globalIdx, authors) {
 	const row = document.createElement("article");
 	row.className = "post-row";
@@ -1426,6 +1568,8 @@ function buildPostRowEl(e, globalIdx, authors) {
 	renderRichMarkdown(content, message, { onFileClick: (fp) => openFileInHost(fp, getBoardMessageCwd(e.sender)) });
 
 	body.append(head, content);
+	const factsEl = buildFactsChipsEl(e.facts, e.sender);
+	if (factsEl) body.appendChild(factsEl);
 	if (message.length > 320 || message.split(/\r?\n/, 6).length > 5) {
 		const toggle = document.createElement("button");
 		toggle.type = "button";
@@ -1451,6 +1595,7 @@ function renderBoardLens() {
 
 	setText($("boardFromBtn"), state.boardFrom ? `From ${state.boardFrom} ▾` : "From anyone ▾");
 	setText($("boardToBtn"), state.boardTo ? `To ${state.boardTo} ▾` : "To anyone ▾");
+	renderBoardLocksBar(authors);
 
 	const counts = new Map();
 	for (const e of entries) {
@@ -2501,12 +2646,14 @@ function switchBoardScope(nextBoardId) {
 	}
 	state.boardOffset = 0;
 	state.boardEntries = [];
+	state.boardLocks = new Map();
 	state.boardRev = 0;
 	state.boardFrom = "";
 	state.boardTo = "";
 	state.boardError = "";
 	state.boardRenderedKey = "";
 	state.boardAuthorsKey = "";
+	state.boardLocksKey = "";
 	state.boardNearBottom = true;
 	state.unreadBoardCount = 0;
 	state.tickerExpanded = false;
@@ -2618,6 +2765,9 @@ function pollBoard() {
 			const hadError = Boolean(state.boardError);
 			state.boardError = "";
 			if (Number.isFinite(sc.next_offset)) state.boardOffset = Math.max(offset, sc.next_offset);
+			if (offset === 0 && Array.isArray(sc.active_locks)) {
+				foldBoardLocks([], sc.active_locks);
+			}
 			if (Array.isArray(sc.entries) && sc.entries.length) {
 				const known = new Set(state.boardEntries.map(boardEntryKey));
 				const additions = sc.entries.filter((entry) => {
@@ -2629,6 +2779,9 @@ function pollBoard() {
 				if (additions.length) {
 					recordBoardArrivals(additions);
 					state.boardEntries = state.boardEntries.concat(additions).slice(-500);
+					if (!(offset === 0 && Array.isArray(sc.active_locks))) {
+						foldBoardLocks(additions);
+					}
 					state.boardRev++;
 					const anchorIndex = state.replayLive ? state.boardEntries.length - 1
 						: state.boardEntries.findIndex((entry) => boardEntryKey(entry) === state.replayEntryId);

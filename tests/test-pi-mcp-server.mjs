@@ -1086,6 +1086,87 @@ try {
 
 		streamChild.kill("SIGTERM");
 		await new Promise((r) => streamChild.once("exit", r));
+
+		// 17. Structured facts envelope, auto-promotion, active_locks, non-blocking style_hint, and format="compact" reads
+		const lockClaim = await callProto("pi_board_post", {
+			board_id: "facts-b",
+			sender: "side-shader-100",
+			message: "GPU_CLAIM running Wave S7 oracle",
+			facts: { sha: "a4ae23f12", tests: "40/40 pass", files: ["alu.rs:3470"], metrics: { commit_gib: 13.56 } },
+		});
+		assert.equal(lockClaim.isError, false);
+		assert.equal(lockClaim.data.entry.kind, "status"); // auto-promoted from GPU_CLAIM!
+		assert.equal(lockClaim.data.entry.silent, true);
+		assert.deepEqual(lockClaim.data.entry.facts.lock, { resource: "gpu", action: "claim" });
+		assert.equal(lockClaim.data.style_hint, undefined);
+
+		// Unambiguous lock safety: mentioning both CLAIM and FREE in docs must NOT register a lock!
+		const lockDocs = await callProto("pi_board_post", {
+			board_id: "facts-b",
+			sender: "coordinator",
+			message: "Keep lock tokens GPU_CLAIM / GPU_FREE clean.",
+		});
+		assert.equal(lockDocs.data.entry.facts, undefined);
+
+		// Non-blocking style_hint for snake_case_pipe anti-pattern (must NOT reject!)
+		const snakePost = await callProto("pi_board_post", {
+			board_id: "facts-b",
+			sender: "coordinator",
+			message: "@side-shader-100 RELAY|owner_turned_off_annaclara|wait",
+		});
+		assert.equal(snakePost.isError, false);
+		assert.match(snakePost.data.style_hint, /snake_case/);
+
+		// Auto-promotion of [BLOCKED] when kind is omitted
+		const blkPost = await callProto("pi_board_post", {
+			board_id: "facts-b",
+			sender: "w1",
+			message: "[BLOCKED] @coordinator ABI signature mismatch",
+		});
+		assert.equal(blkPost.data.entry.kind, "blocker");
+
+		// pi_ui_board_tail reports active_locks on initial load (since_offset=0)
+		const uiTail = await protoDisp.handleJsonRpcMessage({
+			id: 991,
+			isNotification: false,
+			method: "tools/call",
+			params: { name: "pi_ui_board_tail", arguments: { board_id: "facts-b", since_offset: 0 } },
+		});
+		assert.equal(uiTail.result.structuredContent.active_locks.length, 1);
+		assert.equal(uiTail.result.structuredContent.active_locks[0].resource, "gpu");
+		assert.equal(uiTail.result.structuredContent.active_locks[0].holder, "side-shader-100");
+
+		// Release lock -> active_locks becomes empty
+		const lockRel = await callProto("pi_board_post", {
+			board_id: "facts-b",
+			sender: "side-shader-100",
+			kind: "handoff",
+			message: "@coordinator Wave S7 verified.",
+			facts: { lock: { resource: "gpu", action: "release" }, sha: "a4ae23f12" },
+		});
+		assert.equal(lockRel.isError, false);
+		const uiTailAfter = await protoDisp.handleJsonRpcMessage({
+			id: 992,
+			isNotification: false,
+			method: "tools/call",
+			params: { name: "pi_ui_board_tail", arguments: { board_id: "facts-b", since_offset: 0 } },
+		});
+		assert.equal(uiTailAfter.result.structuredContent.active_locks.length, 0);
+
+		// pi_board_read format="compact" returns compact wire lines in content[0].text + structuredContent
+		const compactRead = await protoDisp.handleJsonRpcMessage({
+			id: 993,
+			isNotification: false,
+			method: "tools/call",
+			params: { name: "pi_board_read", arguments: { board_id: "facts-b", format: "compact" } },
+		});
+		assert.equal(compactRead.result.isError, undefined);
+		const compactText = compactRead.result.content[0].text;
+		assert.match(compactText, /^board=facts-b next_offset=\d+ count=5/);
+		assert.match(compactText, /sha=a4ae23f12 tests=40\/40 pass files=alu\.rs:3470 lock=gpu:claim commit_gib=13\.56/);
+		assert.equal(compactRead.result.structuredContent.format, "compact");
+		assert.equal(compactRead.result.structuredContent.entries.length, 5);
+
 		await protoDisp.shutdown();
 	}
 

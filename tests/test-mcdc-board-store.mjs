@@ -89,19 +89,79 @@ assert.match(parsed.entries[1].id, /^off-/);
 assert.deepEqual(parsed.entries[1].mentions, ["all"]);
 assert.equal(parsed.nextOffset, 50 + rawBuf.lastIndexOf(0x0a) + 1);
 
-// Also cover LF-only line (no preceding \r), empty line at pos===nl, and kind/silent parsing
+// Also cover LF-only line (no preceding \r), empty line at pos===nl, and kind/silent/seq/facts parsing
 const lfBuf = Buffer.from(
-	`\n${JSON.stringify({ ts: "t", sender: "s", kind: "status", message: "ok" })}\n` +
-	`${JSON.stringify({ ts: "t2", sender: "s", kind: "", silent: true, message: "fyi" })}\n`,
+	`\n${JSON.stringify({ seq: 5, ts: "2026-12-28T17:51:43.000Z", sender: "s", kind: "status", message: "ok", facts: { sha: "a4ae23f12", tests: "10/10 pass", files: ["a.rs:10", "a.rs:10", "", 5], metrics: { ms: 1.2, ok: true, tag: "v1", bad: null, "bad key": 1 }, lock: { resource: "gpu", action: "claim" } } })}\n` +
+	`${JSON.stringify({ seq: 0, ts: "t2", sender: "s", kind: "", silent: true, message: "fyi", facts: { lock: { resource: "bad key", action: "nope" } } })}\n` +
+	`${JSON.stringify({ seq: 1.5, ts: "t3", sender: "s", message: "float seq" })}\n`,
 	"utf8",
 );
 const lfParsed = mod.parseBoardBuffer(lfBuf, 0, false);
-assert.equal(lfParsed.entries.length, 2);
+assert.equal(lfParsed.entries.length, 3);
 assert.equal(lfParsed.entries[0].offset, 1);
+assert.equal(lfParsed.entries[0].seq, 5);
 assert.equal(lfParsed.entries[0].kind, "status");
 assert.equal(lfParsed.entries[0].silent, true);
+assert.deepEqual(lfParsed.entries[0].facts, {
+	sha: "a4ae23f12",
+	tests: "10/10 pass",
+	files: ["a.rs:10"],
+	metrics: { ms: 1.2, ok: true, tag: "v1" },
+	lock: { resource: "gpu", action: "claim" },
+});
+assert.equal(lfParsed.entries[1].seq, undefined);
 assert.equal(lfParsed.entries[1].kind, undefined);
 assert.equal(lfParsed.entries[1].silent, true);
+assert.equal(lfParsed.entries[1].facts, undefined);
+assert.equal(lfParsed.entries[2].seq, undefined);
+
+// ── 5b. sanitizeBoardFacts, inferLockFromMessage, inferBoardKind, checkBoardStyleHint, formatBoardFactsInline ──
+assert.equal(mod.sanitizeBoardFacts(null), undefined);
+assert.equal(mod.sanitizeBoardFacts("not-obj"), undefined);
+assert.equal(mod.sanitizeBoardFacts([]), undefined);
+assert.equal(mod.sanitizeBoardFacts({ sha: "x", tests: "   ", files: "bad", metrics: [], lock: [] }), undefined);
+assert.equal(mod.sanitizeBoardFacts({ files: [], metrics: {}, lock: "bad" }), undefined);
+assert.equal(mod.sanitizeBoardFacts({ metrics: "bad", lock: { resource: "gpu", action: "invalid" } }), undefined);
+assert.equal(mod.sanitizeBoardFacts({ sha: "bad sha!", tests: "x".repeat(161) }), undefined);
+assert.equal(mod.sanitizeBoardFacts({ files: Array.from({ length: 20 }, (_, i) => `f${i}.rs`) }).files.length, 16);
+assert.equal(mod.sanitizeBoardFacts({ files: ["x".repeat(261)] }), undefined);
+const manyMetrics = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`k${i}`, i]));
+assert.equal(Object.keys(mod.sanitizeBoardFacts({ metrics: manyMetrics }).metrics).length, 16);
+assert.equal(mod.sanitizeBoardFacts({ metrics: { inf: Infinity, empty: "   ", long: "x".repeat(121) } }), undefined);
+assert.deepEqual(mod.sanitizeBoardFacts({ lock: { resource: "GPU", action: "RELEASE" } }), {
+	lock: { resource: "gpu", action: "release" },
+});
+assert.equal(mod.sanitizeBoardFacts({ lock: { resource: 123, action: 456 } }), undefined);
+
+assert.equal(mod.inferLockFromMessage("no lock tokens here"), undefined);
+assert.equal(mod.inferLockFromMessage("`GPU_CLAIM` inside code span ignored"), undefined);
+assert.deepEqual(mod.inferLockFromMessage("GPU_CLAIM running diag"), { resource: "gpu", action: "claim" });
+assert.deepEqual(mod.inferLockFromMessage("REMOTE_9600_FREE clean"), { resource: "remote_9600", action: "release" });
+assert.equal(mod.inferLockFromMessage("GPU_CLAIM and GPU_FREE docs"), undefined);
+assert.equal(mod.inferLockFromMessage("GPU_CLAIM and REMOTE_9600_CLAIM"), undefined);
+
+assert.equal(mod.inferBoardKind("anything", "handoff", false), "handoff");
+assert.equal(mod.inferBoardKind("[BLOCKED] need ABI", undefined, false), "blocker");
+assert.equal(mod.inferBoardKind("[HANDOFF] branch ready", undefined, false), "handoff");
+assert.equal(mod.inferBoardKind("[STATUS] half done", undefined, false), "status");
+assert.equal(mod.inferBoardKind("GPU_CLAIM running", undefined, true), "status");
+assert.equal(mod.inferBoardKind("regular update", undefined, false), "message");
+
+assert.match(mod.checkBoardStyleHint("[PROTO:V-WIRE/1] @all hi", false), /V-WIRE/);
+assert.match(mod.checkBoardStyleHint("RELAY|foo_bar_baz|done", false), /snake_case/);
+assert.match(mod.checkBoardStyleHint(`# Big Report\n${"a ".repeat(800)}`, false), /'facts'/);
+assert.match(mod.checkBoardStyleHint(`# Big Report\n${"a ".repeat(800)}`, true), /concise/);
+assert.equal(mod.checkBoardStyleHint("# Small header\nok", false), undefined);
+assert.equal(mod.checkBoardStyleHint("a ".repeat(800), false), undefined);
+assert.equal(mod.checkBoardStyleHint("@coordinator Wave S6 ready", true), undefined);
+
+assert.equal(mod.formatBoardFactsInline(undefined), "");
+assert.equal(mod.formatBoardFactsInline({}), "");
+assert.equal(mod.formatBoardFactsInline({ files: [], metrics: {} }), "");
+assert.equal(
+	mod.formatBoardFactsInline({ sha: "abc1234", tests: "5/5 pass", files: ["a.rs:1"], lock: { resource: "gpu", action: "claim" }, metrics: { ms: 2 } }),
+	"sha=abc1234 tests=5/5 pass files=a.rs:1 lock=gpu:claim ms=2",
+);
 
 // ── 6. filterBoardEntries (@all + excludeSender + excludeSilent) & formatters ─
 const sample = [
@@ -129,6 +189,32 @@ assert.deepEqual(mod.filterBoardEntries(sample, { mention: "nobody" }), {
 	truncated: false,
 });
 assert.equal(mod.formatBoardEntry(sample[0]), "[@0 t1] @Coord: @all start");
+assert.equal(
+	mod.formatBoardEntry({
+		id: "9",
+		seq: 42,
+		offset: 100,
+		ts: "2026-12-28T17:51:43.329Z",
+		sender: "w1",
+		kind: "handoff",
+		message: "[PROTO:V-WIRE/1] line1\nline2",
+		mentions: [],
+		facts: { sha: "a4ae23f" },
+	}),
+	"[#42 17:51:43 handoff] @w1: line1 / line2 | sha=a4ae23f",
+);
+assert.equal(
+	mod.formatBoardEntry({
+		id: "10",
+		offset: 120,
+		ts: "2026T12",
+		sender: "w2",
+		kind: "message",
+		message: "plain",
+		mentions: [],
+	}),
+	"[@120 2026T12] @w2: plain",
+);
 assert.equal(mod.formatBoardInbox([]), "");
 assert.match(mod.formatBoardInbox([sample[0]]), /<board_inbox>[\s\S]*@all start[\s\S]*<\/board_inbox>/);
 

@@ -70,6 +70,7 @@ function readNewBoardAlerts(boardFile, sinceOffset, filterOpts) {
     ts: ev.ts,
     sender: ev.sender,
     mentions: ev.mentions,
+    ...(ev.facts ? { facts: ev.facts } : {}),
     message: ev.message.slice(0, 600),
   }));
   return { alerts, nextOffset: range.nextOffset };

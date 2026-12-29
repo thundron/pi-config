@@ -363,19 +363,50 @@ assert.deepEqual(p.validateBoardPostArgs({ board_id: "b1", sender: "w1", message
 	ok: true,
 	spec: { boardId: "b1", sender: "w1", message: "fyi", kind: "message", silent: true },
 });
+assert.equal(p.validateBoardPostArgs({ board_id: "b1", message: "ok", facts: "bad" }).ok, false);
+assert.deepEqual(
+	p.validateBoardPostArgs({
+		board_id: "b1",
+		sender: "side-shader-100",
+		message: "GPU_CLAIM running oracle",
+		facts: { sha: "a4ae23f12", tests: "40/40 pass", files: ["alu.rs:10"], metrics: { ms: 4.2 } },
+	}),
+	{
+		ok: true,
+		spec: {
+			boardId: "b1",
+			sender: "side-shader-100",
+			message: "GPU_CLAIM running oracle",
+			kind: "status",
+			silent: true,
+			facts: {
+				sha: "a4ae23f12",
+				tests: "40/40 pass",
+				files: ["alu.rs:10"],
+				metrics: { ms: 4.2 },
+				lock: { resource: "gpu", action: "claim" },
+			},
+		},
+	},
+);
 
 assert.equal(p.validateBoardReadArgs(null).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "../x" }).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "b1", since_offset: -1 }).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "b1", limit: 0 }).ok, false);
 assert.equal(p.validateBoardReadArgs({ board_id: "b1", mention: "../x" }).ok, false);
+assert.equal(p.validateBoardReadArgs({ board_id: "b1", format: "xml" }).ok, false);
 assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1" }), {
 	ok: true,
-	spec: { boardId: "b1", sinceOffset: 0, limit: p.DEFAULT_BOARD_READ_LIMIT, mention: undefined },
+	spec: { boardId: "b1", sinceOffset: 0, limit: p.DEFAULT_BOARD_READ_LIMIT, mention: undefined, format: "json" },
 });
-assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1", since_offset: 32, limit: 10, mention: "w1" }), {
+assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1", since_offset: 32, limit: 10, mention: "w1", format: "compact" }), {
 	ok: true,
-	spec: { boardId: "b1", sinceOffset: 32, limit: 10, mention: "w1" },
+	spec: { boardId: "b1", sinceOffset: 32, limit: 10, mention: "w1", format: "compact" },
+});
+assert.deepEqual(p.validateBoardReadArgs({ board_id: "b1", format: "json" }), {
+	ok: true,
+	spec: { boardId: "b1", sinceOffset: 0, limit: p.DEFAULT_BOARD_READ_LIMIT, mention: undefined, format: "json" },
 });
 
 assert.deepEqual(
