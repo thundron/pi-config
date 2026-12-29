@@ -117,9 +117,9 @@ pub const Listener = struct {
             const srv = try ua.listen(io, .{ .kernel_backlog = 64 });
             // Restrict socket permissions to owner-only (0600) where supported.
             if (builtin.os.tag != .windows) {
-                const c_path = try allocator.dupeZ(u8, endpoint);
+                const c_path = try allocator.dupeSentinel(u8, endpoint, 0);
                 defer allocator.free(c_path);
-                _ = std.c.chmod(c_path, 0o600);
+                _ = std.posix.system.chmod(c_path, 0o600);
             }
             return .{
                 .allocator = allocator,
@@ -230,7 +230,7 @@ pub fn currentPid() u32 {
     if (builtin.os.tag == .windows) {
         return win.GetCurrentProcessId();
     } else {
-        return @intCast(std.c.getpid());
+        return @intCast(std.posix.system.getpid());
     }
 }
 
