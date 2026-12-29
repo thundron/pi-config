@@ -47,7 +47,7 @@ const {
 } = require("./pi-subagent-policy.cjs");
 
 const WATCHED_ANY_SKIP_KINDS = new Set(["brief", "result"]);
-const WATCHED_ALL_SKIP_KINDS = new Set(["brief", "result", "message"]);
+const WATCHED_ALL_SKIP_KINDS = new Set(["brief", "result", "message", "handoff"]);
 
 function readNewBoardAlerts(boardFile, sinceOffset, filterOpts) {
   const range = readBoardRange(boardFile, sinceOffset);
@@ -194,6 +194,7 @@ function runWatchParsed(parsed) {
     let debounceTimer = null;
     let coalesceTimer = null;
     let pendingAlerts = [];
+    let wasSuperseded = false;
     const reportedSettledIds = new Set();
 
     // Initial scan: if --ids omitted AND --board omitted, auto-discover all currently running workers
@@ -306,9 +307,37 @@ function runWatchParsed(parsed) {
       if (boardFile && !watchedDirs.has(boardsDir) && existsSync(boardsDir)) watchDirOnce(boardsDir);
 
       // 1. Evaluate board alerts (without returning early so simultaneous worker settlements are included!)
-      if (boardFile) {
+      // If a newer watcher for the same session+board is actively running, yield board checks to it
+      // so stale standing board-only watchers never steal the cursor or fire duplicate wakes.
+      let supersededByNewerWatcher = false;
+      if (boardFile && sessionId && opts.boardId) {
+        const curPres = readPresence(fleetHome, sessionId);
+        if (
+          curPres
+          && curPres.board_id === opts.boardId
+          && Number.isInteger(curPres.watcher_pid)
+          && curPres.watcher_pid > 0
+          && curPres.watcher_pid !== process.pid
+          && isPidAlive(curPres.watcher_pid)
+        ) {
+          supersededByNewerWatcher = true;
+        }
+      }
+
+      if (supersededByNewerWatcher) {
+        wasSuperseded = true;
+      } else if (boardFile) {
         let fileSize = 0;
         try { fileSize = existsSync(boardFile) ? statSync(boardFile).size : 0; } catch { fileSize = 0; }
+        if (wasSuperseded) {
+          wasSuperseded = false;
+          if (!opts.noCursor && cursorKey) {
+            const savedCur = readBoardCursor(fleetHome, cursorKey);
+            if (savedCur && savedCur.offset > boardOffset && savedCur.offset <= fileSize) {
+              boardOffset = savedCur.offset;
+            }
+          }
+        }
         if (boardOffset > fileSize) boardOffset = 0;
         const { alerts, nextOffset } = readNewBoardAlerts(boardFile, boardOffset, {
           selfHandle,

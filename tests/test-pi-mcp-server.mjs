@@ -1058,11 +1058,12 @@ try {
 			}
 		});
 		await new Promise((r) => setTimeout(r, 120));
-		// 1) Status FYI and routine watched-worker progress MUST be suppressed (0 events!)
+		// 1) Status FYI, routine watched-worker progress, AND watched-worker completion handoffs MUST be suppressed in --mode all (0 events!)
 		appendLine({ sender: "coordinator", kind: "status", silent: true, message: "@all FYI status", mentions: ["all"] });
 		appendLine({ sender: "w-active", kind: "message", message: "@side-shader-100 routine progress 50%", mentions: ["side-shader-100"] });
+		appendLine({ sender: "w-active", kind: "handoff", message: "@side-shader-100 owned edits ready for build", mentions: ["side-shader-100"] });
 		await new Promise((r) => setTimeout(r, 320));
-		assert.equal(streamEvents.length, 0, `expected status + routine worker progress suppressed, got ${JSON.stringify(streamEvents)}`);
+		assert.equal(streamEvents.length, 0, `expected status + routine worker progress + watched handoff suppressed, got ${JSON.stringify(streamEvents)}`);
 
 		// 2) Two non-urgent council messages 30ms apart MUST coalesce into ONE single event!
 		appendLine({ sender: "coordinator", kind: "message", message: "@side-shader-100 part 1", mentions: ["side-shader-100"] });
@@ -1086,6 +1087,47 @@ try {
 
 		streamChild.kill("SIGTERM");
 		await new Promise((r) => streamChild.once("exit", r));
+
+		// 16d) Standing board-only watcher yields cleanly while a newer wave watcher for the same session+board is live (zero duplicate wakes!)
+		const standingOff = statSync(bFile).size;
+		const standingWatcher = spawn(process.execPath, [
+			watchPath, "--board", "proto-b", "--self", "side-shader-100",
+			"--board-offset", String(standingOff), "--coalesce-ms", "50",
+			"--fleet-home", pFleet,
+		], {
+			env: { ...process.env, PI_SWARM_SESSION_ID: "yield-sess-1", PI_SWARM_CLIENT: "antigravity" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let standingExited = false;
+		standingWatcher.once("exit", () => { standingExited = true; });
+		await new Promise((r) => setTimeout(r, 150));
+
+		// Start newer wave watcher for the SAME session+board watching w-active under --mode all
+		const waveWatcher = spawn(process.execPath, [
+			watchPath, "--ids", "w-active", "--mode", "all",
+			"--board", "proto-b", "--self", "side-shader-100",
+			"--board-offset", String(standingOff), "--coalesce-ms", "50",
+			"--fleet-home", pFleet,
+		], {
+			env: { ...process.env, PI_SWARM_SESSION_ID: "yield-sess-1", PI_SWARM_CLIENT: "antigravity" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let waveExited = false;
+		waveWatcher.once("exit", () => { waveExited = true; });
+		await new Promise((r) => setTimeout(r, 150));
+
+		// Watched worker posts a completion handoff -> NEITHER the wave watcher NOR the superseded standing watcher may wake!
+		appendLine({ sender: "w-active", kind: "handoff", message: "@side-shader-100 done edits", mentions: ["side-shader-100"] });
+		await new Promise((r) => setTimeout(r, 300));
+		assert.equal(waveExited, false, "wave watcher must suppress watched worker handoff in --mode all");
+		assert.equal(standingExited, false, "standing board-only watcher must yield while newer wave watcher is live");
+
+		waveWatcher.kill("SIGTERM");
+		standingWatcher.kill("SIGTERM");
+		await Promise.all([
+			new Promise((r) => waveWatcher.once("exit", r)),
+			new Promise((r) => standingWatcher.once("exit", r)),
+		]);
 
 		// 17. Structured facts envelope, auto-promotion, active_locks, non-blocking style_hint, and format="compact" reads
 		const lockClaim = await callProto("pi_board_post", {
