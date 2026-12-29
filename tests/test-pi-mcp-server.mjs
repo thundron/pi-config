@@ -970,7 +970,7 @@ try {
 		assert.equal(zeroOut.board_messages[0].id, "h-urg");
 
 		// 6) pi_ui_snapshot exposes mcp_client (from initialize clientInfo) and registered council sessions with origin metadata!
-		const snapDisp = createMcpDispatcher({ fleetHome: hFleet });
+		const snapDisp = createMcpDispatcher({ fleetHome: hFleet, enableBus: false });
 		await snapDisp.handleJsonRpcMessage({
 			id: 1,
 			isNotification: false,
@@ -1359,7 +1359,7 @@ try {
 		await callFresh("pi_board_post", { board_id: "cur-b", sender: "w1", message: "@coordinator msg1" });
 		const rd1 = await callFresh("pi_board_read", { board_id: "cur-b" });
 		assert.equal(rd1.data.entries.length, 1);
-		const freshDisp2 = createMcpDispatcher({ fleetHome: dFleet });
+		const freshDisp2 = createMcpDispatcher({ fleetHome: dFleet, enableBus: false });
 		const waitNoStale = await freshDisp2.handleJsonRpcMessage({
 			id: 3,
 			isNotification: false,
@@ -1380,7 +1380,7 @@ try {
 		const hotFleet = join(scratch, "fleet-hot-swap");
 		mkdirSync(hotBin, { recursive: true });
 		for (const fname of [
-			"pi-mcp.cjs", "pi-mcp-policy.cjs", "pi-board-core.cjs", "pi-fleet-store.cjs",
+			"pi-mcp.cjs", "pi-mcp-policy.cjs", "pi-board-core.cjs", "pi-bus-client.cjs", "pi-fleet-store.cjs",
 			"pi-subagent-policy.cjs", "pi-subagent.cjs", "pi-router.cjs", "pi-router-policy.cjs", "pi-router-features.cjs",
 		]) {
 			copyFileSync(resolve(repoRoot, "bin", fname), join(hotBin, fname));
@@ -1407,6 +1407,7 @@ try {
 			stdout: outStream,
 			checkIntervalMs: 0,
 			swapBackoffMs: 0,
+			enableBus: false,
 		});
 		const waitLines = async (count) => {
 			for (let i = 0; i < 60 && outLines.length < count; i++) await new Promise((r) => setTimeout(r, 25));

@@ -37,7 +37,8 @@ Set-ExecutionPolicy -Scope Process Bypass
 | `~/.local/bin/pi-wrapper*.cjs`, `anthropic-prompt.ts` | `bin/pi-wrapper.cjs`, `bin/pi-wrapper-policy.cjs`, `bin/anthropic-prompt.ts` |
 | `~/.local/bin/pi-subagent*.cjs` | `bin/pi-subagent.cjs`, `bin/pi-subagent-policy.cjs` |
 | `~/.local/bin/pi-mcp*.cjs` | `bin/pi-mcp.cjs`, `bin/pi-mcp-policy.cjs` |
-| `~/.local/bin/pi-watch.cjs` | `bin/pi-watch.cjs` (zero-CPU kernel `fs.watch` reactive waiter for non-blocking background wakeups) |
+| `~/.local/bin/pi-busd` / `pi-bus-client.cjs` | `bus/` (Zig 0.17.1 local event-bus sidecar, ~1–2 MiB RAM, muxed RPC + WAL pub/sub + SSE) + `bin/pi-bus-client.cjs` |
+| `~/.local/bin/pi-watch.cjs` | `bin/pi-watch.cjs` (real-time `pi-busd` socket subscriber with zero-CPU kernel `fs.watch` fallback) |
 | `~/.local/bin/pi-router*.cjs` | `bin/pi-router.cjs`, `bin/pi-router-policy.cjs`, `bin/pi-router-features.cjs` |
 | `~/.gemini/config/plugins/pi-orchestrator/` | `antigravity/pi-orchestrator/*` (Antigravity plugin, MCP server, quota-guard hook, Pi Swarm Studio UI) |
 | `~/.pi/agent/{system-prompt.txt,model-routing.json}` | `agent/system-prompt.txt`, `agent/model-routing.json` |
@@ -46,7 +47,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 | `~/.pi/agent/extensions/*.ts` | `guardian.ts`, `subagents.ts`, `goal-mode.ts`, `compaction.ts`, `context-diet.ts`, `session-archive.ts`, `tool-pairing-guard.ts`, `background-procs.ts` |
 | `~/.pi/agent/extensions/lib/*.ts` | `clock-line.ts`, `goal-stalls.ts`, `goal-worker-usage.ts`, `multi-agent-mode.ts`, `session-archive.ts`, `subagent-router.ts`, `subagent-safety.ts` |
 | `~/.pi/agent/skills/subagents/SKILL.md` | `agent/skills/subagents/SKILL.md` |
-| `~/.pi/agent/skills/shape-contracts/{SKILL.md,review.py}` | `agent/skills/shape-contracts/SKILL.md`, `agent/skills/shape-contracts/review.py` |
+| `~/.pi/agent/skills/shape-contracts/{SKILL.md,review.mjs}` | `agent/skills/shape-contracts/SKILL.md`, `agent/skills/shape-contracts/review.mjs` |
 | `~/.pi/agent/roles/{awaiter,explorer,worker}.json` | `agent/roles/awaiter.json`, `agent/roles/explorer.json`, `agent/roles/worker.json` |
 | `~/.pi/agent/execpolicy.example.json` | `agent/execpolicy.example.json` |
 
@@ -103,7 +104,7 @@ Powered by [**CDEngine**](https://github.com/thundron/CDEngine) ([`CDE-Cortex-1`
 ### 5. Skills (`agent/skills/`)
 
 - **`subagents`** (`agent/skills/subagents/SKILL.md`) — guides parallel sub-agent dispatch, self-contained briefs, and ephemeral worktree hygiene.
-- **`shape-contracts`** (`agent/skills/shape-contracts/SKILL.md` + `review.py`) — lightweight workflow for parallelizing interacting modules with evolving interfaces against a shared provisional behavioral shape and converging on the real seam.
+- **`shape-contracts`** (`agent/skills/shape-contracts/SKILL.md` + `review.mjs`) — lightweight workflow for parallelizing interacting modules with evolving interfaces against a shared provisional behavioral shape and converging on the real seam.
 
 ## Engineering & Tests
 

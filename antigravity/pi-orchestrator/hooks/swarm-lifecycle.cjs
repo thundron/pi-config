@@ -119,6 +119,8 @@ async function main() {
 
   const store = require(storePath);
   const boardCore = require(boardPath);
+  const busPath = resolveBinFile("pi-bus-client.cjs");
+  const busClient = busPath ? require(busPath) : null;
   const fleetHome = store.getFleetHome();
   const ev = String(payload.hookEventName || "");
   const convId = typeof payload.conversationId === "string" ? payload.conversationId.trim() : "";
@@ -161,59 +163,84 @@ async function main() {
       });
     }
 
-    // Active-turn continuous board inbox (<0.2ms stat fast-path when no new bytes arrived):
-    // Mirrors Pi's board.ts turn_end steering so active sessions receive board messages
-    // automatically between tool calls and right after builds complete — zero standing watchers!
+    // Active-turn continuous board inbox: fast-path via warm Zig `pi-busd` `inbox_pull`,
+    // seamlessly falling back to <0.2ms statSync disk WAL if bus is not running.
     const bFile = boardCore.getBoardFilePath(fleetHome, pres.board_id);
-    if (existsSync(bFile)) {
+    const cursorKey = `${pres.board_id}--${handle}--${convId}`;
+    let pulledEntries = null;
+    let pullStartOff = 0;
+    let pullNextOff = 0;
+
+    if (busClient) {
+      try {
+        const br = await busClient.busRequest(
+          fleetHome,
+          { type: "inbox_pull", board_id: pres.board_id, cursor_key: cursorKey },
+          { autoStart: false, timeoutMs: 180 },
+        );
+        if (br && br.ok && br.response && Array.isArray(br.response.entries)) {
+          pulledEntries = br.response.entries;
+          pullStartOff = typeof br.response.start_offset === "number" ? br.response.start_offset : 0;
+          pullNextOff = typeof br.response.next_offset === "number" ? br.response.next_offset : 0;
+        }
+      } catch {
+        pulledEntries = null;
+      }
+    }
+
+    if (pulledEntries === null && existsSync(bFile)) {
       let size = 0;
       try { size = statSync(bFile).size; } catch { size = 0; }
-      const cursorKey = `${pres.board_id}--${handle}--${convId}`;
       const saved = store.readBoardCursor(fleetHome, cursorKey);
       if (!saved) {
         store.writeBoardCursorMonotonic(fleetHome, cursorKey, size, size);
       } else if (size > saved.offset || saved.offset > size) {
-        const startOff = saved.offset > size ? 0 : saved.offset;
-        const range = boardCore.readBoardRange(bFile, startOff);
+        pullStartOff = saved.offset > size ? 0 : saved.offset;
+        const range = boardCore.readBoardRange(bFile, pullStartOff);
+        pullNextOff = range.nextOffset;
         store.writeBoardCursorMonotonic(fleetHome, cursorKey, range.nextOffset, size);
-        const filtered = boardCore.filterBoardEntries(range.entries, {
-          mentions: [handle],
-          includeAll: true,
-          excludeSilent: true,
-          excludeSender: handle,
-          limit: 16,
-        });
-        const actionable = filtered.entries.filter((e) => e.kind !== "brief" && e.kind !== "result");
-        if (actionable.length > 0) {
-          const allPresence = store.listPresence(fleetHome, 32);
-          const originByHandle = new Map();
-          for (const p of allPresence) {
-            const hKey = String(p.handle || "").toLowerCase();
-            if (hKey && p.origin && p.origin.deep_link && !originByHandle.has(hKey)) {
-              originByHandle.set(hKey, p.origin);
-            }
+        pulledEntries = range.entries;
+      }
+    }
+
+    if (Array.isArray(pulledEntries) && pulledEntries.length > 0) {
+      const filtered = boardCore.filterBoardEntries(pulledEntries, {
+        mentions: [handle],
+        includeAll: true,
+        excludeSilent: true,
+        excludeSender: handle,
+        limit: 16,
+      });
+      const actionable = filtered.entries.filter((e) => e.kind !== "brief" && e.kind !== "result");
+      if (actionable.length > 0) {
+        const allPresence = store.listPresence(fleetHome, 32);
+        const originByHandle = new Map();
+        for (const p of allPresence) {
+          const hKey = String(p.handle || "").toLowerCase();
+          if (hKey && p.origin && p.origin.deep_link && !originByHandle.has(hKey)) {
+            originByHandle.set(hKey, p.origin);
           }
-          const linkedSenders = [...new Set(actionable.map((e) => String(e.sender || "").trim()).filter(Boolean))]
-            .map((s) => {
-              const o = originByHandle.get(s.toLowerCase());
-              return o && o.deep_link ? `[@${s}](${o.deep_link})` : `\`@${s}\``;
-            })
-            .join(", ");
-          const compactLines = actionable.map((e) => boardCore.formatBoardEntryCompact(e)).join("\n");
-          const header = userReassigned
-            ? `[pi-swarm] Re-registered as active on board "${pres.board_id}" (handle: @${handle}). ${actionable.length} unread @${handle}/@all post(s) (offset ${startOff}..${range.nextOffset}):`
-            : `<board_inbox board="${pres.board_id}" handle="@${handle}" next_offset="${range.nextOffset}">`;
-          const msg = userReassigned
-            ? `${header}\n${compactLines}`
-            : `${header}\n${compactLines}\n</board_inbox>`;
-          const userMd = userReassigned
-            ? `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — synced ${actionable.length} queued update(s) from ${linkedSenders || "board"}.`
-            : `**Pi Swarm synced (\`${pres.board_id}\`):** ${actionable.length} board update(s) from ${linkedSenders || "board"} into this turn.`;
-          process.stdout.write(`${JSON.stringify({
-            injectSteps: [{ systemMessage: { systemMessage: msg, metadata: { user_markdown: userMd } } }],
-          })}\n`);
-          return;
         }
+        const linkedSenders = [...new Set(actionable.map((e) => String(e.sender || "").trim()).filter(Boolean))]
+          .map((s) => {
+            const o = originByHandle.get(s.toLowerCase());
+            return o && o.deep_link ? `[@${s}](${o.deep_link})` : `\`@${s}\``;
+          })
+          .join(", ");
+        const compactLines = actionable.map((e) => boardCore.formatBoardEntryCompact(e)).join("\n");
+        const header = userReassigned
+          ? `[pi-swarm] Re-registered as active on board "${pres.board_id}" (handle: @${handle}). ${actionable.length} unread @${handle}/@all post(s) (offset ${pullStartOff}..${pullNextOff}):`
+          : `<board_inbox board="${pres.board_id}" handle="@${handle}" next_offset="${pullNextOff}">`;
+        const msg = userReassigned
+          ? `${header}\n${compactLines}`
+          : `${header}\n${compactLines}\n</board_inbox>`;
+        const userMd = userReassigned
+          ? `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — synced ${actionable.length} queued update(s) from ${linkedSenders || "board"}.`
+          : `**Pi Swarm synced (\`${pres.board_id}\`):** ${actionable.length} board update(s) from ${linkedSenders || "board"} into this turn.`;
+        process.stdout.write(`${JSON.stringify({
+          injectSteps: [{ systemMessage: { systemMessage: msg, metadata: { user_markdown: userMd } } }],
+        })}\n`);
+        return;
       }
     }
     process.stdout.write("{}\n");

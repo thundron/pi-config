@@ -120,6 +120,7 @@ $links = @(
     @("$BinDir\pi-mcp.cjs", "bin/pi-mcp.cjs"),
     @("$BinDir\pi-mcp-policy.cjs", "bin/pi-mcp-policy.cjs"),
     @("$BinDir\pi-board-core.cjs", "bin/pi-board-core.cjs"),
+    @("$BinDir\pi-bus-client.cjs", "bin/pi-bus-client.cjs"),
     @("$BinDir\pi-fleet-store.cjs", "bin/pi-fleet-store.cjs"),
     @("$BinDir\pi-watch.cjs", "bin/pi-watch.cjs"),
     @("$BinDir\pi-watch.cmd", "bin/pi-watch.cmd"),
@@ -154,7 +155,7 @@ $links = @(
     @("$PiHome\extensions\lib\session-archive.ts", "agent/extensions/lib/session-archive.ts"),
     @("$PiHome\skills\subagents\SKILL.md", "agent/skills/subagents/SKILL.md"),
     @("$PiHome\skills\shape-contracts\SKILL.md", "agent/skills/shape-contracts/SKILL.md"),
-    @("$PiHome\skills\shape-contracts\review.py", "agent/skills/shape-contracts/review.py"),
+    @("$PiHome\skills\shape-contracts\review.mjs", "agent/skills/shape-contracts/review.mjs"),
     @("$PiHome\roles\awaiter.json", "agent/roles/awaiter.json"),
     @("$PiHome\roles\explorer.json", "agent/roles/explorer.json"),
     @("$PiHome\roles\worker.json", "agent/roles/worker.json"),
@@ -196,7 +197,8 @@ $retired = @(
     "extensions\lib\portfolio-revision.ts",
     "extensions\lib\portfolio-progress.ts",
     "extensions\lib\portfolio-diff.ts",
-    "skills\claude-code\SKILL.md"
+    "skills\claude-code\SKILL.md",
+    "skills\shape-contracts\review.py"
 )
 foreach ($rel in $retired) {
     $live = Join-Path $PiHome $rel
@@ -229,6 +231,49 @@ if (Test-Path -LiteralPath $AgyConfigDir) {
 
 Write-Host "`n[copies - pi rewrites these]"
 Install-SettingsCopy "$PiHome\settings.json" "agent/settings.json"
+
+# Build & hot-upgrade Zig `pi-busd` native event-bus sidecar (~1-2 MiB RAM, 0% idle CPU)
+$busDir = Join-Path $RepoRoot "bus"
+$zigCmd = Get-Command zig -ErrorAction SilentlyContinue
+if ((Test-Path -LiteralPath (Join-Path $busDir "build.zig")) -and $zigCmd) {
+    Write-Host "`n[pi-busd (zig)]"
+    try {
+        Push-Location $busDir
+        & $zigCmd.Source build -Doptimize=ReleaseSmall
+        $zigExit = $LASTEXITCODE
+        Pop-Location
+        $builtBin = Join-Path $busDir "zig-out\bin\pi-busd.exe"
+        $liveBin = Join-Path $BinDir "pi-busd.exe"
+        if ($zigExit -eq 0 -and (Test-Path -LiteralPath $builtBin)) {
+            $needInstall = -not (Test-Path -LiteralPath $liveBin)
+            if (-not $needInstall) {
+                $hBuilt = (Get-FileHash -Algorithm SHA256 -LiteralPath $builtBin).Hash
+                $hLive = (Get-FileHash -Algorithm SHA256 -LiteralPath $liveBin).Hash
+                $needInstall = ($hBuilt -ne $hLive)
+            }
+            if ($needInstall) {
+                if (Test-Path -LiteralPath $liveBin) {
+                    try { & $liveBin shutdown | Out-Null } catch { }
+                    Start-Sleep -Milliseconds 250
+                }
+                New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+                Copy-Item -LiteralPath $builtBin -Destination $liveBin -Force
+                Write-Host "  installed: $liveBin (ReleaseSmall)"
+            } else {
+                Write-Host "  ok:        $liveBin (up to date)"
+            }
+            # Ensure pi-busd is warm (atomic single-winner: instant no-op if already running)
+            Start-Process -FilePath $liveBin -ArgumentList @("serve") -WindowStyle Hidden
+        } else {
+            Write-Warning "zig build failed (exit $zigExit); pi-config will run with disk-WAL fallback."
+        }
+    } catch {
+        try { Pop-Location } catch { }
+        Write-Warning "Could not build/install pi-busd: $($_.Exception.Message)"
+    }
+} elseif (Test-Path -LiteralPath (Join-Path $busDir "build.zig")) {
+    Write-Host "`n[pi-busd (zig)] zig not found on PATH; skipping native daemon build (disk-WAL fallback active)."
+}
 
 # Warn clearly only if a live server.cjs predates an updated server.cjs bootstrapper itself
 # (backend bin\pi-mcp.cjs updates hot-swap automatically in-process!).

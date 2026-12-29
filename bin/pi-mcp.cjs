@@ -37,6 +37,11 @@ const {
   readBoardRange,
 } = require("./pi-board-core.cjs");
 const {
+  busRequest,
+  connectOrStart: connectOrStartBus,
+  readBusMeta,
+} = require("./pi-bus-client.cjs");
+const {
   compressStaleFleetFiles,
   ensureSessionDecompressed,
   ensureSwarmRecord: ensureSwarmRecordOnDisk,
@@ -773,7 +778,12 @@ function createMcpDispatcher(options = {}) {
   const agentDir = options.agentDir || getAgentDir();
   const uiAppHtmlPath = options.uiAppHtmlPath || undefined;
   const spawnChildFn = options.spawnChildFn || defaultSpawnSubagentProcess;
+  const useBus = options.enableBus === true || (options.enableBus !== false && spawnChildFn === defaultSpawnSubagentProcess);
   const sendClientRequest = typeof options.sendClientRequest === "function" ? options.sendClientRequest : null;
+  if (useBus) {
+    // Non-blocking warm-up so Zig `pi-busd` is already listening before first UI/board call.
+    void connectOrStartBus(fleetHome, { autoStart: true }).then((s) => { if (s) s.destroy(); }).catch(() => {});
+  }
   const watchedServerFiles = [
     __filename,
     join(__dirname, "pi-mcp-policy.cjs"),
@@ -931,6 +941,46 @@ function createMcpDispatcher(options = {}) {
     let endOffset = 0;
     try { endOffset = statSync(boardFile).size; } catch { /* ignore */ }
     return { entry, boardFile, endOffset };
+  }
+
+  async function publishBoardEntryAsync(boardId, { sender, message, kind = "message", silent = false, facts = undefined }) {
+    if (useBus) {
+      const isSilent = Boolean(silent || kind === "status");
+      const entry = {
+        id: `msg-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
+        ts: new Date().toISOString(),
+        sender,
+        kind,
+        ...(isSilent ? { silent: true } : {}),
+        ...(facts ? { facts } : {}),
+        message,
+        mentions: extractBoardMentions(message),
+      };
+      const res = await busRequest(fleetHome, { type: "publish", board_id: boardId, entry }, { timeoutMs: 800 });
+      if (res.ok && res.response) {
+        entry.seq = res.response.seq;
+        boardSeqCounters.set(boardId, entry.seq);
+        return {
+          entry,
+          boardFile: getBoardFilePath(fleetHome, boardId),
+          endOffset: res.response.offset || 0,
+          viaBus: true,
+        };
+      }
+    }
+    return appendBoardEntry(boardId, { sender, message, kind, silent, facts });
+  }
+
+  async function sendWorkerBusRpc(agentId, cmd, payload = undefined, timeoutMs = RPC_ACK_TIMEOUT_MS) {
+    if (!useBus) return { ok: false, unavailable: true };
+    const res = await busRequest(
+      fleetHome,
+      { type: "rpc_req", target: agentId, cmd, ...(payload !== undefined ? { payload } : {}) },
+      { timeoutMs },
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    const inner = res.response && res.response.response ? res.response.response : res.response;
+    return { ok: true, response: inner };
   }
 
   function hasWorkerPostedSince(boardFile, agentId, ownerHandle, startOffset) {
@@ -1646,8 +1696,26 @@ function createMcpDispatcher(options = {}) {
       };
     }
 
-    // Live detached worker on disk (survives server.cjs hot-swap / restart): deliver over per-worker IPC socket!
+    // Try Zig `pi-busd` single muxed RPC router first (works even after hot-swap/restart!),
+    // then fall back to per-worker local IPC socket.
     const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === agentId.toLowerCase());
+    if (useBus) {
+      const isStreaming = liveDisk ? liveDisk.status === "running" : true;
+      const cmd = buildRpcSendCommand(behavior, message, `send-${Date.now().toString(36)}`, isStreaming);
+      const busRpc = await sendWorkerBusRpc(agentId, cmd.type, cmd, RPC_ACK_TIMEOUT_MS);
+      if (busRpc.ok && busRpc.response && busRpc.response.success !== false) {
+        return {
+          isError: false,
+          data: {
+            agent_id: agentId,
+            status: liveDisk ? liveDisk.status : "running",
+            command: cmd.type,
+            bus_mux: true,
+            disposition: busRpc.response.data && busRpc.response.data.disposition ? busRpc.response.data.disposition : undefined,
+          },
+        };
+      }
+    }
     if (liveDisk && liveDisk.ipc_endpoint) {
       const isStreaming = liveDisk.status === "running";
       const cmd = buildRpcSendCommand(behavior, message, `send-${Date.now().toString(36)}`, isStreaming);
@@ -1735,6 +1803,10 @@ function createMcpDispatcher(options = {}) {
       }
       rec.rpc.closeGracefully();
       return { isError: false, data: { agent_id: rec.id, status: "closing" } };
+    }
+    const busClose = await sendWorkerBusRpc(idCheck.value, "close", undefined, 2_000);
+    if (busClose.ok) {
+      return { isError: false, data: { agent_id: idCheck.value, status: "closing", bus_mux: true } };
     }
     const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === idCheck.value.toLowerCase());
     if (liveDisk && liveDisk.ipc_endpoint) {
@@ -1922,8 +1994,33 @@ function createMcpDispatcher(options = {}) {
         },
       };
     }
-    // Check live detached workers on disk (with optional fast IPC probe for fresh live counters)
+    // Try Zig `pi-busd` live status first, then fall back to per-worker IPC probe + disk.
+    const busProbe = await sendWorkerBusRpc(idCheck.value, "status", undefined, 600);
     const liveDisk = getLiveDetachedDiskWorkers().find((w) => w.agent_id.toLowerCase() === idCheck.value.toLowerCase());
+    if (busProbe.ok && busProbe.response && busProbe.response.success && busProbe.response.data) {
+      const bm = busProbe.response.data;
+      return {
+        isError: false,
+        data: {
+          agent_id: bm.id || idCheck.value,
+          run_id: bm.run_id || (liveDisk && liveDisk.run_id),
+          bus_mux: true,
+          status: bm.status || "running",
+          role: liveDisk && liveDisk.role,
+          owner: liveDisk && liveDisk.owner,
+          model: liveDisk && liveDisk.model,
+          cwd: liveDisk && liveDisk.cwd,
+          repo_cwd: liveDisk && liveDisk.repo_cwd,
+          board_id: liveDisk && liveDisk.board_id,
+          turns: bm.turns ?? (liveDisk && liveDisk.turns) ?? 0,
+          tool_calls: bm.tool_calls ?? (liveDisk && liveDisk.tool_calls) ?? 0,
+          cost_usd: bm.cost_usd ?? (liveDisk && liveDisk.cost_usd) ?? 0,
+          elapsed_ms: bm.wall_ms ?? (liveDisk ? Math.max(0, Date.now() - liveDisk.started_at_ms) : 0),
+          last_tool: liveDisk && liveDisk.last_tool,
+          events_path: liveDisk && liveDisk.events_path,
+        },
+      };
+    }
     if (liveDisk) {
       let liveMeta = null;
       if (liveDisk.ipc_endpoint) {
@@ -2093,6 +2190,8 @@ function createMcpDispatcher(options = {}) {
   async function handlePiAbort(rawArgs) {
     const rawId = rawArgs && rawArgs.agent_id;
     const abortDetached = async (w) => {
+      const bRes = await sendWorkerBusRpc(w.agent_id, "abort", undefined, 1_500);
+      if (bRes.ok) return;
       if (w.ipc_endpoint) {
         const res = await sendWorkerIpcCommand(w.ipc_endpoint, { type: "abort" }, 2_000);
         if (res.ok) return;
@@ -2216,11 +2315,11 @@ function createMcpDispatcher(options = {}) {
     return { ok: true, agentId: cand.agentId, mode: "resume" };
   }
 
-  function handlePiBoardPost(rawArgs) {
+  async function handlePiBoardPost(rawArgs) {
     const checked = validateBoardPostArgs(rawArgs);
     if (!checked.ok) return { isError: true, data: { error: checked.error } };
     const { boardId, sender, message, kind, silent, facts } = checked.spec;
-    const { entry } = appendBoardEntry(boardId, { sender, message, kind, silent, facts });
+    const { entry } = await publishBoardEntryAsync(boardId, { sender, message, kind, silent, facts });
     const styleHint = checkBoardStyleHint(message, facts);
 
     // Host-agnostic presence registration for non-Antigravity MCP clients (Cursor, Claude Code, VS Code, OpenCode, Pi)
@@ -2359,9 +2458,52 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
-  function buildUiSnapshot(includeDiskRuns = true) {
+  function buildUiSnapshot(includeDiskRuns = true, busSnap = null) {
     const liveAgents = Array.from(agents.values()).map((r) => summarizeAgent(r, false));
+    const liveById = new Map(liveAgents.map((a) => [String(a.agent_id || "").toLowerCase(), a]));
+    if (busSnap && Array.isArray(busSnap.workers)) {
+      for (const bw of busSnap.workers) {
+        if (!bw || !bw.id) continue;
+        const key = String(bw.id).toLowerCase();
+        const existing = liveById.get(key);
+        if (existing) {
+          if (typeof bw.turns === "number" && bw.turns > (existing.turns || 0)) existing.turns = bw.turns;
+          if (typeof bw.tool_calls === "number" && bw.tool_calls > (existing.tool_calls || 0)) existing.tool_calls = bw.tool_calls;
+          if (typeof bw.cost_usd === "number" && bw.cost_usd > (existing.cost_usd || 0)) existing.cost_usd = bw.cost_usd;
+          if (bw.last_tool) existing.last_tool = bw.last_tool;
+          existing.bus_connected = true;
+        } else {
+          const item = {
+            agent_id: bw.id,
+            run_id: bw.run_id || "",
+            mode: "rpc",
+            status: bw.status || "running",
+            role: bw.role || "worker",
+            owner: bw.owner || "coordinator",
+            model: bw.model || "",
+            task_title: bw.id,
+            thread: bw.thread || bw.role || "General",
+            cwd: bw.cwd || "",
+            repo_cwd: bw.cwd || "",
+            board_id: bw.board_id || "",
+            allow_write: Array.isArray(bw.allow_write) && bw.allow_write.length > 0 ? bw.allow_write : undefined,
+            started_at: new Date(bw.started_ms || Date.now()).toISOString(),
+            updated_at: new Date(bw.updated_ms || Date.now()).toISOString(),
+            elapsed_ms: Math.max(0, Date.now() - (bw.started_ms || Date.now())),
+            turns: bw.turns || 0,
+            tool_calls: bw.tool_calls || 0,
+            cost_usd: bw.cost_usd || 0,
+            last_tool: bw.last_tool || undefined,
+            detached_ipc: true,
+            bus_connected: true,
+          };
+          liveAgents.push(item);
+          liveById.set(key, item);
+        }
+      }
+    }
     for (const w of getLiveDetachedDiskWorkers()) {
+      if (liveById.has(String(w.agent_id || "").toLowerCase())) continue;
       liveAgents.push({
         agent_id: w.agent_id,
         run_id: w.run_id,
@@ -2488,10 +2630,21 @@ function createMcpDispatcher(options = {}) {
     }
     const sessions = listPresence(fleetHome, 32);
     const serverStale = isServerStale();
+    const busMeta = useBus ? readBusMeta(fleetHome) : null;
+    const busInfo = busMeta && busMeta.sse_origin && busMeta.auth_token
+      ? {
+          connected: Boolean(busSnap),
+          version: busMeta.version,
+          pid: busMeta.pid,
+          sse_origin: busMeta.sse_origin,
+          sse_url: `${busMeta.sse_origin}/events?token=${encodeURIComponent(busMeta.auth_token)}`,
+        }
+      : (busSnap ? { connected: true } : undefined);
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
       ...(serverStale ? { server_stale: true } : {}),
+      ...(busInfo ? { bus: busInfo } : {}),
       ...(mcpClientName ? { mcp_client: mcpClientName } : {}),
       active_board_id: activeBoardId,
       host_workspaces: hostWorkspaces,
@@ -2523,7 +2676,17 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
-  function handlePiOpenUi(rawArgs) {
+  async function fetchBusSnapshotFast() {
+    if (!useBus) return null;
+    try {
+      const r = await busRequest(fleetHome, { type: "snapshot" }, { autoStart: true, timeoutMs: 350 });
+      return r.ok && r.response ? r.response : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handlePiOpenUi(rawArgs) {
     let planChanged = false;
     if (rawArgs && typeof rawArgs.title === "string" && rawArgs.title.trim()) {
       swarmMeta.title = rawArgs.title.trim();
@@ -2539,7 +2702,8 @@ function createMcpDispatcher(options = {}) {
         || "default";
       upsertSwarmPlan(targetBoardId, { title: swarmMeta.title, goal: swarmMeta.goal });
     }
-    const snap = buildUiSnapshot(true);
+    const busSnap = await fetchBusSnapshotFast();
+    const snap = buildUiSnapshot(true, busSnap);
     const focusBoard = rawArgs && typeof rawArgs.board_id === "string" ? rawArgs.board_id.trim() : undefined;
     const focusCwd = rawArgs && typeof rawArgs.cwd === "string" ? rawArgs.cwd.trim() : undefined;
     const focusAgent = rawArgs && typeof rawArgs.agent_id === "string" ? rawArgs.agent_id.trim() : undefined;
@@ -2558,9 +2722,10 @@ function createMcpDispatcher(options = {}) {
     };
   }
 
-  function handlePiUiSnapshot(rawArgs) {
+  async function handlePiUiSnapshot(rawArgs) {
     const includeDisk = !(rawArgs && rawArgs.include_disk_runs === false);
-    const snap = buildUiSnapshot(includeDisk);
+    const busSnap = await fetchBusSnapshotFast();
+    const snap = buildUiSnapshot(includeDisk, busSnap);
     return {
       isError: false,
       text: `${snap.live_agents.length} live agent(s), ${snap.boards.length} board(s)`,
@@ -2699,7 +2864,7 @@ function createMcpDispatcher(options = {}) {
       };
     }
     let res;
-    if (action === "board_post") res = handlePiBoardPost(params);
+    if (action === "board_post") res = await handlePiBoardPost(params);
     else if (action === "send_input") res = await handlePiSendInput(params);
     else if (action === "resume") res = handlePiResume(params);
     else if (action === "abort") res = await handlePiAbort({ agent_id: params.agent_id });
@@ -2800,6 +2965,10 @@ function createMcpDispatcher(options = {}) {
         };
       }
       const html = readFileSync(htmlPath, "utf8");
+      const busMeta = useBus ? readBusMeta(fleetHome) : null;
+      const uiMeta = busMeta && typeof busMeta.sse_origin === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(busMeta.sse_origin)
+        ? { prefersBorder: false, csp: { connectDomains: [busMeta.sse_origin] } }
+        : { prefersBorder: false };
       return {
         jsonrpc: "2.0",
         id,
@@ -2809,7 +2978,7 @@ function createMcpDispatcher(options = {}) {
               uri: UI_RESOURCE_URI,
               mimeType: UI_RESOURCE_MIME,
               text: html,
-              _meta: { ui: { prefersBorder: false } },
+              _meta: { ui: uiMeta },
             },
           ],
         },

@@ -27,6 +27,8 @@ const zlib = require("node:zlib");
 const { homedir, tmpdir } = require("node:os");
 const { dirname, join, resolve } = require("node:path");
 const { pathToFileURL } = require("node:url");
+let createBusConnection = null;
+try { ({ createBusConnection } = require("./pi-bus-client.cjs")); } catch { createBusConnection = null; }
 const {
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MODEL_ROUTING,
@@ -624,11 +626,23 @@ async function runSingleChildInvocation({
             if (sock && !sock.destroyed && sock.writable) sock.write(`${JSON.stringify(ev)}\n`);
           } catch { /* ignore */ }
         }
+        if (typeof ev.id === "string" && busPendingAck.has(ev.id)) {
+          const busReqId = busPendingAck.get(ev.id);
+          busPendingAck.delete(ev.id);
+          busConn?.send({
+            type: "rpc_res",
+            req_id: busReqId,
+            ok: ev.success !== false,
+            response: ev,
+            ...(ev.error ? { error: ev.error } : {}),
+          });
+        }
         if (onProgress) onProgress({ type: "rpc_response", id: agentId, response: ev });
         return;
       }
       if (ev.type === "agent_settled") {
         rpcIdle = true;
+        emitBusWorkerUpdate(isPersistent ? "idle" : "done");
         if (isPersistent) {
           if (onProgress) {
             onProgress({
@@ -716,6 +730,7 @@ async function runSingleChildInvocation({
           stop_reason: typeof ev.message.stopReason === "string" ? ev.message.stopReason : undefined,
         });
       }
+      emitBusWorkerUpdate("running");
       if (hasLiveLimits && !runawayTrigger) {
         const willContinue = ev.message.stopReason === "toolUse";
         checkLiveRunaway({
@@ -726,6 +741,8 @@ async function runSingleChildInvocation({
       }
     } else if (ev.type === "tool_execution_start") {
       liveToolCalls += 1;
+      lastBusTool = typeof ev.toolName === "string" ? ev.toolName : "tool";
+      emitBusWorkerUpdate("running");
       if (onProgress) {
         onProgress({
           type: "tool_start",
@@ -787,10 +804,125 @@ async function runSingleChildInvocation({
   const signals = process.platform === "win32" ? ["SIGINT", "SIGBREAK", "SIGTERM"] : ["SIGINT", "SIGTERM"];
   for (const sig of signals) process.on(sig, onParentSignal);
 
-  // Per-worker local IPC server (Windows Named Pipe / Unix domain socket) so ANY
-  // restarted server.cjs, Pi CLI, or external IDE frontend can steer/prompt/status/close/abort
-  // this detached worker seamlessly even after its original spawner restarts.
+  // Per-worker local IPC server (Windows Named Pipe / Unix domain socket) +
+  // outbound duplex connection to the Zig `pi-busd` event-bus sidecar (kernel-EOF
+  // liveness + single muxed RPC router + <1ms live telemetry).
   const ipcPendingAck = new Map();
+  const busPendingAck = new Map();
+  let lastBusTool = "";
+  let busConn = null;
+  const emitBusWorkerUpdate = (statusOverride) => {
+    if (!busConn || !busConn.isConnected()) return;
+    busConn.send({
+      type: "worker_update",
+      id: agentId,
+      status: statusOverride || (rpcIdle ? "idle" : "running"),
+      turns: liveTurns,
+      tool_calls: liveToolCalls,
+      cost_usd: Number(liveCostUsd.toFixed(6)),
+      last_tool: lastBusTool,
+      streaming: !rpcIdle,
+    });
+  };
+  if (isRpc && createBusConnection) {
+    try {
+      busConn = createBusConnection({
+        fleetHome: fleetHome || getFleetHome(),
+        autoStart: true,
+        reconnect: true,
+        onConnect: (c) => {
+          c.send({
+            type: "hello",
+            role: "worker",
+            id: agentId,
+            run_id: runId,
+            board_id: (process.env.PI_BOARD_ID || "").trim(),
+            owner: (process.env.PI_BOARD_OWNER || "coordinator").trim(),
+            thread: (process.env.PI_THREAD || "").trim(),
+            worker_role: role || "worker",
+            cwd: effectiveCwd,
+            model: resolvedModel.provider ? `${resolvedModel.provider}/${resolvedModel.model}` : (resolvedModel.model || ""),
+            pid: process.pid,
+            allow_write: Array.isArray(allowWrite) ? allowWrite : [],
+          });
+          emitBusWorkerUpdate();
+        },
+        onMessage: (msg) => {
+          if (!msg || msg.type !== "rpc_fwd" || typeof msg.req_id !== "string") return;
+          const busReqId = msg.req_id;
+          const cmdName = String(msg.cmd || "");
+          const payload = msg.payload && typeof msg.payload === "object" ? msg.payload : {};
+          if (cmdName === "status") {
+            busConn.send({
+              type: "rpc_res",
+              req_id: busReqId,
+              ok: true,
+              response: {
+                id: busReqId,
+                type: "response",
+                success: true,
+                data: {
+                  id: agentId,
+                  run_id: runId,
+                  status: rpcIdle ? "idle" : "running",
+                  persistent: isPersistent || undefined,
+                  turns: liveTurns,
+                  tool_calls: liveToolCalls,
+                  cost_usd: Number(liveCostUsd.toFixed(6)),
+                  stream_chars: liveStreamChars,
+                  wall_ms: Date.now() - startedAt,
+                  ipc_endpoint: ipcEndpoint,
+                  bus_mux: true,
+                },
+              },
+            });
+          } else if (cmdName === "close") {
+            closeRpcGracefully();
+            busConn.send({
+              type: "rpc_res",
+              req_id: busReqId,
+              ok: true,
+              response: { id: busReqId, type: "response", success: true, data: { command: "close", status: "closing" } },
+            });
+          } else if (cmdName === "abort") {
+            onParentSignal();
+            busConn.send({
+              type: "rpc_res",
+              req_id: busReqId,
+              ok: true,
+              response: { id: busReqId, type: "response", success: true, data: { command: "abort", status: "aborted" } },
+            });
+          } else if (cmdName === "steer" || cmdName === "follow_up" || cmdName === "prompt") {
+            if (cmdName === "prompt") {
+              rpcIdle = false;
+              lastActivityAt = Date.now();
+            }
+            const innerId = `bus-${Date.now().toString(36)}-${busReqId.slice(-6)}`;
+            busPendingAck.set(innerId, busReqId);
+            if (!writeRpcLine({ ...payload, type: cmdName, id: innerId })) {
+              busPendingAck.delete(innerId);
+              busConn.send({
+                type: "rpc_res",
+                req_id: busReqId,
+                ok: false,
+                error: "Worker RPC stdin is closed",
+              });
+            }
+          } else {
+            busConn.send({
+              type: "rpc_res",
+              req_id: busReqId,
+              ok: false,
+              error: `Unknown RPC command "${cmdName}"`,
+            });
+          }
+        },
+      });
+      void busConn.connect();
+    } catch {
+      busConn = null;
+    }
+  }
   let ipcServer = null;
   if (isRpc && ipcEndpoint) {
     if (process.platform !== "win32") {
@@ -991,6 +1123,15 @@ async function runSingleChildInvocation({
     } catch { /* ignore */ }
   }
   ipcPendingAck.clear();
+  for (const [, busReqId] of busPendingAck.entries()) {
+    busConn?.send({ type: "rpc_res", req_id: busReqId, ok: false, error: "Worker exited" });
+  }
+  busPendingAck.clear();
+  if (busConn) {
+    emitBusWorkerUpdate(aborted ? "aborted" : (exitCode === 0 ? "done" : "error"));
+    try { busConn.close(); } catch { /* ignore */ }
+    busConn = null;
+  }
   if (ipcServer) {
     try { ipcServer.close(); } catch { /* ignore */ }
     if (process.platform !== "win32" && ipcEndpoint) {

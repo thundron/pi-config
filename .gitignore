@@ -5,3 +5,5 @@ __pycache__/
 *.pyc
 .supercov/
 node_modules/
+bus/.zig-cache/
+bus/zig-out/

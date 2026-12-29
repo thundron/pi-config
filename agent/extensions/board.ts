@@ -12,6 +12,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import {
 	appendFileSync,
 	closeSync,
@@ -21,7 +22,8 @@ import {
 	readSync,
 	statSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -162,6 +164,34 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		(process.env.PI_BOARD_AGENT_ID ?? process.env.PI_GUARDIAN_AGENT_ID ?? "worker").trim() || "worker";
 	const boardOwner =
 		(process.env.PI_BOARD_OWNER ?? "coordinator").trim().replace(/^@+/, "") || "coordinator";
+	const boardId =
+		(process.env.PI_BOARD_ID ?? basename(boardFile).replace(/\.jsonl$/i, "")).trim() || "default";
+	const fleetHome =
+		(process.env.PI_FLEET_HOME ?? dirname(dirname(boardFile))).trim();
+
+	// Optional Zig `pi-busd` live client (publish + instant mid-turn peer @mention push).
+	// Falls back 100% cleanly to disk WAL + turn_end stat if bus client or daemon is absent.
+	type BusClientMod = {
+		busRequest: (fh: string, payload: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<{ ok: boolean; response?: Record<string, unknown> }>;
+		createBusConnection: (opts: Record<string, unknown>) => { connect: () => Promise<boolean>; send: (m: Record<string, unknown>) => boolean; close: () => void };
+	};
+	let busClient: BusClientMod | null = null;
+	try {
+		const req = createRequire(import.meta.url);
+		const candidates = [
+			process.env.PI_BIN_DIR ? join(process.env.PI_BIN_DIR, "pi-bus-client.cjs") : "",
+			join(homedir(), ".local", "bin", "pi-bus-client.cjs"),
+			resolve(dirname(import.meta.filename ?? "."), "..", "..", "bin", "pi-bus-client.cjs"),
+		].filter(Boolean);
+		for (const c of candidates) {
+			if (existsSync(c)) {
+				busClient = req(c) as BusClientMod;
+				break;
+			}
+		}
+	} catch {
+		busClient = null;
+	}
 
 	// Byte-offset cursor for automatic mid-run inbox steering.
 	// Start at current EOF (unless PI_BOARD_START_OFFSET overrides) so new workers
@@ -177,6 +207,53 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			return 0;
 		}
 	})();
+
+	let busSub: { connect: () => Promise<boolean>; send: (m: Record<string, unknown>) => boolean; close: () => void } | null = null;
+	const seenPushedIds = new Set<string>();
+	if (busClient && boardId) {
+		try {
+			busSub = busClient.createBusConnection({
+				fleetHome,
+				autoStart: false,
+				reconnect: true,
+				onConnect: (c: { send: (m: Record<string, unknown>) => boolean }) => {
+					c.send({
+						type: "subscribe",
+						board_id: boardId,
+						self: agentId,
+						mentions: [agentId],
+						include_all: true,
+						include_status: true,
+						mode: "any",
+					});
+				},
+				onMessage: (msg: Record<string, unknown>) => {
+					if (!msg || msg.type !== "event" || !msg.entry || typeof msg.entry !== "object") return;
+					const evOffset = typeof msg.offset === "number" ? msg.offset : 0;
+					if (evOffset > inboxOffset) inboxOffset = evOffset;
+					const rawEntry = msg.entry as BoardEntry;
+					const eid = typeof rawEntry.id === "string" ? rawEntry.id : "";
+					if (eid && seenPushedIds.has(eid)) return;
+					const filtered = filterBoardEntries([rawEntry], {
+						mention: agentId,
+						excludeSender: agentId,
+						excludeSilent: true,
+						allowDirectSilent: true,
+						limit: 1,
+					});
+					if (filtered.entries.length === 0) return;
+					if (eid) {
+						seenPushedIds.add(eid);
+						if (seenPushedIds.size > 256) seenPushedIds.clear();
+					}
+					pi.sendUserMessage(formatBoardInbox(filtered.entries), { deliverAs: "steer" });
+				},
+			});
+			void busSub.connect();
+		} catch {
+			busSub = null;
+		}
+	}
 
 	pi.on("before_agent_start", async (event) => {
 		const note = [
@@ -254,8 +331,30 @@ export default function boardExtension(pi: ExtensionAPI): void {
 				message: checked.value,
 				mentions: extractMentions(checked.value),
 			};
-			// Lock-free atomic append (O(1) — zero pre-read race).
-			appendFileSync(boardFile, `${JSON.stringify(record)}\n`, "utf8");
+			// Prefer Zig `pi-busd` publish (assigns monotonic seq, appends WAL durably,
+			// and fans out <1ms to peer workers, pi-watch, and Swarm Studio SSE).
+			// Falls back seamlessly to lock-free O_APPEND disk WAL when bus is unavailable.
+			let publishedViaBus = false;
+			if (busClient && boardId) {
+				try {
+					const pub = await busClient.busRequest(
+						fleetHome,
+						{ type: "publish", board_id: boardId, entry: record },
+						{ autoStart: false, timeoutMs: 300 },
+					);
+					if (pub && pub.ok) {
+						publishedViaBus = true;
+						if (pub.response && typeof pub.response.offset === "number" && pub.response.offset > inboxOffset) {
+							inboxOffset = pub.response.offset;
+						}
+					}
+				} catch {
+					publishedViaBus = false;
+				}
+			}
+			if (!publishedViaBus) {
+				appendFileSync(boardFile, `${JSON.stringify(record)}\n`, "utf8");
+			}
 			const entry: BoardEntry = { ...record, offset: 0 };
 			const styleHint = checkBoardStyleHint(checked.value, Boolean(facts));
 			return {
@@ -304,6 +403,10 @@ export default function boardExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		if (busSub) {
+			try { busSub.close(); } catch { /* ignore */ }
+			busSub = null;
+		}
 		delete g[LOAD_SENTINEL_KEY];
 	});
 }

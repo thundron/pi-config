@@ -37,9 +37,9 @@ While workers run, the parent can review the roadmap and evidence, narrow an upc
 
 ## Try the assumption reviewer when it can help
 
-Before merging independently developed sides, or when a shared requirement changed during work, try the bundled read-only `review.py` if you have a shared brief and separate handoffs. Don't wait for the user to request it. Reuse existing declarations where possible; skip it when preparing them would cost more than comparing the assumptions directly.
+Before merging independently developed sides, or when a shared requirement changed during work, try the bundled read-only `review.mjs` if you have a shared brief and separate handoffs. Don't wait for the user to request it. Reuse existing declarations where possible; skip it when preparing them would cost more than comparing the assumptions directly.
 
-Run `python <skill-directory>/review.py contract.json producer.json consumer.json` (use `python3` if needed). The contract JSON has `revision` (positive integer) and `fixed` and `provisional` objects mapping stable keys to short strings. Each handoff has `revision` and an `assumptions` object using the same keys. Record what each side actually assumes, not what it ought to assume. The tool compares text literally; it cannot tell whether two phrasings mean the same thing or verify implementation behavior.
+Run `node <skill-directory>/review.mjs contract.json producer.json consumer.json`. The contract JSON has `revision` (positive integer) and `fixed` and `provisional` objects mapping stable keys to short strings. Each handoff has `revision` and an `assumptions` object using the same keys. Record what each side actually assumes, not what it ought to assume. The tool compares text literally; it cannot tell whether two phrasings mean the same thing or verify implementation behavior.
 
 At handoff, surface useful feedback in your visible report or the existing shared plan: what the reviewer caught before manual review, what it missed or flagged unnecessarily, what it cost, and what the real seam test showed. A useful skip or a trial with no benefit is evidence too. Keep it brief; don't create a separate log just for this.
 

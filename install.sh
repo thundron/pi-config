@@ -175,6 +175,7 @@ link "$HOME/.local/bin/pi-subagent-policy.cjs"            "bin/pi-subagent-polic
 link "$HOME/.local/bin/pi-mcp.cjs"                        "bin/pi-mcp.cjs"
 link "$HOME/.local/bin/pi-mcp-policy.cjs"                 "bin/pi-mcp-policy.cjs"
 link "$HOME/.local/bin/pi-board-core.cjs"                 "bin/pi-board-core.cjs"
+link "$HOME/.local/bin/pi-bus-client.cjs"                 "bin/pi-bus-client.cjs"
 link "$HOME/.local/bin/pi-fleet-store.cjs"                "bin/pi-fleet-store.cjs"
 link "$HOME/.local/bin/pi-watch.cjs"                      "bin/pi-watch.cjs"
 link "$HOME/.local/bin/pi-router.cjs"                     "bin/pi-router.cjs"
@@ -239,6 +240,7 @@ for retired_lib in \
   unlink_retired "$HOME/.pi/agent/extensions/lib/$retired_lib.ts" "agent/extensions/lib/$retired_lib.ts"
 done
 unlink_retired "$HOME/.pi/agent/skills/claude-code/SKILL.md" "agent/skills/claude-code/SKILL.md"
+unlink_retired "$HOME/.pi/agent/skills/shape-contracts/review.py" "agent/skills/shape-contracts/review.py"
 rmdir "$HOME/.pi/agent/skills/claude-code" 2>/dev/null || true
 link "$HOME/.pi/agent/extensions/compaction.ts"           "agent/extensions/compaction.ts"
 link "$HOME/.pi/agent/extensions/context-diet.ts"         "agent/extensions/context-diet.ts"
@@ -248,7 +250,7 @@ link "$HOME/.pi/agent/extensions/lib/clock-line.ts"       "agent/extensions/lib/
 link "$HOME/.pi/agent/extensions/lib/session-archive.ts"  "agent/extensions/lib/session-archive.ts"
 link "$HOME/.pi/agent/skills/subagents/SKILL.md"         "agent/skills/subagents/SKILL.md"
 link "$HOME/.pi/agent/skills/shape-contracts/SKILL.md"   "agent/skills/shape-contracts/SKILL.md"
-link "$HOME/.pi/agent/skills/shape-contracts/review.py"   "agent/skills/shape-contracts/review.py"
+link "$HOME/.pi/agent/skills/shape-contracts/review.mjs" "agent/skills/shape-contracts/review.mjs"
 link "$HOME/.pi/agent/roles/awaiter.json"                 "agent/roles/awaiter.json"
 link "$HOME/.pi/agent/roles/explorer.json"                "agent/roles/explorer.json"
 link "$HOME/.pi/agent/roles/worker.json"                  "agent/roles/worker.json"
@@ -271,6 +273,28 @@ fi
 
 printf '\n[copies — pi rewrites these]\n'
 copy_synced "$HOME/.pi/agent/settings.json"               "agent/settings.json"
+
+if [ -f "$REPO_ROOT/bus/build.zig" ] && command -v zig >/dev/null 2>&1; then
+  printf '\n[pi-busd (zig)]\n'
+  if (cd "$REPO_ROOT/bus" && zig build -Doptimize=ReleaseSmall); then
+    built_bus="$REPO_ROOT/bus/zig-out/bin/pi-busd"
+    live_bus="$HOME/.local/bin/pi-busd"
+    if [ -x "$built_bus" ]; then
+      if [ ! -x "$live_bus" ] || ! cmp -s "$built_bus" "$live_bus"; then
+        [ -x "$live_bus" ] && "$live_bus" shutdown >/dev/null 2>&1 || true
+        mkdir -p "$HOME/.local/bin"
+        cp -f "$built_bus" "$live_bus"
+        chmod +x "$live_bus"
+        printf '  installed: %s (ReleaseSmall)\n' "$live_bus"
+      else
+        printf '  ok:        %s (up to date)\n' "$live_bus"
+      fi
+      nohup "$live_bus" serve >/dev/null 2>&1 </dev/null &
+    fi
+  else
+    printf '  WARNING: zig build failed; pi-config will run with disk-WAL fallback.\n' >&2
+  fi
+fi
 
 if [ -f "$HOME/.pi/agent/router-arms.local.json" ] && [ -f "$HOME/.pi/agent/router-encoder.json" ] && command -v node >/dev/null 2>&1; then
   stale_msg="$(node -e '

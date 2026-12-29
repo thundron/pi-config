@@ -24,6 +24,8 @@
 
 const { existsSync, statSync, watch } = require("node:fs");
 const { join } = require("node:path");
+let createBusConnection = null;
+try { ({ createBusConnection } = require("./pi-bus-client.cjs")); } catch { createBusConnection = null; }
 const {
   filterBoardEntries,
   getBoardFilePath,
@@ -216,6 +218,7 @@ function runWatchParsed(parsed) {
     let checkTimer = null;
     let debounceTimer = null;
     let coalesceTimer = null;
+    let busConn = null;
     let pendingAlerts = [];
     let wasSuperseded = false;
     const reportedSettledIds = new Set();
@@ -243,6 +246,10 @@ function runWatchParsed(parsed) {
       if (checkTimer) clearInterval(checkTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       if (coalesceTimer) clearTimeout(coalesceTimer);
+      if (busConn) {
+        try { busConn.close(); } catch { /* ignore */ }
+        busConn = null;
+      }
       for (const w of watchers) {
         try { w.close(); } catch { /* ignore */ }
       }
@@ -454,6 +461,42 @@ function runWatchParsed(parsed) {
         runCheck();
       }, 30);
     };
+
+    // Primary real-time transport: Zig `pi-busd` socket subscription (<1ms push for
+    // board events and kernel-EOF worker settlements; seamlessly falls back to fs.watch).
+    if (createBusConnection) try {
+      busConn = createBusConnection({
+        fleetHome,
+        autoStart: true,
+        reconnect: true,
+        onConnect: (c) => {
+          c.send({
+            type: "subscribe",
+            board_id: boardId || "",
+            self: selfHandle,
+            mentions: targetMentions,
+            watched_ids: targetIds,
+            include_all: !opts.noAll,
+            include_status: Boolean(opts.includeStatus),
+            mode: opts.mode || "all",
+          });
+        },
+        onMessage: (msg) => {
+          if (finished || !msg || typeof msg !== "object") return;
+          if (msg.type === "event" || msg.type === "worker_settled") {
+            // Instant wakeup on urgent board event or worker kernel-EOF settlement!
+            if (msg.urgent || msg.type === "worker_settled") {
+              runCheck(Boolean(msg.urgent));
+            } else {
+              scheduleCheck();
+            }
+          }
+        },
+      });
+      void busConn.connect();
+    } catch {
+      busConn = null;
+    }
 
     // Attach kernel fs.watch on runsDir (recursive on Win/macOS = 1 kernel handle, instant subtree wakeup!) & boardsDir
     watchDirOnce(runsDir, true);

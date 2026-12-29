@@ -2678,6 +2678,9 @@ function applySnapshot(snap, fromOpenUi = false) {
 	if (!snap || snap.error) return false;
 	state.snapshot = snap;
 	state.snapshotStale = false;
+	if (snap.bus && typeof snap.bus.sse_url === "string" && snap.bus.sse_url) {
+		ensureBusSse(snap.bus.sse_url);
+	}
 	const { workspaces } = getSnapshotCache(snap);
 	const hasFocusBoard = Boolean(fromOpenUi && snap.focus_board_id);
 	const hasExplicitFocus = Boolean(fromOpenUi && (snap.focus_cwd || snap.focus_board_id));
@@ -2843,10 +2846,65 @@ function renderAll(force = false) {
 	updateComposerControls();
 }
 
+let busSseSource = null;
+let busSseUrl = "";
+let busSseConnected = false;
+let busSseErrors = 0;
+let busSseDebounce = null;
+
+function scheduleBusPushRefresh() {
+	if (busSseDebounce) return;
+	busSseDebounce = setTimeout(() => {
+		busSseDebounce = null;
+		void refreshLiveData();
+	}, 80);
+}
+
+function ensureBusSse(url) {
+	if (!url || typeof EventSource !== "function") return;
+	if (busSseSource && busSseUrl === url) return;
+	if (busSseSource) {
+		try { busSseSource.close(); } catch { /* ignore */ }
+		busSseSource = null;
+	}
+	busSseUrl = url;
+	busSseConnected = false;
+	busSseErrors = 0;
+	try {
+		const es = new EventSource(url);
+		busSseSource = es;
+		es.addEventListener("connected", () => {
+			busSseConnected = true;
+			busSseErrors = 0;
+		});
+		for (const evName of ["board_event", "worker_online", "worker_update", "worker_settled", "presence_update"]) {
+			es.addEventListener(evName, () => {
+				busSseConnected = true;
+				busSseErrors = 0;
+				scheduleBusPushRefresh();
+			});
+		}
+		es.onerror = () => {
+			busSseConnected = false;
+			busSseErrors += 1;
+			if (busSseErrors >= 2) {
+				// Gracefully fall back to standard MCP polling (e.g. host without localhost CSP).
+				try { es.close(); } catch { /* ignore */ }
+				if (busSseSource === es) busSseSource = null;
+			}
+		};
+	} catch {
+		busSseSource = null;
+		busSseConnected = false;
+	}
+}
+
 function scheduleNextPoll() {
 	if (state.pollTimer) clearTimeout(state.pollTimer);
 	const hasActive = getUniqueAgents().some((a) => a.status === "running" || a.status === "idle");
-	const interval = hasActive ? 1600 : 4000;
+	const interval = busSseConnected
+		? (hasActive ? 6000 : 12000)
+		: (hasActive ? 1600 : 4000);
 	state.pollTimer = setTimeout(async () => {
 		try {
 			await refreshLiveData();

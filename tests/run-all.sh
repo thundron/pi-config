@@ -20,17 +20,6 @@ else
   exit 127
 fi
 
-# Native Windows often has a broken Microsoft Store `python3.exe` alias while
-# the real interpreter is available as `python.exe`.
-if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
-  PYTHON_RUNTIME="python3"
-elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
-  PYTHON_RUNTIME="python"
-else
-  echo "tests/run-all.sh: need Python 3 on PATH" >&2
-  exit 127
-fi
-
 failed_steps=()
 
 run_step() {
@@ -55,6 +44,7 @@ run_quick_suite() {
   run_step "pi subagent policy MC/DC"    "$JS_RUNTIME" tests/test-mcdc-pi-subagent-policy.mjs
   run_step "pi mcp policy MC/DC"         "$JS_RUNTIME" tests/test-mcdc-pi-mcp-policy.mjs
   run_step "board store MC/DC"           "$JS_RUNTIME" tests/test-mcdc-board-store.mjs
+  run_step "pi-busd zig integration"     "$JS_RUNTIME" --test tests/test-pi-busd.mjs
   run_step "pi mcp server e2e"           "$JS_RUNTIME" tests/test-pi-mcp-server.mjs
   run_step "pi router policy MC/DC"      "$JS_RUNTIME" tests/test-mcdc-pi-router-policy.mjs
   run_step "pi router runtime"           "$JS_RUNTIME" tests/test-pi-router.mjs
@@ -94,11 +84,11 @@ case "$mode" in
     ;;
   harness)
     shift || true
-    run_step "harness ($*)" "$PYTHON_RUNTIME" tests/harness.py "$@"
+    run_step "harness ($*)" "$JS_RUNTIME" tests/harness.mjs "$@"
     ;;
   all|"")
     run_quick_suite
-    run_step "harness (all)" "$PYTHON_RUNTIME" tests/harness.py
+    run_step "harness (all)" "$JS_RUNTIME" tests/harness.mjs
     ;;
   *)
     echo "unknown mode: $mode (try --help)" >&2

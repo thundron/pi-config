@@ -36,6 +36,7 @@ try {
 		"pi-wrapper-policy.cjs",
 		"pi-subagent.cjs",
 		"pi-subagent-policy.cjs",
+		"pi-bus-client.cjs",
 		"pi-router.cjs",
 		"pi-router-policy.cjs",
 		"pi-router-features.cjs",

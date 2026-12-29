@@ -66,7 +66,7 @@ try {
 	const installedSkill = join(home, ".pi", skill);
 	assert.equal(readlinkSync(installedSkill), resolve(repo, skill));
 	assert.equal(readFileSync(installedSkill, "utf8"), readFileSync(join(repo, skill), "utf8"));
-	const reviewer = "agent/skills/shape-contracts/review.py";
+	const reviewer = "agent/skills/shape-contracts/review.mjs";
 	assert.equal(readlinkSync(join(home, ".pi", reviewer)), resolve(repo, reviewer));
 
 	// Real files and even dangling external symlinks belong to the user.
