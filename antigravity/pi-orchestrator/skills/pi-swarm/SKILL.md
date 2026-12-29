@@ -5,13 +5,14 @@ description: Coordinate parallel Pi subagent waves, byte-offset shared boards, w
 
 # Pi Swarm Coordination Runbook
 
-Use this workflow when a task decomposes into 2–12 parallel, independent research or implementation tracks.
+Use this workflow when a task genuinely decomposes into 2–12 parallel, independent research or implementation tracks. (Never split a single shared hot-path change into unwired standalone sidecar files just to parallelize.)
 
 ## 1. Scope & Partition Before Spawning
 
-- Keep edits `< 60` lines in the coordinator; delegate genuine parallel tracks.
+- Keep edits `< 60` lines and shared hot-file wiring in the coordinator (or one dedicated owner); delegate genuine parallel tracks.
 - Reuse **one** stable `board_id` across the entire session (e.g. the workspace/repo name like `victory`, matching `[A-Za-z0-9._-]{1,64}`), and pass `thread` (e.g. `thread: "wave-auth-refactor"`) to label sequential waves or workstreams inside that single swarm.
 - Partition write ownership strictly: `pi_spawn` enforces Windows-aware (`realpathSync`, case-insensitive) **disjoint `allow_write` overlap rejection** for concurrent `role: "worker"` agents in the same tree. (Workers in distinct `worktree_root` directories may edit overlapping paths safely.)
+- **Wire into the live path in the same wave (default-ON):** Never ship standalone unit-tested modules with `0` live callers or hide real optimizations behind opt-in `=1` flags. When changes converge on a shared hot file, use isolated `worktree_root` worktrees or a single exclusive owner to wire and replace the slow path immediately before launching the next wave.
 - Keep heavy builds and `git commit` in the coordinator (`no_commit: true`, plus `deny_commands: ["cargo", "rustc"]` or similar project build binaries).
 
 ## 2. Seed the Shared Board (Optional)
@@ -53,5 +54,6 @@ Issue all independent `pi_spawn` calls in parallel in the same turn (do **not** 
 ## 5. Review, Resume, Verify, Commit
 
 - `pi_wait` and `pi_result` include scoped `git.files_changed` and `git.diff_stat` automatically.
+- Before starting the next wave or committing, verify every new module/symbol has live production callers (zero dead sidecars) and every new optimization/fix is **default-ON** (kill-switch `=0` only, never opt-in `=1` unless it is a pure diagnostic/oracle dump).
 - If a settled worker needs a small fix or cleanup, call `pi_resume(agent_id, instruction)` to continue its warm `--session` and prompt cache instead of cold-respawning.
 - Run the single unified build/test suite in the coordinator, close any persistent RPC workers (`pi_close(agent_id: "all")`), and commit cleanly.

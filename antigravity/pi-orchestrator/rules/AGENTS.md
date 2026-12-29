@@ -7,17 +7,18 @@ Use the `pi-orchestrator_pi` MCP tools (`pi_spawn`, `pi_resume`, `pi_send_input`
 1. **Preserve Gemini quota — always delegate through Pi:**
    - Do **not** call native `invoke_subagent` (except `TypeName: "browser"` or `TypeName: "image-generator"`), `swarm`, or `run_workflow`. A `PreToolUse` hook enforces this automatically.
    - Do **not** shell out to `pi` / `pi.ps1` via `run_command` when the `pi_*` MCP tools are available. The MCP server launches workers non-blockingly with zero PowerShell startup overhead, live telemetry, chunk-read context packs, and shared boards.
-2. **Keep small edits direct:**
-   - For surgical edits under ~60 lines or 1–2 quick file lookups, do them directly in the coordinator instead of spawning a worker.
-3. **Parallel worker waves with strict structural ownership:**
-   - Fan out independent tasks by issuing multiple `pi_spawn` calls in the same turn (recommended 4–12 workers per wave; global runaway breaker is 48, overrideable via `PI_MAX_CONCURRENT_AGENTS`, so parallel council sessions never collide).
+2. **Keep small edits & hot-path wiring direct:**
+   - For surgical edits under ~60 lines, 1–2 quick file lookups, or wiring finished modules into a shared hot file, do them directly in the coordinator (or assign one dedicated owner) instead of deferring wiring to a later wave.
+3. **Parallel worker waves with strict structural ownership (never split into unwired sidecars):**
+   - Fan out genuinely independent tasks by issuing multiple `pi_spawn` calls in the same turn (size waves to real independent work — 1–12 workers; global runaway breaker is 48, overrideable via `PI_MAX_CONCURRENT_AGENTS`, so parallel council sessions never collide). **Never pad a wave or split a shared hot-path change into unwired standalone sidecar files just to satisfy disjoint `allow_write`.**
    - For code-editing workers, ALWAYS pass:
      - `role: "worker"`
-     - strictly disjoint `allow_write` paths per worker (overlap across active workers in the same tree is automatically rejected)
+     - strictly disjoint `allow_write` paths per worker (overlap across active workers in the same tree is automatically rejected; when multiple changes touch the same hot file, either serialize exclusive ownership, wire directly in the coordinator, or isolate workers in separate `worktree_root` worktrees)
      - `no_commit: true` (coordinator reviews scoped `git.diff_stat` returned in `pi_wait`/`pi_result`, runs builds/tests, and commits)
      - `deny_commands` when enforcing single-builder discipline (e.g. `["cargo", "rustc"]` on Rust repos so workers cannot launch conflicting builds)
      - explicit `cwd` and non-negotiable invariants in `instruction`
      - targeted `context_files` (`path`, `start_line`, `end_line`) so workers start warm
+   - **No unwired or opt-in deliverables:** A wave is **not done** while any new module/helper has `0` live production callers or hides a real optimization behind an opt-in `=1` flag. Wire every new path into its live caller (default-ON, kill-switch `=0` only) and replace/bypass the slow path before starting the next wave.
    - For read-only research/audits, pass `role: "explorer"`.
    - **Never put artificial time or turn ceilings on productive workers:** Omit `timeout_ms` and `max_turns` by default so complex tasks can finish without premature kills (the built-in 5-minute silence/stall watchdog catches truly hung processes while active workers run freely for as long as needed). Use `max_error_streak: 6` (and optional `budget_usd`) to stop genuine loops.
 4. **Single swarm board per workspace + owner-scoped routing + zero-RAM dormant `@mention` wakeup:**
