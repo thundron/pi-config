@@ -122,6 +122,7 @@ $links = @(
     @("$BinDir\pi-board-core.cjs", "bin/pi-board-core.cjs"),
     @("$BinDir\pi-fleet-store.cjs", "bin/pi-fleet-store.cjs"),
     @("$BinDir\pi-watch.cjs", "bin/pi-watch.cjs"),
+    @("$BinDir\pi-watch.cmd", "bin/pi-watch.cmd"),
     @("$BinDir\pi-router.cjs", "bin/pi-router.cjs"),
     @("$BinDir\pi-router-policy.cjs", "bin/pi-router-policy.cjs"),
     @("$BinDir\pi-router-features.cjs", "bin/pi-router-features.cjs"),
@@ -228,6 +229,19 @@ if (Test-Path -LiteralPath $AgyConfigDir) {
 
 Write-Host "`n[copies - pi rewrites these]"
 Install-SettingsCopy "$PiHome\settings.json" "agent/settings.json"
+
+# Warn clearly if a live Antigravity MCP server.cjs process predates updated backend code on disk.
+try {
+    $mcpFile = Join-Path $RepoRoot "bin\pi-mcp.cjs"
+    if (Test-Path -LiteralPath $mcpFile) {
+        $mcpMtime = (Get-Item -LiteralPath $mcpFile).LastWriteTime
+        $staleServers = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match 'pi-orchestrator[\\/]server\.cjs|pi-mcp\.cjs' -and $_.CreationDate -lt $mcpMtime })
+        foreach ($proc in $staleServers) {
+            Write-Warning "LIVE MCP SERVER STALE: PID $($proc.ProcessId) started $($proc.CreationDate.ToString('yyyy-MM-dd HH:mm:ss')) (older than bin\pi-mcp.cjs). Reload pi-orchestrator in MCP Servers once active workers settle."
+        }
+    }
+} catch { }
 
 # Check local calibrated arms freshness after syncing router-encoder.json.
 $localArmsFile = Join-Path $PiHome "router-arms.local.json"

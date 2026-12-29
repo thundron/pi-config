@@ -19,7 +19,8 @@ const SAFE_FACT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_SHA_RE = /^[A-Za-z0-9._-]{4,64}$/;
 const MAX_FACT_FILES = 16;
 const MAX_FACT_METRICS = 16;
-const URGENT_TEXT_RE = /(?:\[(?:BLOCKED|BLOCKER|QUESTION|HELP|URGENT)\]|^\s*(?:BLOCKED|BLOCKER|QUESTION)\s*:)/i;
+const URGENT_TEXT_RE = /(?:\[(?:BLOCKED|BLOCKER|QUESTION|HELP|URGENT)\]|^\s*(?:BLOCKED|BLOCKER|QUESTION|URGENT)\s*:)/i;
+const URGENT_CAPS_RE = /\bURGENT\b/;
 const HANDOFF_TEXT_RE = /\[HANDOFF\]/i;
 const STATUS_TEXT_RE = /\[(?:STATUS|CLAIM|FREE|FYI)\]/i;
 const LOCK_TOKEN_RE = /\b([A-Z][A-Z0-9_]{1,39})_(CLAIM|FREE|RELEASE)\b/g;
@@ -408,7 +409,7 @@ function filterBoardEntries(entries, opts) {
 function isUrgentBoardEntry(entry) {
   if (!entry || typeof entry !== "object") return false;
   if (entry.kind === "blocker") return true;
-  return typeof entry.message === "string" && URGENT_TEXT_RE.test(entry.message);
+  return typeof entry.message === "string" && (URGENT_TEXT_RE.test(entry.message) || URGENT_CAPS_RE.test(entry.message));
 }
 
 function readBoardRange(boardFile, sinceOffset) {

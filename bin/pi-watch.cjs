@@ -36,6 +36,7 @@ const {
   peekRunningEventsTail,
   readBoardCursor,
   readPresence,
+  readSwarmMembers,
   resolveHostSessionEnv,
   scanLatestAgentRuns,
   writeBoardCursorMonotonic,
@@ -143,27 +144,49 @@ function runWatchParsed(parsed) {
   const fleetHome = getFleetHome(opts.fleetHome);
   const runsDir = join(fleetHome, "runs");
   const boardsDir = join(fleetHome, "boards");
-  const boardFile = opts.boardId ? getBoardFilePath(fleetHome, opts.boardId) : "";
 
   const hostEnv = resolveHostSessionEnv(process.env);
-  const selfHandle = (opts.self || hostEnv.handle || "coordinator").toLowerCase();
+  const sessionId = (opts.sessionId || hostEnv.sessionId || "").trim();
+  const prevPres = sessionId ? readPresence(fleetHome, sessionId) : null;
+  const boardId = opts.boardId || (prevPres && prevPres.board_id) || undefined;
+  const boardFile = boardId ? getBoardFilePath(fleetHome, boardId) : "";
+  const selfHandle = (opts.self || hostEnv.handle || (prevPres && prevPres.handle) || "coordinator").toLowerCase();
   const targetMentions = Array.isArray(opts.mentions) && opts.mentions.length > 0
     ? opts.mentions
     : [selfHandle];
-  const sessionId = (opts.sessionId || hostEnv.sessionId || "").trim();
-  const cursorKey = opts.boardId
-    ? (opts.cursor || (sessionId ? `${opts.boardId}--${selfHandle}--${sessionId}` : `${opts.boardId}--${selfHandle}`))
+  const cursorKey = boardId
+    ? (opts.cursor || (sessionId ? `${boardId}--${selfHandle}--${sessionId}` : `${boardId}--${selfHandle}`))
     : "";
   const streamMode = Boolean(opts.stream);
-  const coalesceMs = Number.isInteger(opts.coalesceMs) && opts.coalesceMs >= 0 ? opts.coalesceMs : 1500;
+  const coalesceMs = Number.isInteger(opts.coalesceMs) && opts.coalesceMs >= 0 ? opts.coalesceMs : 3500;
 
   // Default sinceMs looks back 15s so workers that finished between pi_spawn and watch start are caught immediately
   const sinceMs = opts.sinceMs !== undefined ? opts.sinceMs : (Date.now() - 15_000);
   let boardOffset = boardFile ? resolveInitialBoardOffset(fleetHome, boardFile, cursorKey, opts) : 0;
 
+  // Initial scan: if --ids omitted, auto-discover currently running workers owned by this handle
+  // on boardId (or all running workers when no board is active).
+  let targetIds = [...opts.ids];
+  if (targetIds.length === 0) {
+    const initial = scanLatestAgentRuns(runsDir, 0);
+    if (!boardFile) {
+      for (const [aid, entry] of initial.entries()) {
+        if (entry.alive) targetIds.push(aid);
+      }
+    } else if (boardId) {
+      const members = readSwarmMembers(fleetHome, boardId);
+      for (const [aid, entry] of initial.entries()) {
+        if (!entry.alive) continue;
+        const m = members[aid];
+        const mOwner = (m && typeof m.owner === "string" && m.owner.trim() ? m.owner.trim() : "coordinator").toLowerCase();
+        const mBoard = m && typeof m.board_id === "string" ? m.board_id : boardId;
+        if (mBoard === boardId && mOwner === selfHandle) targetIds.push(aid);
+      }
+    }
+  }
+
   let duplicateWatcherPid = 0;
-  if (sessionId && opts.boardId) {
-    const prevPres = readPresence(fleetHome, sessionId);
+  if (sessionId && boardId) {
     if (
       prevPres
       && Number.isInteger(prevPres.watcher_pid)
@@ -174,11 +197,11 @@ function runWatchParsed(parsed) {
       duplicateWatcherPid = prevPres.watcher_pid;
     }
     writePresence(fleetHome, sessionId, {
-      board_id: opts.boardId,
+      board_id: boardId,
       handle: selfHandle,
       state: "active",
       watcher_pid: process.pid,
-      watcher_board_only: opts.ids.length === 0,
+      watcher_board_only: targetIds.length === 0,
       watcher_stream: streamMode || undefined,
       ...(hostEnv.client && !(prevPres && prevPres.origin && prevPres.origin.client)
         ? { origin: { ...(prevPres && prevPres.origin ? prevPres.origin : {}), client: hostEnv.client, session_id: sessionId } }
@@ -197,14 +220,6 @@ function runWatchParsed(parsed) {
     let wasSuperseded = false;
     const reportedSettledIds = new Set();
 
-    // Initial scan: if --ids omitted AND --board omitted, auto-discover all currently running workers
-    let targetIds = [...opts.ids];
-    if (targetIds.length === 0 && !boardFile) {
-      const initial = scanLatestAgentRuns(runsDir, 0);
-      for (const [aid, entry] of initial.entries()) {
-        if (entry.alive) targetIds.push(aid);
-      }
-    }
     const watchedSenders = new Set(targetIds.map((id) => id.toLowerCase()));
     const suppressWorkerProgress = opts.mode === "all" && !opts.wakeOnWorkerProgress;
 
@@ -233,7 +248,7 @@ function runWatchParsed(parsed) {
       }
       watchers.length = 0;
       persistCursor();
-      if (sessionId && opts.boardId) {
+      if (sessionId && boardId) {
         const curPres = readPresence(fleetHome, sessionId);
         if (!curPres || curPres.watcher_pid === process.pid) {
           writePresence(fleetHome, sessionId, { watcher_pid: 0 });
@@ -288,7 +303,7 @@ function runWatchParsed(parsed) {
       pendingAlerts = [];
       emitEvent({
         outcome: "board_message",
-        board_id: opts.boardId,
+        board_id: boardId,
         self: selfHandle,
         board_next_offset: boardOffset,
         board_messages: batch,
@@ -310,11 +325,11 @@ function runWatchParsed(parsed) {
       // If a newer watcher for the same session+board is actively running, yield board checks to it
       // so stale standing board-only watchers never steal the cursor or fire duplicate wakes.
       let supersededByNewerWatcher = false;
-      if (boardFile && sessionId && opts.boardId) {
+      if (boardFile && sessionId && boardId) {
         const curPres = readPresence(fleetHome, sessionId);
         if (
           curPres
-          && curPres.board_id === opts.boardId
+          && curPres.board_id === boardId
           && Number.isInteger(curPres.watcher_pid)
           && curPres.watcher_pid > 0
           && curPres.watcher_pid !== process.pid
@@ -388,7 +403,9 @@ function runWatchParsed(parsed) {
       const verdict = evaluateWatchCompletion(activeTargetIds, settledIds, opts.mode);
       const workersDone = activeTargetIds.length > 0 && verdict.done;
       const hasAlerts = pendingAlerts.length > 0;
-      const hasUrgentAlert = hasAlerts && pendingAlerts.some(isUrgentBoardEntry);
+      const hasUrgentAlert = hasAlerts && pendingAlerts.some(
+        (ev) => isUrgentBoardEntry(ev) || String(ev.sender || "").toLowerCase() === "user",
+      );
 
       if (workersDone) {
         if (coalesceTimer) {
@@ -408,7 +425,7 @@ function runWatchParsed(parsed) {
           mode: opts.mode,
           settled: settledSummaries,
           still_running: stillRunning,
-          ...(boardFile ? { board_id: opts.boardId, board_next_offset: boardOffset } : {}),
+          ...(boardFile ? { board_id: boardId, board_next_offset: boardOffset } : {}),
           ...(batch.length > 0 ? { board_messages: batch } : {}),
           ...(duplicateWatcherPid ? { duplicate_watcher_pid: duplicateWatcherPid } : {}),
         });

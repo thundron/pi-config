@@ -907,38 +907,59 @@ try {
 			workspacePaths: [ws],
 			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_post", Arguments: { board_id: "victory", sender: "arbiter", message: "status" } } },
 		}), {});
-		// 1b) Daemon-only run_command (IsDaemon=true) does NOT trigger a spurious Stop watcher nudge!
-		assert.deepEqual(runHook({
-			hookEventName: "PostToolUse",
-			conversationId: cid,
-			workspacePaths: [ws],
-			toolCall: { name: "run_command", args: { CommandLine: "npm run dev", IsDaemon: true } },
-		}), {});
-		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: false }), { decision: "allow" });
-		// 1c) Non-daemon build run_command sets turn_needs_watch -> Stop nudges ONCE with decision="continue"
+		// 1b) Ordinary run_command builds do NOT trigger a Stop watcher nudge (PreInvocation delivers unread board posts automatically!)
 		assert.deepEqual(runHook({
 			hookEventName: "PostToolUse",
 			conversationId: cid,
 			workspacePaths: [ws],
 			toolCall: { name: "run_command", args: { CommandLine: "cargo build --release", IsDaemon: false } },
 		}), {});
+		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: false }), { decision: "allow" });
+		// 1c) Spawning a Pi worker sets turn_needs_watch -> Stop nudges ONCE to launch pi-watch
+		assert.deepEqual(runHook({
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			workspacePaths: [ws],
+			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_spawn", Arguments: { board_id: "victory", owner: "side-copilot", instruction: "check" } } },
+		}), {});
 		const nudge = runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: false });
 		assert.equal(nudge.decision, "continue");
-		assert.match(nudge.reason, /pi-watch\.cjs.*--board victory --self side-copilot/);
+		assert.match(nudge.reason, /pi-watch/);
 		// 3) Stop with continuationActive=true does NOT loop
 		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: false, terminationReason: "NO_TOOL_CALL", continuationActive: true }), { decision: "allow" });
+		// 3b) Active-turn PreInvocation (invocationNum: 1) delivers unread @side-copilot posts in compact <board_inbox> and advances cursor (no duplicate on next call!)
+		store.writeBoardCursorMonotonic(hFleet, `victory--side-copilot--${cid}`, statSync(hBoardFile).size, statSync(hBoardFile).size);
+		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h-mid", seq: 2, ts: new Date().toISOString(), sender: "arbiter", kind: "message", message: "@side-copilot URGENT stop build", mentions: ["side-copilot"] })}\n`, { flag: "a" });
+		const midInbox = runHook({ hookEventName: "PreInvocation", invocationNum: 1, conversationId: cid, workspacePaths: [ws] });
+		assert.ok(Array.isArray(midInbox.injectSteps) && midInbox.injectSteps.length === 1);
+		assert.match(midInbox.injectSteps[0].systemMessage.systemMessage, /<board_inbox board="victory" handle="@side-copilot"[\s\S]*URGENT stop build[\s\S]*<\/board_inbox>/);
+		assert.deepEqual(runHook({ hookEventName: "PreInvocation", invocationNum: 2, conversationId: cid, workspacePaths: [ws] }), {});
 		// 4) Stop with fullyIdle=true marks session finished
 		assert.deepEqual(runHook({ hookEventName: "Stop", conversationId: cid, fullyIdle: true, terminationReason: "NO_TOOL_CALL", continuationActive: false }), { decision: "allow" });
-		// Seed cursor at initial EOF, then append an unread @side-copilot message while finished
-		store.writeBoardCursorMonotonic(hFleet, `victory--side-copilot--${cid}`, statSync(hBoardFile).size, statSync(hBoardFile).size);
-		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h1", ts: new Date().toISOString(), sender: "arbiter", message: "@side-copilot new task waiting", mentions: ["side-copilot"] })}\n`, { flag: "a" });
-		// 5) User manually re-assigns the finished conversation -> PreInvocation(0) re-registers active + surfaces unread count + clickable user_markdown + records active-workspace.json!
+		// Append an unread @side-copilot message while finished
+		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h1", seq: 3, ts: new Date().toISOString(), sender: "arbiter", message: "@side-copilot new task waiting", mentions: ["side-copilot"] })}\n`, { flag: "a" });
+		// 5) User manually re-assigns the finished conversation -> PreInvocation(0) re-registers active + injects compact unread lines + clickable user_markdown + records active-workspace.json!
 		const reReg = runHook({ hookEventName: "PreInvocation", invocationNum: 0, conversationId: cid, workspacePaths: [ws], lastUserInput: "Now investigate shader bug Z" });
 		assert.ok(Array.isArray(reReg.injectSteps) && reReg.injectSteps.length === 1);
-		assert.match(reReg.injectSteps[0].systemMessage.systemMessage, /Re-registered as active on board "victory".*1 unread/);
+		assert.match(reReg.injectSteps[0].systemMessage.systemMessage, /Re-registered as active on board "victory".*1 unread[\s\S]*new task waiting/);
 		assert.match(reReg.injectSteps[0].systemMessage.metadata?.user_markdown || "", new RegExp(`\\[@arbiter\\]\\(conversation://${arbiterCid}\\)`));
 		assert.equal(store.readActiveWorkspace(hFleet).workspace, ws);
 		assert.equal(store.readPresence(hFleet, cid).state, "active");
+
+		// 5b) Zero-flag pi-watch auto-resolves board_id and self handle from presence/<convId>.json + catches unbracketed uppercase URGENT at 0ms!
+		const watchPathHook = resolve(repoRoot, "bin/pi-watch.cjs");
+		writeFileSync(hBoardFile, `${JSON.stringify({ id: "h-urg", seq: 4, ts: new Date().toISOString(), sender: "arbiter", kind: "message", message: "@side-copilot URGENT override now", mentions: ["side-copilot"] })}\n`, { flag: "a" });
+		const zeroFlagRes = spawnSync(process.execPath, [watchPathHook, "--fleet-home", hFleet], {
+			encoding: "utf8",
+			env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: cid },
+			timeout: 3000,
+		});
+		assert.equal(zeroFlagRes.status, 0, zeroFlagRes.stderr);
+		const zeroOut = JSON.parse(zeroFlagRes.stdout);
+		assert.equal(zeroOut.outcome, "board_message");
+		assert.equal(zeroOut.board_id, "victory");
+		assert.equal(zeroOut.self, "side-copilot");
+		assert.equal(zeroOut.board_messages[0].id, "h-urg");
 
 		// 6) pi_ui_snapshot exposes mcp_client (from initialize clientInfo) and registered council sessions with origin metadata!
 		const snapDisp = createMcpDispatcher({ fleetHome: hFleet });

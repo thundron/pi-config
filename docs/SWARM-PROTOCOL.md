@@ -127,11 +127,14 @@ node pi-watch.cjs --stream --board <board_id> --self <handle> --session-id <id>
 For agent hosts whose async wakeup primitive is background-command exit (e.g. Antigravity `run_command`, Claude Code background bash):
 
 ```bash
-node pi-watch.cjs --ids w1,w2 --mode all --board <board_id> --self <handle>
+pi-watch
+# or explicit: node pi-watch.cjs --ids w1,w2 --mode all --board <board_id> --self <handle>
 ```
 
-- Automatically filters `kind: "status"` / `silent: true` chatter, suppresses watched-worker mid-run progress noise under `--mode all` (while waking immediately at `0 ms` on `kind: "blocker"` or `[BLOCKED]`), and coalesces non-urgent bursts (`--coalesce-ms 1500` default) into a single wakeup.
+- **Zero-config auto-discovery:** When `--board`, `--self`, or `--ids` are omitted, `pi-watch` reads `presence/<session_id>.json` and `swarms/<board>/members.json` to resolve your `board_id`, handle, and active owned workers automatically.
+- **Wave-first defaults:** Defaults to `--mode all`, filters `kind: "status"` / `silent: true`, suppresses watched-worker `brief`/`result`/`message`/`handoff` chatter until the full wave settles (while waking immediately at `0 ms` on `kind: "blocker"`, `[BLOCKED]`, uppercase `URGENT`, or `sender: "user"`), coalesces non-urgent bursts (`--coalesce-ms 3500` default), and yields automatically if a newer watcher for the same `(session_id, board_id)` is active.
 - Persists the per-session monotonic byte cursor on exit so omitted `--board-offset` never drops gap messages.
+- In Antigravity, active turns also receive automatic `<board_inbox>` delivery via `PreInvocation` (`swarm-lifecycle.cjs`), so standing watchers are not needed during active coding or normal builds.
 
 ---
 

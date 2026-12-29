@@ -749,6 +749,24 @@ function createMcpDispatcher(options = {}) {
   const uiAppHtmlPath = options.uiAppHtmlPath || undefined;
   const spawnChildFn = options.spawnChildFn || defaultSpawnSubagentProcess;
   const sendClientRequest = typeof options.sendClientRequest === "function" ? options.sendClientRequest : null;
+  const watchedServerFiles = [
+    __filename,
+    join(__dirname, "pi-mcp-policy.cjs"),
+    join(__dirname, "pi-board-core.cjs"),
+    join(__dirname, "pi-fleet-store.cjs"),
+  ];
+  const loadedServerMtimes = new Map();
+  for (const fp of watchedServerFiles) {
+    try { loadedServerMtimes.set(fp, statSync(fp).mtimeMs); } catch { /* ignore */ }
+  }
+  function isServerStale() {
+    for (const [fp, prevMs] of loadedServerMtimes.entries()) {
+      try {
+        if (statSync(fp).mtimeMs > prevMs + 1) return true;
+      } catch { /* ignore */ }
+    }
+    return false;
+  }
   const envMaxRaw = process.env.PI_MAX_CONCURRENT_AGENTS;
   const parsedEnvMax = envMaxRaw !== undefined && envMaxRaw.trim() !== "" ? Number(envMaxRaw) : NaN;
   const maxConcurrentAgents = Number.isInteger(options.maxConcurrentAgents) && options.maxConcurrentAgents >= 0
@@ -2247,9 +2265,11 @@ function createMcpDispatcher(options = {}) {
       if (knownPaths.has(procCwd)) hostWorkspaces.push(resolve(process.cwd()));
     }
     const sessions = listPresence(fleetHome, 32);
+    const serverStale = isServerStale();
     return {
       ts: new Date().toISOString(),
       server_version: SERVER_VERSION,
+      ...(serverStale ? { server_stale: true } : {}),
       ...(mcpClientName ? { mcp_client: mcpClientName } : {}),
       active_board_id: activeBoardId,
       host_workspaces: hostWorkspaces,

@@ -967,11 +967,15 @@ function renderHeaderHud() {
 	const mismatchPill = $("serverMismatchPill");
 	if (mismatchPill) {
 		const srvVer = typeof snap.server_version === "string" ? snap.server_version : "";
-		const mismatch = Boolean(srvVer && srvVer !== APP_VERSION);
-		mismatchPill.classList.toggle("hidden", !mismatch);
-		if (mismatch) {
-			setText(mismatchPill, `v${srvVer} ↻`);
-			mismatchPill.title = `UI is v${APP_VERSION}, running MCP server is v${srvVer}. Restart pi-orchestrator_pi in MCP Servers when active workers finish to enable latest backend features.`;
+		const verMismatch = Boolean(srvVer && srvVer !== APP_VERSION);
+		const stale = Boolean(snap.server_stale);
+		const showReload = verMismatch || stale;
+		mismatchPill.classList.toggle("hidden", !showReload);
+		if (showReload) {
+			setText(mismatchPill, verMismatch ? `v${srvVer} ↻` : "Update ↻");
+			mismatchPill.title = verMismatch
+				? `UI is v${APP_VERSION}, running MCP server is v${srvVer}. Reload pi-orchestrator_pi in MCP Servers when active workers finish.`
+				: "pi-mcp.cjs was updated on disk since this MCP server started. Reload pi-orchestrator_pi in MCP Servers when active workers finish.";
 		}
 	}
 

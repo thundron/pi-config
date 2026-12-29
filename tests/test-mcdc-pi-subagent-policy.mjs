@@ -726,6 +726,8 @@ assert.deepEqual(
 );
 assert.equal(p.parseSubagentCliArgs(["watch", "--stream", "--once"]).opts.stream, false);
 assert.equal(p.parseSubagentCliArgs(["watch", "--mode", "any"]).opts.mode, "any");
+assert.equal(p.parseSubagentCliArgs(["watch"]).opts.mode, "all");
+assert.equal(p.parseSubagentCliArgs(["watch"]).opts.coalesceMs, 3500);
 
 // evaluateWatchCompletion
 assert.deepEqual(p.evaluateWatchCompletion([], [], "any"), { done: true, settled: [], pending: [] });

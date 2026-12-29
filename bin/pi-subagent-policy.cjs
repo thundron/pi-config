@@ -678,7 +678,7 @@ function parseDoctorSubcommand(rest) {
 function parseWatchSubcommand(rest) {
   const opts = {
     ids: [],
-    mode: "any",
+    mode: "all",
     boardId: undefined,
     boardOffset: undefined,
     self: undefined,
@@ -689,7 +689,7 @@ function parseWatchSubcommand(rest) {
     includeStatus: false,
     wakeOnWorkerProgress: false,
     stream: false,
-    coalesceMs: 1500,
+    coalesceMs: 3500,
     sessionId: undefined,
     sinceMs: undefined,
     fleetHome: undefined,

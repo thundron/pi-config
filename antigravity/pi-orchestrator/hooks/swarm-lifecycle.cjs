@@ -2,20 +2,23 @@
 "use strict";
 
 // Antigravity lifecycle hook for Pi Swarm Studio & multi-session councils:
-//  - PreInvocation (invocationNum === 0):
-//      1. Persists workspacePaths[0] -> ~/.pi/fleet/active-workspace.json so Pi Swarm UI
-//         always defaults to the currently focused Antigravity project.
-//      2. If this conversation previously finished a council/swarm task (`state === "finished"`)
-//         and the user just re-assigned it (`lastUserInput` changed), automatically flips it
-//         back to `state: "active"` and surfaces any unread @<handle>/@all board messages.
+//  - PreInvocation:
+//      1. On invocationNum === 0: persists workspacePaths[0] -> active-workspace.json,
+//         and re-registers a previously `"finished"` conversation when reassigned by the user.
+//      2. On EVERY active invocation (0, 1, 2, ...): performs a <0.2ms statSync check against
+//         this conversation's monotonic byte cursor and injects any unread non-silent
+//         @<handle>/@all board messages in compact wire format via injectSteps (identical to
+//         Pi's board.ts turn_end steering — zero standing watchers needed during active work
+//         or normal builds!).
 //  - PostToolUse (call_mcp_tool):
-//      Automatically registers/refreshes active swarm board presence when calling Pi MCP tools.
+//      Registers/refreshes active swarm board presence when calling Pi MCP tools; sets
+//      turn_needs_watch ONLY when launching Pi workers (pi_spawn/pi_resume), never for
+//      ordinary run_command builds.
 //  - Stop:
 //      1. If `fullyIdle === true`, marks presence `state: "finished"` so `@all` never wakes
 //         completed sessions.
-//      2. If `fullyIdle === false` (parked on background builds/GPU/SSH/workers) AND registered
-//         on a board with NO live `pi-watch.cjs` watcher AND `!continuationActive`, nudges ONCE
-//         with `decision: "continue"` to arm `pi-watch.cjs` so council alerts wake the session.
+//      2. Only nudges ONCE if the turn actually spawned Pi workers without an active watcher
+//         (never nags on ordinary builds/tests/launches).
 //
 // Always exits 0 and emits strict protojson ({}, injectSteps, or Stop decision).
 
@@ -126,42 +129,53 @@ async function main() {
 
   // ── 1. PreInvocation ───────────────────────────────────────────────────────
   if (ev === "PreInvocation") {
-    // Fast path: mid-turn model invocations do zero disk work.
-    if (payload.invocationNum !== 0) {
-      process.stdout.write("{}\n");
-      return;
-    }
-    if (primaryWs) store.writeActiveWorkspace(fleetHome, primaryWs, convId);
+    const isTurnStart = payload.invocationNum === 0;
+    if (isTurnStart && primaryWs) store.writeActiveWorkspace(fleetHome, primaryWs, convId);
     if (!convId) {
       process.stdout.write("{}\n");
       return;
     }
     const pres = store.readPresence(fleetHome, convId);
-    const inputHash = hashText(payload.lastUserInput || "");
     if (!pres || !pres.board_id) {
       process.stdout.write("{}\n");
       return;
     }
-    const origin = buildAntigravityOrigin(payload, pres.origin);
-    const userReassigned = pres.state === "finished" && Boolean(payload.lastUserInput) && inputHash !== pres.last_user_input_hash;
-    if (userReassigned) {
-      const handle = (pres.handle || "coordinator").toLowerCase();
+    const handle = (pres.handle || "coordinator").toLowerCase();
+    const inputHash = hashText(payload.lastUserInput || "");
+    const userReassigned = isTurnStart && pres.state === "finished" && Boolean(payload.lastUserInput) && inputHash !== pres.last_user_input_hash;
+
+    if (pres.state === "finished" && !userReassigned) {
+      process.stdout.write("{}\n");
+      return;
+    }
+
+    if (isTurnStart) {
+      const origin = buildAntigravityOrigin(payload, pres.origin);
       store.writePresence(fleetHome, convId, {
         state: "active",
         fully_idle: false,
         turn_needs_watch: false,
         workspace: primaryWs || pres.workspace,
-        last_user_input_hash: inputHash,
         origin,
+        ...(inputHash !== pres.last_user_input_hash ? { last_user_input_hash: inputHash } : {}),
       });
-      // Check for unread board posts addressed to this handle or @all since its saved cursor
-      const bFile = boardCore.getBoardFilePath(fleetHome, pres.board_id);
+    }
+
+    // Active-turn continuous board inbox (<0.2ms stat fast-path when no new bytes arrived):
+    // Mirrors Pi's board.ts turn_end steering so active sessions receive board messages
+    // automatically between tool calls and right after builds complete — zero standing watchers!
+    const bFile = boardCore.getBoardFilePath(fleetHome, pres.board_id);
+    if (existsSync(bFile)) {
+      let size = 0;
+      try { size = statSync(bFile).size; } catch { size = 0; }
       const cursorKey = `${pres.board_id}--${handle}--${convId}`;
       const saved = store.readBoardCursor(fleetHome, cursorKey);
-      if (saved && existsSync(bFile)) {
-        const size = statSync(bFile).size;
+      if (!saved) {
+        store.writeBoardCursorMonotonic(fleetHome, cursorKey, size, size);
+      } else if (size > saved.offset || saved.offset > size) {
         const startOff = saved.offset > size ? 0 : saved.offset;
         const range = boardCore.readBoardRange(bFile, startOff);
+        store.writeBoardCursorMonotonic(fleetHome, cursorKey, range.nextOffset, size);
         const filtered = boardCore.filterBoardEntries(range.entries, {
           mentions: [handle],
           includeAll: true,
@@ -169,7 +183,8 @@ async function main() {
           excludeSender: handle,
           limit: 16,
         });
-        if (filtered.entries.length > 0) {
+        const actionable = filtered.entries.filter((e) => e.kind !== "brief" && e.kind !== "result");
+        if (actionable.length > 0) {
           const allPresence = store.listPresence(fleetHome, 32);
           const originByHandle = new Map();
           for (const p of allPresence) {
@@ -178,49 +193,37 @@ async function main() {
               originByHandle.set(hKey, p.origin);
             }
           }
-          const linkedSenders = [...new Set(filtered.entries.map((e) => String(e.sender || "").trim()).filter(Boolean))]
+          const linkedSenders = [...new Set(actionable.map((e) => String(e.sender || "").trim()).filter(Boolean))]
             .map((s) => {
               const o = originByHandle.get(s.toLowerCase());
               return o && o.deep_link ? `[@${s}](${o.deep_link})` : `\`@${s}\``;
             })
             .join(", ");
-          const msg = `[pi-swarm] Re-registered as active on board "${pres.board_id}" (handle: @${handle}). ${filtered.entries.length} unread @${handle}/@all post(s) arrived while idle (since offset ${startOff}) — call pi_board_read(board_id="${pres.board_id}", since_offset=${startOff}) if relevant.`;
-          const userMd = `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — ${filtered.entries.length} unread post(s) from ${linkedSenders || "board"}.`;
+          const compactLines = actionable.map((e) => boardCore.formatBoardEntryCompact(e)).join("\n");
+          const header = userReassigned
+            ? `[pi-swarm] Re-registered as active on board "${pres.board_id}" (handle: @${handle}). ${actionable.length} unread @${handle}/@all post(s) (offset ${startOff}..${range.nextOffset}):`
+            : `<board_inbox board="${pres.board_id}" handle="@${handle}" next_offset="${range.nextOffset}">`;
+          const msg = userReassigned
+            ? `${header}\n${compactLines}`
+            : `${header}\n${compactLines}\n</board_inbox>`;
+          const userMd = userReassigned
+            ? `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — ${actionable.length} unread post(s) from ${linkedSenders || "board"}.`
+            : `**Pi Swarm inbox (\`${pres.board_id}\`):** ${actionable.length} new post(s) from ${linkedSenders || "board"}.`;
           process.stdout.write(`${JSON.stringify({
             injectSteps: [{ systemMessage: { systemMessage: msg, metadata: { user_markdown: userMd } } }],
           })}\n`);
           return;
         }
       }
-    } else if (pres.state !== "finished") {
-      store.writePresence(fleetHome, convId, {
-        turn_needs_watch: false,
-        workspace: primaryWs || pres.workspace,
-        origin,
-        ...(inputHash !== pres.last_user_input_hash ? { last_user_input_hash: inputHash } : {}),
-      });
     }
     process.stdout.write("{}\n");
     return;
   }
 
-  // ── 2. PostToolUse (call_mcp_tool on pi-orchestrator_pi | run_command) ─────
+  // ── 2. PostToolUse (call_mcp_tool on pi-orchestrator_pi) ───────────────────
   if (ev === "PostToolUse") {
     const tc = payload.toolCall || {};
-    const toolName = String(tc.name || "");
     const args = tc.args || {};
-    if (convId && toolName === "run_command") {
-      const pres = store.readPresence(fleetHome, convId);
-      if (pres && pres.board_id) {
-        const cmd = String(args.CommandLine || args.commandLine || "");
-        const isDaemon = Boolean(args.IsDaemon || args.isDaemon);
-        if (!isDaemon && !cmd.includes("pi-watch.cjs")) {
-          store.writePresence(fleetHome, convId, { state: "active", turn_needs_watch: true });
-        }
-      }
-      process.stdout.write("{}\n");
-      return;
-    }
     if (args.ServerName === "pi-orchestrator_pi" && convId) {
       const tn = String(args.ToolName || "");
       const ta = args.Arguments || {};
@@ -229,7 +232,9 @@ async function main() {
         const boardId = deriveSlug(ta.cwd || primaryWs || (pres && pres.workspace), ta.board_id || (pres && pres.board_id));
         const sender = tn === "pi_board_post" && typeof ta.sender === "string" && ta.sender.trim()
           ? ta.sender.trim().toLowerCase()
-          : (pres && pres.handle) || "coordinator";
+          : (tn === "pi_spawn" && typeof ta.owner === "string" && ta.owner.trim()
+            ? ta.owner.trim().toLowerCase()
+            : (pres && pres.handle) || "coordinator");
         const launchedWork = tn === "pi_spawn" || tn === "pi_resume";
         store.writePresence(fleetHome, convId, {
           board_id: boardId,
@@ -259,6 +264,22 @@ async function main() {
       return;
     }
     if (payload.fullyIdle === true) {
+      // Only nudge if this turn spawned Pi workers (`turn_needs_watch`) and forgot to arm pi-watch.
+      const watcherAlive = Number.isInteger(pres.watcher_pid) && pres.watcher_pid > 0 && store.isPidAlive(pres.watcher_pid);
+      if (
+        !watcherAlive
+        && pres.state === "active"
+        && pres.turn_needs_watch === true
+        && payload.terminationReason === "NO_TOOL_CALL"
+        && !payload.continuationActive
+      ) {
+        const reason =
+          `You spawned Pi worker(s) on board "${pres.board_id}" without arming a watcher. ` +
+          `Launch \`pi-watch\` (WaitMsBeforeAsync: 500) before ending your turn so you wake cleanly once the wave settles.`;
+        store.writePresence(fleetHome, convId, { state: "waiting_bg", fully_idle: false, turn_needs_watch: false });
+        process.stdout.write(`${JSON.stringify({ decision: "continue", reason })}\n`);
+        return;
+      }
       store.writePresence(fleetHome, convId, {
         state: "finished",
         fully_idle: true,
@@ -269,8 +290,9 @@ async function main() {
       return;
     }
     // Background task(s) are still running (`fullyIdle === false`).
-    // Only nudge if this turn launched non-daemon work (pi_spawn / pi_resume / non-daemon run_command)
-    // and no live pi-watch.cjs watcher is armed — so long-lived dev-server daemons never cause repeat nags!
+    // Never nag on ordinary shell builds/tests/launches — Antigravity wakes automatically when they
+    // finish and PreInvocation delivers unread board messages seamlessly. Only nudge if this turn
+    // spawned Pi workers (`pi_spawn`/`pi_resume`) without an active pi-watch watcher.
     const watcherAlive = Number.isInteger(pres.watcher_pid) && pres.watcher_pid > 0 && store.isPidAlive(pres.watcher_pid);
     if (
       !watcherAlive
@@ -279,10 +301,9 @@ async function main() {
       && payload.terminationReason === "NO_TOOL_CALL"
       && !payload.continuationActive
     ) {
-      const handle = pres.handle || "coordinator";
       const reason =
-        `You are parking with background task(s) still running while active on board "${pres.board_id}" without an active pi-watch.cjs board watcher. ` +
-        `Launch \`node "$env:USERPROFILE\\.local\\bin\\pi-watch.cjs" --board ${pres.board_id} --self ${handle}\` (WaitMsBeforeAsync: 500) before ending your turn so @${handle}/@all alerts wake you immediately (or ignore if intentionally not listening).`;
+        `You spawned Pi worker(s) on board "${pres.board_id}" without an active pi-watch watcher. ` +
+        `Launch \`pi-watch\` (WaitMsBeforeAsync: 500) before ending your turn so you wake when the wave settles.`;
       store.writePresence(fleetHome, convId, { state: "waiting_bg", fully_idle: false, turn_needs_watch: false });
       process.stdout.write(`${JSON.stringify({ decision: "continue", reason })}\n`);
       return;
