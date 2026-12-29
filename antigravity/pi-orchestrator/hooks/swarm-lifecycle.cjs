@@ -207,8 +207,8 @@ async function main() {
             ? `${header}\n${compactLines}`
             : `${header}\n${compactLines}\n</board_inbox>`;
           const userMd = userReassigned
-            ? `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — ${actionable.length} unread post(s) from ${linkedSenders || "board"}.`
-            : `**Pi Swarm inbox (\`${pres.board_id}\`):** ${actionable.length} new post(s) from ${linkedSenders || "board"}.`;
+            ? `**Pi Swarm:** Re-registered on \`${pres.board_id}\` as \`@${handle}\` — synced ${actionable.length} queued update(s) from ${linkedSenders || "board"}.`
+            : `**Pi Swarm synced (\`${pres.board_id}\`):** ${actionable.length} board update(s) from ${linkedSenders || "board"} into this turn.`;
           process.stdout.write(`${JSON.stringify({
             injectSteps: [{ systemMessage: { systemMessage: msg, metadata: { user_markdown: userMd } } }],
           })}\n`);
@@ -227,7 +227,7 @@ async function main() {
     if (args.ServerName === "pi-orchestrator_pi" && convId) {
       const tn = String(args.ToolName || "");
       const ta = args.Arguments || {};
-      if (tn === "pi_spawn" || tn === "pi_board_post" || tn === "pi_board_read" || tn === "pi_resume") {
+      if (tn === "pi_spawn" || tn === "pi_board_post" || tn === "pi_resume") {
         const pres = store.readPresence(fleetHome, convId);
         const boardId = deriveSlug(ta.cwd || primaryWs || (pres && pres.workspace), ta.board_id || (pres && pres.board_id));
         const sender = tn === "pi_board_post" && typeof ta.sender === "string" && ta.sender.trim()

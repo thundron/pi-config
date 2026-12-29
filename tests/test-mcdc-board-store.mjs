@@ -172,6 +172,15 @@ const sample = [
 assert.deepEqual(mod.filterBoardEntries([], {}), { entries: [], truncated: false });
 assert.deepEqual(mod.filterBoardEntries(sample, {}), { entries: sample, truncated: false });
 assert.deepEqual(mod.filterBoardEntries(sample, { excludeSilent: true }), { entries: [sample[0], sample[2]], truncated: false });
+const silentAll = { id: "4", offset: 120, ts: "t4", sender: "coord", kind: "status", silent: true, message: "@all fyi", mentions: ["all"] };
+assert.deepEqual(
+	mod.filterBoardEntries([...sample, silentAll], { mention: "w2", excludeSilent: true, allowDirectSilent: true }),
+	{ entries: [sample[0], sample[1]], truncated: false },
+);
+assert.deepEqual(
+	mod.filterBoardEntries([...sample, silentAll], { excludeSilent: true, allowDirectSilent: true }),
+	{ entries: [sample[0], sample[2]], truncated: false },
+);
 assert.deepEqual(mod.filterBoardEntries(sample, { mention: "W1", excludeSender: "w1" }), {
 	entries: [sample[0], sample[2]],
 	truncated: false,

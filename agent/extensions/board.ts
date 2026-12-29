@@ -212,6 +212,7 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			mention: agentId,
 			excludeSender: agentId,
 			excludeSilent: true,
+			allowDirectSilent: true,
 			limit: 16,
 		});
 		if (unread.entries.length === 0) return undefined;

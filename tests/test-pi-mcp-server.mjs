@@ -886,6 +886,15 @@ try {
 		const arbiterCid = "conv-arbiter-1";
 		const ws = join(scratch, "Victory");
 		const fakeTranscript = join(scratch, "transcript.jsonl");
+		// 0) Read-only pi_board_read from an unrelated side chat MUST NOT hijack board presence!
+		assert.deepEqual(runHook({
+			hookEventName: "PostToolUse",
+			conversationId: "conv-readonly-side",
+			workspacePaths: [ws],
+			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_read", Arguments: { board_id: "victory" } } },
+		}), {});
+		const store = require("../bin/pi-fleet-store.cjs");
+		assert.equal(store.readPresence(hFleet, "conv-readonly-side"), null);
 		// 1) PostToolUse on pi_board_post registers presence on board "victory" as "side-copilot" (with origin metadata!)
 		assert.deepEqual(runHook({
 			hookEventName: "PostToolUse",
@@ -894,7 +903,6 @@ try {
 			workspacePaths: [ws],
 			toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-orchestrator_pi", ToolName: "pi_board_post", Arguments: { board_id: "victory", sender: "side-copilot", message: "hello" } } },
 		}), {});
-		const store = require("../bin/pi-fleet-store.cjs");
 		const pAfterReg = store.readPresence(hFleet, cid);
 		assert.equal(pAfterReg.origin?.client, "antigravity");
 		assert.equal(pAfterReg.origin?.session_id, cid);

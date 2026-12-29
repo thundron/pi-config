@@ -3123,6 +3123,19 @@ function wireEvents() {
 
 	window.addEventListener("scroll", () => showHoverCard(null, null), { capture: true, passive: true });
 
+	// Immediately catch up when returning from a throttled/backgrounded tab or unfocused pane.
+	let lastFocusRefreshAt = 0;
+	const refreshOnWake = () => {
+		const now = Date.now();
+		if (now - lastFocusRefreshAt < 400) return;
+		lastFocusRefreshAt = now;
+		void refreshLiveData();
+	};
+	document.addEventListener("visibilitychange", () => {
+		if (!document.hidden) refreshOnWake();
+	});
+	window.addEventListener("focus", refreshOnWake);
+
 	// Only re-layout Timeline / Territory on window resize (Canvas is handled cleanly by ResizeObserver!)
 	let resizeTimer = null;
 	window.addEventListener("resize", () => {

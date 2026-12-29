@@ -271,17 +271,18 @@ export function parseBoardBuffer(
 
 export function filterBoardEntries(
 	entries: BoardEntry[],
-	opts: { limit?: number; mention?: string; excludeSender?: string; excludeSilent?: boolean },
+	opts: { limit?: number; mention?: string; excludeSender?: string; excludeSilent?: boolean; allowDirectSilent?: boolean },
 ): { entries: BoardEntry[]; truncated: boolean } {
 	const limit = clampBoardReadLimit(opts.limit);
 	const mention = typeof opts.mention === "string" ? opts.mention.trim().toLowerCase() : "";
 	const excludeSender = typeof opts.excludeSender === "string" ? opts.excludeSender.trim().toLowerCase() : "";
 	const excludeSilent = opts.excludeSilent === true;
+	const allowDirectSilent = opts.allowDirectSilent === true;
 
 	const matched: BoardEntry[] = [];
 	for (const entry of entries) {
 		if (excludeSender && entry.sender.toLowerCase() === excludeSender) continue;
-		if (excludeSilent && entry.silent) continue;
+		if (excludeSilent && entry.silent && !(allowDirectSilent && mention && entry.mentions.includes(mention))) continue;
 		if (mention && !entry.mentions.includes(mention) && !entry.mentions.includes("all")) continue;
 		matched.push(entry);
 	}
